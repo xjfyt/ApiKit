@@ -23,6 +23,7 @@
 | `src/automation/graph.rs`、`crates/apikit-core/src/runner/plan.rs` | 显示场景控制流，预检分支关系及循环边界，按行展开调用和等待预算 |
 | `src/automation/drag.rs`、`src/automation/report/trend.rs` | 处理步骤拖动，在本机按场景标识查找历史报告 |
 | `src/scheduler/batch.rs` | 限制同时运行的场景数，按编排顺序收集结果，区分套件总耗时和场景合计 |
+| `src/mock.rs`、`src/mock/sample.rs`、`src/mock/server.rs` | 从已保存的接口生成本机响应快照，管理回环监听及内存记录。项目切换时释放监听器 |
 | `src/protocol.rs`、`src/realtime.rs` | 组装 GraphQL 和 MCP HTTP 草稿，管理 WebSocket 和 Socket.IO 的独立会话 |
 | `src/automation.rs`、`src/suites.rs`、`src/scheduler.rs`、`src/demo.rs` | 编辑步骤规则和测试套件，调度内存中的执行计划，提供本机示例 |
 | `crates/apikit-core/src/` | 解析、发送和验证请求，执行场景，保存项目并提供 stdio 工具 |

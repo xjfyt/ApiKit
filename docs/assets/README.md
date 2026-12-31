@@ -5,13 +5,14 @@
 
 ## 一、来源与复核
 
-下表截图状态均为 `CURRENT`，由[工作台](../../src/tests.rs)、[项目](../../src/projects.rs)、[目录](../../src/library/tests/catalog.rs)、[资源](../../src/resources/tests.rs)、[路径](../../src/request/path.rs)、[补全](../../src/completion/tests.rs)、[字段设计](../../src/schema/tests.rs)、[接口设计](../../src/request/details/design/tests.rs)、[订单示例](../../src/demo/contracts.rs)、[自动化](../../src/automation/tests.rs)、[流程图](../../src/automation/graph/tests.rs)、[拖动](../../src/automation/drag/tests.rs)、[趋势](../../src/automation/report/trend/tests.rs)、[套件与定时](../../src/scheduler/tests.rs)、[实时连接](../../src/realtime/tests.rs)、[协议](../../src/protocol/tests.rs)、[同步](../../src/cloud/tests.rs)和[版本对比](../../src/cloud/diff/tests.rs)的离屏测试使用合成项目和本机回环服务生成。数据、耗时和模型用量仅供演示。截图使用 CPUI 绘制，不包括系统窗口外框。更新方式见[开发验证](../05-maintenance/01-validation.md)。
+下表截图状态均为 `CURRENT`，由[工作台](../../src/tests.rs)、[项目](../../src/projects.rs)、[本地 Mock](../../src/mock/tests.rs)、[目录](../../src/library/tests/catalog.rs)、[资源](../../src/resources/tests.rs)、[路径](../../src/request/path.rs)、[补全](../../src/completion/tests.rs)、[字段设计](../../src/schema/tests.rs)、[接口设计](../../src/request/details/design/tests.rs)、[订单示例](../../src/demo/contracts.rs)、[自动化](../../src/automation/tests.rs)、[流程图](../../src/automation/graph/tests.rs)、[拖动](../../src/automation/drag/tests.rs)、[趋势](../../src/automation/report/trend/tests.rs)、[套件与定时](../../src/scheduler/tests.rs)、[实时连接](../../src/realtime/tests.rs)、[协议](../../src/protocol/tests.rs)、[同步](../../src/cloud/tests.rs)和[版本对比](../../src/cloud/diff/tests.rs)的离屏测试使用合成项目和本机回环服务生成。数据、耗时和模型用量仅供演示。截图使用 CPUI 绘制，不包括系统窗口外框。更新方式见[开发验证](../05-maintenance/01-validation.md)。
 
 | 场景 | 正式插图 |
 | --- | --- |
 | 项目 | [主窗口](./screenshots/project-home.png) · [新建资源](./screenshots/catalog-create.png) · [接入指南](./screenshots/shop-guide.png) · [云端连接](./screenshots/cloud-connect.png) |
 | 接口编辑 | [路径参数](./screenshots/path-params.png) · [字段补全](./screenshots/completion-fields.png) · [变量补全](./screenshots/completion-vars-dark.png) · [字段设计](./screenshots/schema-fields.png) |
 | 接口结构 | [订单设计与实时文档](./screenshots/order-design.png) · [完整文档](./screenshots/order-doc.png) |
+| 本地 Mock | [路由选择](./screenshots/mock-setup.png) · [服务运行](./screenshots/mock-running.png) · [访问记录](./screenshots/mock-activity.png) · [深色小窗口](./screenshots/mock-compact-dark.png) |
 | 分支与循环 | [订单流程图](./screenshots/branch-flow.png) · [小窗深色流程图](./screenshots/automation-graph-dark.png) · [设置区段](./screenshots/automation-loop.png) · [分支报告](./screenshots/branch-report.png) |
 | 编排与复查 | [拖动步骤](./screenshots/automation-drag.png) · [条件组](./screenshots/automation-groups.png) · [并发选择](./screenshots/suite-parallel.png) · [套件报告](./screenshots/suite-parallel-report.png) · [场景趋势](./screenshots/report-trend.png) |
 | 自动化 | [场景与数据](./screenshots/automation-home.png) · [深色数据表](./screenshots/automation-table-dark.png) |

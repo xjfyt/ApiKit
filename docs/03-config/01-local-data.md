@@ -2,6 +2,8 @@
 
 > **对应代码**
 > - `crates/apikit-core/src/store.rs` — 存储位置、项目和历史
+> - `crates/apikit-core/src/store/summary.rs` — MCP 项目摘要读取
+> - `src/mock.rs` — 本机模拟服务的选择和生命周期
 > - `crates/apikit-core/src/store/privacy.rs` — 私密字段与示例过滤
 > - `crates/apikit-core/src/store/privacy/schema.rs` — 请求、响应示例与模型标注的脱敏
 > - `crates/apikit-core/src/import.rs` — 项目包版本、资源引用与导入预览
@@ -42,10 +44,11 @@
 
 ## 二、网络与外部访问
 
+- 「本地 Mock」勾选的路由、状态码与延迟仅保留在当前项目会话。访问记录在停止后释放。切换项目或重新载入会关闭服务。由「打开调试」生成的快捷请求按普通标签处理，发送后在请求历史留痕。停止重启后端口可能改变，需要重新获取地址。
 - [全局设置 → 代理与证书](../assets/screenshots/network.png) 支持直连、系统代理或指定不含账号密码的 HTTP(S) 代理。回环地址直连。可为一个 HTTPS 主机和端口配置额外 CA 或含未加密私钥的客户端 PEM。该目标使用独立直连连接池并保留 TLS 验证。仅将代理地址、目标和证书路径保存在本机桌面设置中。
 - GraphQL 和 MCP 调试器生成 HTTP 草稿。保存、发送和查看历史沿用 HTTP 工作流。MCP 会话标识会标记为私密请求头。请检查 GraphQL 查询文本和工具参数，勿在其中写入真实密钥。
 - WebSocket 和 Socket.IO 使用独立的桌面连接。握手不继承 HTTP 代理、额外证书、Cookie 或鉴权设置。连接草稿和消息记录只保存在内存中，关闭调试器会清空这些内容。
-- [MCP 接入指南](../04-modules/04-mcp.md) 和 [ApiKit Skill](../../skills/apikit/SKILL.md) 供外部客户端使用。`apikit --mcp` 通过 stdio 提供 6 个默认只读工具。写入和联网分别授权，最多可用 12 个工具。桌面端可用「从本机重新载入」读取外部修改。
+- [MCP 接入指南](../04-modules/04-mcp.md) 和 [ApiKit Skill](../../skills/apikit/SKILL.md) 供外部客户端使用。`apikit --mcp` 通过 stdio 提供 9 个默认只读工具。写入和联网分别授权，最多可用 15 个工具。按 ID 查询时从 SQLite 读取目标项目，列清单仅解析摘要所需的字段。桌面端可用「从本机重新载入」读取外部修改。
 
 ## 三、独立验证
 
