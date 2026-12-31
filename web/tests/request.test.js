@@ -337,6 +337,210 @@ test('文档省略含身份信息的地址与非结构化样例', () => {
   }
 });
 
+// Keep the preview node distinct from the form so an accidental full repaint
+// (which drops the active textarea's IME state) fails these interaction tests.
+function designEditor(extra = {}, readonly = false) {
+  const ctx = editor(extra, { mode: 'design' });
+  Object.assign(ctx, { readonly, meta: { version: 12 }, cloudId: 'test-id', changes: 0, dirty() { this.changes++; } });
+  const preview = {}, status = { dataset: {} }, validate = { dataset: { validateExample: '' } };
+  const bodyStatus = { dataset: {} }, validateBody = { dataset: { validateBody: '' } };
+  const nodes = { '[data-live]': preview, '[data-example-status]': status, '[data-validate-example]': validate,
+    '[data-body-status]': bodyStatus, '[data-validate-body]': validateBody };
+  const panel = { querySelector: selector => nodes[selector] || null };
+  const view = { isConnected: true, querySelector: key => key === '.rq-panel' ? panel : null };
+  mountRequest({ querySelector: () => view }, ctx);
+  const click = (button = validate) => view.onclick({ target: { closest: () => button } });
+  const edit = (field, value) => {
+    const target = { dataset: { field }, value, closest: () => null };
+    if (typeof value === 'boolean') {
+      Object.assign(target, { type: 'checkbox', checked: value, value: 'on' });
+      view.onchange({ target });
+    } else view.oninput({ target });
+  };
+  const associate = (model, value) => {
+    const target = { dataset: { model }, tagName: 'SELECT', value, closest: () => null, hasAttribute: k => k === 'data-model' };
+    view.onchange({ target });
+    return target.value;
+  };
+  return { ctx, panel, status, validate, bodyStatus, validateBody, preview, click, edit, associate };
+}
+
+test('设计页分别关联请求和响应模型，取消替换时保持选择，副本不回写模型', t => {
+  const { ctx, associate, click, panel } = designEditor();
+  const model = { type: 'object', properties: { total: { type: 'integer' } } };
+  ctx.project.models['汇总/订单~1'] = model;
+  associate('request_schema', '汇总/订单~1');
+  associate('schema', 'Item');
+  const { request } = ctx;
+  assert.deepEqual(JSON.parse(request.request_schema), { $ref: '#/components/schemas/汇总~1订单~01' });
+  assert.deepEqual(JSON.parse(request.schema), { $ref: '#/components/schemas/Item' });
+  assert.match(panel.innerHTML, /value="汇总\/订单~1" selected/);
+  assert.match(panel.innerHTML, /data-visual="request_schema"/);
+  assert.match(panel.innerHTML, /data-visual="schema"/);
+  assert.match(panel.innerHTML, /<code>total<\/code>/);
+  const original = globalThis.confirm;
+  t.after(() => { if (original) globalThis.confirm = original; else delete globalThis.confirm; });
+  globalThis.confirm = () => false;
+  assert.equal(associate('schema', '汇总/订单~1'), 'Item');
+  associate('schema', 'toString');
+  associate('body', 'Item');
+  assert.equal(ctx.changes, 2);
+  globalThis.confirm = () => true;
+  click({ dataset: { detach: 'request_schema' } });
+  assert.deepEqual(JSON.parse(request.request_schema), model);
+  assert.deepEqual(JSON.parse(request.schema), { $ref: '#/components/schemas/Item' });
+  assert.equal(ctx.changes, 3);
+  assert.equal(ctx.project.models['汇总/订单~1'].properties.total.type, 'integer');
+});
+
+test('实时预览只替换文档，响应校验开关保留布尔值，预览和导出执行相同的隐藏规则', () => {
+  const { ctx, edit, panel, preview } = designEditor({
+    body: 'private-body', auth_value: 'private-auth', url: 'https://example.test/items?q=private-query',
+    example: '{"pin":"private-example"}',
+  });
+  ctx.project.models.Item = { properties: { sku: { type: 'string', default: 'private-default' } } };
+  edit('request_schema', '{"$ref":"#/components/schemas/Item"}');
+  edit('schema', '{"properties":{"pin":{"type":"integer","writeOnly":true}}}');
+  edit('validate_response', true);
+  edit('description', '按编号搜索');
+  assert.equal(ctx.request.validate_response, true);
+  assert.equal(panel.innerHTML, undefined);
+  for (const text of [preview.innerHTML, requestPreview(ctx.request, ctx.project), requestMarkdown(ctx.request, ctx.project)]) {
+    assert.match(text, /按编号搜索/);
+    assert.match(text, /发送后校验/);
+    assert.match(text, /sku/);
+    assert.match(text, /已隐藏响应示例/);
+    assert.doesNotMatch(text, /private-|pin/);
+  }
+  const debug = renderRequest({ ...ctx, editor: { tab: 'rules' } });
+  assert.match(debug, /已开启响应结构校验/);
+  edit('validate_response', false);
+  assert.equal(ctx.request.validate_response, false);
+  assert.doesNotMatch(preview.innerHTML, /发送后校验/);
+});
+
+test('校验示例只提交结构、示例和版本，不保存草稿、不执行目标请求', async () => {
+  const { ctx, click, edit, validate, status } = designEditor({ body: 'private-body', auth_value: 'private-auth' });
+  const calls = [];
+  ctx.api = async (path, options) => {
+    calls.push([path, options]);
+    return { valid: false, message: '$.id 应为整数' };
+  };
+  await click();
+  assert.match(status.textContent, /响应结构/);
+  const schema = '{"$ref":"#/components/schemas/Item"}', body = '{"id":"bad"}';
+  edit('schema', schema);
+  await click();
+  assert.match(status.textContent, /响应示例/);
+  edit('example', body);
+  assert.equal(calls.length, 0);
+  await click();
+  assert.deepEqual(calls, [['/api/projects/test-id/validate-schema', { method: 'POST', body: { version: 12, schema, body } }]]);
+  assert.equal(ctx.changes, 2);
+  assert.equal(status.dataset.state, 'error');
+  assert.equal(status.textContent, '$.id 应为整数');
+  assert.equal(validate.disabled, false);
+  edit('example', '{"id":42}');
+  assert.equal(status.textContent, '');
+  ctx.api = async () => ({ valid: true, message: '示例符合结构' });
+  await click();
+  assert.equal(status.dataset.state, 'valid');
+  assert.equal(status.textContent, '示例符合结构');
+});
+
+test('示例校验忽略旧草稿的延迟结果和版本变化，冲突提示不回显服务错误', async () => {
+  const { ctx, click, edit, validate, status } = designEditor({ schema: '{}', example: '{}' });
+  let resolve;
+  ctx.api = () => new Promise(done => { resolve = done; });
+  const first = click(), original = resolve;
+  assert.equal(validate.disabled, true);
+  edit('schema', '{"type":"object"}');
+  assert.equal(validate.disabled, false);
+  const second = click();
+  resolve({ valid: true, message: '示例符合结构' });
+  await second;
+  original({ valid: false, message: '旧结果' });
+  await first;
+  assert.equal(status.textContent, '示例符合结构');
+  const stale = click();
+  ctx.meta.version++;
+  resolve({ valid: false, message: '旧结果' });
+  await stale;
+  assert.equal(status.textContent, '');
+  assert.equal(validate.disabled, false);
+  ctx.api = async () => { throw Object.assign(new Error('private-message'), { status: 409 }); };
+  await click();
+  assert.match(status.textContent, /请刷新项目/);
+  assert.doesNotMatch(status.textContent, /private-message/);
+});
+
+test('校验正文只允许确认后的 JSON，并与响应示例独立更新状态', async t => {
+  const schema = '{"$ref":"#/components/schemas/Item"}', body = '{"id":52}';
+  const { ctx, click, bodyStatus, validateBody, edit, status } = designEditor({
+    request_schema: schema, body, body_kind: 'json', schema: '{"type":"string"}', example: '"test"', auth_value: 'private',
+  });
+  const calls = [];
+  const original = globalThis.confirm;
+  t.after(() => { if (original) globalThis.confirm = original; else delete globalThis.confirm; });
+  globalThis.confirm = () => false;
+  ctx.api = async (path, options) => {
+    calls.push([path, options]);
+    return { valid: true, message: '示例符合结构' };
+  };
+  await click(validateBody);
+  assert.equal(calls.length, 0);
+  globalThis.confirm = () => true;
+  await Promise.all([click(validateBody), click()]);
+  assert.deepEqual(calls[0], ['/api/projects/test-id/validate-schema', { method: 'POST', body: { version: 12, schema, body } }]);
+  assert.deepEqual(calls[1][1].body, { version: 12, schema: '{"type":"string"}', body: '"test"' });
+  assert.equal(bodyStatus.textContent, '请求正文符合结构');
+  assert.equal(status.textContent, '示例符合结构');
+  edit('request_schema', '{}');
+  assert.equal(bodyStatus.textContent, '');
+  assert.equal(status.textContent, '示例符合结构');
+});
+
+test('校验正文不会提交非 JSON、变量、私密值、未解析模型或含敏感标注的草稿', async t => {
+  const original = globalThis.confirm;
+  t.after(() => { if (original) globalThis.confirm = original; else delete globalThis.confirm; });
+  globalThis.confirm = () => assert.fail('不应出现提交确认');
+  const { ctx, click, bodyStatus, validateBody } = designEditor({ request_schema: '{}', body: '{}', body_kind: 'form' });
+  let calls = 0;
+  ctx.api = () => { calls++; };
+  await click(validateBody);
+  assert.match(bodyStatus.textContent, /JSON 请求正文/);
+  ctx.request.body_kind = 'json';
+  for (const raw of ['{"access_token":"private"}', '{"p\\u0061ssword":"private"}', '{"id":"{{order}}"}',
+    '{"id":"Bearer private","id":2}', '{"id":"{{__APIKIT_PRIVATE__}}"}', '{"invalid":']) {
+    ctx.request.body = raw;
+    await click(validateBody);
+    assert.equal(bodyStatus.dataset.state, 'error');
+    assert.doesNotMatch(bodyStatus.textContent, /private/);
+  }
+  ctx.request.body = '{"items":[{"id":42}]}';
+  ctx.request.request_schema = '{"properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/Member"}}}}';
+  await click(validateBody);
+  assert.match(bodyStatus.textContent, /无法完整解析/);
+  ctx.project.models.Member = { properties: { id: { type: 'integer', writeOnly: true } } };
+  await click(validateBody);
+  assert.match(bodyStatus.textContent, /敏感标注/);
+  assert.equal(calls, 0);
+});
+
+test('只读视图保留字段预览，不允许修改结构、切换校验或提交示例', async () => {
+  const { ctx, click, edit, associate, validateBody } = designEditor({ request_schema: '{"properties":{"sku":{"type":"string"}}}' }, true);
+  const html = renderRequest(ctx);
+  assert.match(html, /<code>sku<\/code>/);
+  assert.match(html, /data-field="validate_response" disabled/);
+  assert.doesNotMatch(html, /data-validate-example|data-validate-body|data-visual|data-detach|data-model=/);
+  ctx.api = () => assert.fail('不应调用校验服务');
+  edit('validate_response', true);
+  associate('schema', 'Item');
+  await click();
+  await click(validateBody);
+  assert.equal(ctx.changes, 0);
+});
+
 test('执行者可发送并停止已保存的请求，不能保存、编辑或导入', () => {
   const ctx = editor({ ...protocolTemplate('graphql'), url: 'https://example.test/query' }, { tab: 'body' });
   ctx.readonly = true;

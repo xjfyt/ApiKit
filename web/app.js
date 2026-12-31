@@ -875,7 +875,7 @@ function documentList(c, rows, selected) {
 
 function documentText(c, entry) {
   const source = findDraft(c.project, entry.kind, entry.id)
-  if (entry.kind === 'request') return requestMarkdown(source)
+  if (entry.kind === 'request') return requestMarkdown(source, c.project)
   if (entry.kind === 'document') return source.body
   return '```json\n' + source.body + '\n```'
 }
@@ -890,7 +890,7 @@ function documentPane(c, selected) {
   const source = findDraft(c.project, kind, id)
   const pending = c.tabs.some(t => t.kind === kind && t.id === id && t.dirty)
   let content
-  if (kind === 'request') content = `<article class="rq-doc">${requestPreview(source)}</article>`
+  if (kind === 'request') content = `<article class="rq-doc">${requestPreview(source, c.project)}</article>`
   else if (kind === 'model') {
     content = `<section class="lib-preview">${resourcePreview(kind, source.body)}</section>
       <details><summary>JSON Schema</summary><pre class="md-raw">${esc(source.body)}</pre></details>`

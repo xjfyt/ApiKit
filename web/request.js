@@ -1,6 +1,7 @@
 import { esc, icon, markdown, uid } from './ui.js';
 import { suggestions } from './completion.js';
-import { openSchema } from './schema.js';
+import { openSchema, parseSchema } from './schema.js';
+import { bodyValidationProblem, contractDocument, modelName, privateField } from './contract-doc.js';
 
 // Keep the wire URL authoritative, as in apikit_core::http::query. Query metadata
 // records only disabled rows and notes indexed by occurrence of each decoded key.
@@ -487,6 +488,8 @@ function rulesPanel(ctx) {
   return `<div class="rq-tools"><strong>响应断言与提取</strong><span class="spacer"></span>
     ${ro ? '' : `<button class="btn small" data-add="assert">${icon('plus', 14)}添加断言</button>
     <button class="btn small" data-add="capture">${icon('plus', 14)}提取变量</button>`}</div>
+    ${ctx.request.validate_response ? `<div class="rq-note rq-check-note">${icon('check', 14)}已开启响应结构校验
+      <button class="btn small ghost" data-mode="design">查看设计</button></div>` : ''}
     ${rows.length ? `<div class="rq-table rq-rules">
     <div class="rq-line rq-head"><span>检查对象</span><span>字段路径 / 名称</span><span>操作</span><span>期望值 / 变量名</span></div>
     ${rows.map((r, i) => `<div class="rq-line" data-index="${i}">
@@ -500,49 +503,84 @@ function rulesPanel(ctx) {
 }
 
 
+const schemaLabels = { request_schema: '请求结构', schema: '响应结构' };
+
+function linkedModel(source, models) {
+  if (!source || source.length > 256 * 1024) return '';
+  try {
+    const node = parseSchema(source);
+    // A $ref with sibling constraints is not interchangeable with a model.
+    if (!node?.$ref || Object.keys(node).length !== 1) return '';
+    const name = modelName(node.$ref);
+    return name && Object.hasOwn(models, name) ? name : '';
+  } catch { return ''; }
+}
+
+function schemaField(ctx, field) {
+  const { request: req, readonly: ro } = ctx;
+  const label = schemaLabels[field], models = ctx.project.models || {};
+  const names = Object.keys(models), linked = linkedModel(req[field], models);
+  return `<section class="rq-wide rq-contract-editor">
+    <div class="rq-schema"><strong>${label}</strong>
+      ${names.length && !ro ? `<select data-model="${field}" aria-label="${label}关联模型">
+        <option value="" disabled${linked ? '' : ' selected'}>关联模型</option>
+        ${options(names.map(name => [name, name]), linked)}</select>` : ''}
+      ${ro ? '' : `<button class="btn small rq-assist" data-visual="${field}" aria-label="可视化编辑${label}">
+        ${icon('layers', 14)}可视化编辑</button>`}
+    </div>
+    ${area(ctx, field, label, '填写 JSON Schema，或从示例生成字段树', 4, 'mono')}
+    <div class="rq-model-link" data-linked="${field}"${linked ? '' : ' hidden'}>
+      ${icon('box', 14)}<span>随项目模型更新</span>
+      ${ro ? '' : `<button class="btn small ghost" data-detach="${field}" title="复制模型定义并解除关联">转为副本</button>`}
+    </div>
+    ${field === 'schema' ? `<label class="rq-validate"><input type="checkbox" data-field="validate_response"${check(req.validate_response)}${disabled(ro)}>
+      发送后校验响应<small>在「断言」中查看结果</small></label>` : ro ? '' : `
+      <div class="rq-schema"><small>使用「调试 → Body」中的 JSON 正文</small>
+        <button class="btn small rq-assist" data-validate-body>${icon('check', 14)}校验正文</button>
+      </div><output data-body-status role="status"></output>`}
+  </section>`;
+}
+
 function design(ctx) {
   const { request: req, project, readonly: ro } = ctx;
   const modules = project.modules || [];
   const folders = req.module_id ? modules.find(m => m.id === req.module_id)?.folders || [] : project.folders || [];
   const current = Array.from(new Set(['', ...folders, req.folder || '']));
   const pick = (field, label, items, value) => `<label>${label}<select data-field="${field}"${disabled(ro)}>${options(items, value)}</select></label>`;
-  const models = Object.keys(project.models || {});
-  return `<div class="rq-design">
+  return `<div class="rq-designer"><div class="rq-design">
     <label>接口名称${input(ctx, 'name', '接口名称', '如 查询商品列表')}</label>
     ${pick('quick', '资源类型', [['false', 'HTTP 接口'], ['true', '快捷请求']], String(!!req.quick))}
     ${pick('module_id', '所属模块', [['', '默认模块'], ...modules.map(m => [m.id, m.name])], req.module_id || '')}
     ${pick('folder', '所属目录', current.map(f => [f, f || '根目录']), req.folder || '')}
     <label class="rq-wide">接口说明${area(ctx, 'description', '接口说明', '支持 Markdown，可填写参数约束、调用说明等', 3)}</label>
-    <label>响应示例${area(ctx, 'example', '响应示例', '添加脱敏后的响应示例', 8, 'mono')}</label>
-    <div><div class="rq-schema"><span>响应结构</span>
-      ${models.length && !ro ? `<select data-model aria-label="从数据模型填入响应结构">
-      <option value="">从数据模型填入</option>${options(models.map(name => [name, name]))}</select>` : ''}
-      ${ro ? '' : `<button class="btn small rq-assist" data-visual>${icon('layers', 14)}可视化编辑</button>`}</div>
-      ${area(ctx, 'schema', '响应结构', '填写 JSON Schema', 8, 'mono')}</div>
+    ${schemaField(ctx, 'request_schema')}
+    ${schemaField(ctx, 'schema')}
+    <section class="rq-wide rq-contract-editor">
+      <div class="rq-schema"><strong>响应示例</strong>
+        ${ro ? '' : `<button class="btn small rq-assist" data-validate-example title="使用当前结构和已保存的项目模型校验示例，无需发送接口请求">${icon('check', 14)}校验示例</button>`}
+      </div>
+      ${area(ctx, 'example', '响应示例', '添加脱敏后的 JSON 响应示例', 5, 'mono')}
+      ${ro ? '' : '<output data-example-status role="status"></output>'}
+    </section>
+  </div>
+  <aside class="rq-live" aria-label="实时文档预览">
+    <header>${icon('book', 15)}文档预览<small>实时更新</small></header>
+    <div data-live tabindex="0">${preview(ctx)}</div>
+  </aside>
   </div>`;
 }
 
 // Only public parameter metadata reaches either renderer. Never expand
 // templates, embed recent exchanges, or resolve remote schema references.
-function privateField(key) {
-  return key.split(/[.\[\]/\s:"']/).some(part => {
-    const name = part.replace(/[-_]/g, '').toLowerCase();
-    return /^(?:auth|passwd|pass|pwd|passphrase|credentials?|session|sid|jwt|bearer|csrf|xsrf|密码|密钥|令牌)$/.test(name)
-      || /(?:apikey|privatekey|accesskey|secretkey|authkey|password|token|secret|sessionid|authorization|signature|securitykey|subscriptionkey|cookie|sessionkey)$/.test(name);
-  });
-}
-
-function sampleBlock(raw, schema) {
+function sampleBlock(raw) {
   if (!raw?.trim()) return '';
   if (raw.length > 65536) return '内容较长，已省略 JSON 预览。';
-  function clean(item, isSchema, hidden, depth) {
+  function clean(item, depth) {
     if (depth > 64) throw new Error();
-    if (hidden && !isSchema && item != null) return '••••••';
     if (JSON.isRawJSON?.(item)) return item;
     if (item && typeof item === 'object') {
       for (const [key, value] of Object.entries(item)) {
-        const sample = ['example', 'examples', 'const', 'enum', 'default'].includes(key);
-        item[key] = clean(value, isSchema && !sample, hidden || privateField(key), depth + 1);
+        item[key] = privateField(key) && value != null ? '••••••' : clean(value, depth + 1);
       }
     }
     return item;
@@ -552,14 +590,14 @@ function sampleBlock(raw, schema) {
     // earlier occurrence of a duplicate key that the parser had discarded.
     const parsed = JSON.parse(raw, (key, value, context) =>
       typeof value === 'number' && context?.source && JSON.rawJSON ? JSON.rawJSON(context.source) : value);
-    const text = JSON.stringify(clean(parsed, schema, false, 0), null, 2);
+    const text = JSON.stringify(clean(parsed, 0), null, 2);
     return text.length <= 65536 ? text.replaceAll(privateMarker, '••••••') : '内容较长，已省略 JSON 预览。';
   } catch {
     return '仅展示有效的 JSON 内容。';
   }
 }
 
-function requestMetadata(req) {
+function requestMetadata(req, project) {
   const path = (req.url || '').split(/[?#]/)[0].replace(/[\r\n]/g, ' ');
   const endpoint = path.includes('@') ? '已隐藏含身份信息的地址' : path || '尚未设置路径';
   const fields = ['query', 'headers'];
@@ -573,28 +611,30 @@ function requestMetadata(req) {
   }).filter(([, rows]) => rows.length);
   const body = req.body_kind && req.body_kind !== 'none'
     ? (Object.hasOwn(bodyKinds, req.body_kind) ? bodyKinds[req.body_kind] : req.body_kind) : '';
-  const samples = [['响应示例', sampleBlock(req.example, false)], ['响应结构', sampleBlock(req.schema, true)]]
-    .filter(([, value]) => value);
-  return { method: (req.method || 'GET').replace(/[\r\n]/g, ' '), endpoint, groups, body, samples,
+  const contract = contractDocument(req, project);
+  const sample = req.example?.trim() && contract.hideExample
+    ? '结构中含敏感字段或无法安全解析的约束，已隐藏响应示例。' : sampleBlock(req.example);
+  return { method: (req.method || 'GET').replace(/[\r\n]/g, ' '), endpoint, groups, body, sample, contract,
     description: req.description?.trim() || '' };
 }
 
-export function requestPreview(req) {
-  const { method, endpoint, groups, description, body, samples } = requestMetadata(req);
+export function requestPreview(req, project = {}) {
+  const { method, endpoint, groups, description, body, sample, contract } = requestMetadata(req, project);
   return `<div class="rq-route"><b>${esc(method)}</b><code>${esc(endpoint)}</code></div>
     ${description ? markdown(description) : '<p class="rq-note">暂无说明，可在设计页添加。</p>'}
     ${groups.map(([name, rows]) => `<h3>${tableNames[name]}</h3><dl>${rows.map(([key, note]) =>
       `<dt>${esc(key)}</dt><dd>${esc(note)}</dd>`).join('')}</dl>`).join('')}
     ${body ? `<h3>请求正文</h3>${esc(body)}` : ''}
-    ${samples.map(([title, value]) => `<h3>${title}</h3><pre>${esc(value)}</pre>`).join('')}`;
+    ${contract.html}
+    ${sample ? `<h3>响应示例</h3><pre>${esc(sample)}</pre>` : ''}`;
 }
 
 function mdCell(value) {
   return value.replace(/[\r\n\t]/g, ' ').replace(/[\\`|*_[\]<>~]/g, '\\$&');
 }
 
-export function requestMarkdown(req) {
-  const { method, endpoint, groups, description, body, samples } = requestMetadata(req);
+export function requestMarkdown(req, project = {}) {
+  const { method, endpoint, groups, description, body, sample, contract } = requestMetadata(req, project);
   const lines = ['```http', method + ' ' + endpoint, '```', ''];
   if (description) lines.push(description.replaceAll('<', '&lt;'), '');
   if (body) lines.push('**请求正文** · ' + mdCell(body), '');
@@ -606,14 +646,13 @@ export function requestMarkdown(req) {
     }
     lines.push('', '仅展示参数定义，已隐藏请求值及私密字段。', '');
   }
-  for (const [title, value] of samples) {
-    lines.push('## ' + title, '', '```json', value, '```', '');
-  }
+  if (contract.markdown) lines.push(contract.markdown);
+  if (sample) lines.push('## 响应示例', '', '```json', sample, '```', '');
   return lines.join('\n');
 }
 
 function preview(ctx) {
-  return `<article class="rq-doc"><h2>${esc(ctx.request.name || '未命名接口')}</h2>${requestPreview(ctx.request)}</article>`;
+  return `<article class="rq-doc"><h2>${esc(ctx.request.name || '未命名接口')}</h2>${requestPreview(ctx.request, ctx.project)}</article>`;
 }
 
 function settings(ctx) {
@@ -644,7 +683,7 @@ export function renderRequest(ctx) {
   const query = readQuery(req), method = req.method || 'GET';
   const list = methods.includes(method) ? methods : [...methods, method];
   const paths = mode === 'debug' ? pathParameters(req) : [];
-  const counts = { query: query.length + paths.length, headers: req.headers?.length, cookies: req.cookies?.length, pre: req.pre?.length, rules: req.rules?.length };
+  const counts = { query: query.length + paths.length, headers: req.headers?.length, cookies: req.cookies?.length, pre: req.pre?.length, rules: (req.rules?.length || 0) + Number(!!req.validate_response) };
   return `<section class="rq" aria-label="请求编辑器">
     <div class="rq-mode-bar">${choices('mode', modes, mode)}
       <span class="rq-divider"></span>${icon(req.quick ? 'bolt' : 'api', 14)}
@@ -847,7 +886,8 @@ export function mountRequest(root, ctx) {
   const panel = view.querySelector('.rq-panel');
   const url = view.querySelector('[data-field=url]');
   const completion = !ro && mountCompletions(view, ctx);
-  let query = readQuery(req);
+  let query = readQuery(req), previewFrame;
+  const validation = { body: 0, example: 0 };
   const send = () => {
     if (!ctx.canRun || ctx.running) return;
     if (req.url.trim()) ui.mode = 'debug';
@@ -857,9 +897,16 @@ export function mountRequest(root, ctx) {
   const getRows = name => name === 'query' ? query : (req[name] ??= []);
   const refresh = (reset = false, paths) => {
     if (completion) completion.close();
+    validation.body++;
+    validation.example++;
     const top = panel.scrollTop;
+    const scroll = ui.mode === 'design' ? ['.rq-design', '[data-live]'].map(selector =>
+      [selector, panel.querySelector(selector)?.scrollTop]) : [];
     panel.innerHTML = currentPanel(ctx, query, paths);
     panel.scrollTop = reset ? 0 : top;
+    if (!reset) for (const [selector, offset] of scroll) {
+      if (offset) panel.querySelector(selector).scrollTop = offset;
+    }
   };
   const selectTab = (tab, limit = 100) => {
     ui.tab = tab;
@@ -869,6 +916,7 @@ export function mountRequest(root, ctx) {
   };
   const updateBadge = (name, count) => {
     const badge = view.querySelector(`[data-rq-tab="${name}"] small`);
+    if (name === 'rules' && req.validate_response) count++;
     if (badge) badge.textContent = count || '';
   };
   const commitRows = (name, rows) => {
@@ -902,6 +950,75 @@ export function mountRequest(root, ctx) {
     };
   }
 
+  function updateDesign(field) {
+    if (ui.mode !== 'design') return;
+    if (field === 'name') {
+      const title = view.querySelector('.rq-mode-bar .truncate');
+      if (title) title.textContent = req.name || '未命名接口';
+    }
+    if (['request_schema', 'body', 'schema', 'example'].includes(field)) {
+      const part = field === 'schema' || field === 'example' ? 'example' : 'body';
+      validation[part]++;
+      const status = panel.querySelector(`[data-${part}-status]`);
+      const button = panel.querySelector(`[data-validate-${part}]`);
+      if (status) status.textContent = '';
+      if (button) button.disabled = false;
+    }
+    if (Object.hasOwn(schemaLabels, field)) {
+      const name = linkedModel(req[field], ctx.project.models || {});
+      const select = panel.querySelector(`[data-model="${field}"]`);
+      const note = panel.querySelector(`[data-linked="${field}"]`);
+      if (select) select.value = name;
+      if (note) note.hidden = !name;
+    }
+    // Only replace the preview. Repainting the form would discard the input
+    // method's pending text, selection and the current textarea scroll offset.
+    if (previewFrame != null) return;
+    const paint = () => {
+      previewFrame = null;
+      const live = panel.querySelector('[data-live]');
+      if (live && view.isConnected !== false && ctx.request === req) live.innerHTML = preview(ctx);
+    };
+    const win = view.ownerDocument?.defaultView;
+    if (win?.requestAnimationFrame) previewFrame = win.requestAnimationFrame(paint);
+    else paint();
+  }
+
+  async function validateSample(button) {
+    const request = 'validateBody' in button.dataset;
+    const part = request ? 'body' : 'example', field = request ? 'request_schema' : 'schema';
+    const output = panel.querySelector(`[data-${part}-status]`);
+    if (!output || ctx.readonly || ctx.request !== req) return;
+    const schema = req[field], body = req[part], version = ctx.meta?.version, id = ctx.cloudId;
+    const ticket = ++validation[part];
+    const show = (state, text) => {
+      output.dataset.state = state;
+      output.textContent = text;
+      button.disabled = state === 'pending';
+    };
+    if (!schema?.trim()) return show('error', '请先填写' + schemaLabels[field] + '或关联数据模型。');
+    if (!id || !Number.isInteger(version)) return show('error', '请先刷新项目版本。');
+    if (request) {
+      const problem = bodyValidationProblem(req, ctx.project);
+      if (problem) return show('error', problem);
+      if (!confirm('将当前请求结构和 JSON 正文提交给协作服务校验。请确认内容已脱敏。校验不会请求目标接口，也不会保存正文。')) return;
+    } else if (!body?.trim()) return show('error', '请先填写 JSON 响应示例。');
+    show('pending', request ? '正在校验正文…' : '正在校验示例…');
+    const current = () => ticket === validation[part] && view.isConnected !== false && ctx.request === req &&
+      !ctx.readonly && ctx.cloudId === id && ctx.meta?.version === version && req[field] === schema && req[part] === body;
+    try {
+      const result = await ctx.api(`/api/projects/${encodeURIComponent(id)}/validate-schema`, {
+        method: 'POST', body: { version, schema, body },
+      });
+      if (current()) show(result.valid ? 'valid' : 'error', request && result.valid ? '请求正文符合结构' : result.message);
+    } catch (error) {
+      if (current()) show('error', error?.status === 409 ? '项目已更新，请刷新项目后重新校验。'
+        : error?.status === 403 ? '仅项目编辑者能校验。' : '校验未完成，请检查内容大小和服务连接。');
+    } finally {
+      if (ticket === validation[part] && !current()) show('', '');
+    }
+  }
+
   function edit(target) {
     if (ro) return;
     const { field, rule, cell } = target.dataset;
@@ -923,6 +1040,7 @@ export function mountRequest(root, ctx) {
         }
       }
       if (field === 'quick') req.quick = target.value === 'true';
+      else if (field === 'validate_response') req.validate_response = target.checked;
       else if (target.type === 'number') {
         req[field] = Math.max(0, Math.min(Number(target.max), Math.floor(Number(target.value) || 0)));
       } else req[field] = target.value;
@@ -942,13 +1060,16 @@ export function mountRequest(root, ctx) {
       editRule(req.rules[index], rule, target.value);
       if (target.tagName === 'SELECT') refresh();
     } else if (target.hasAttribute('data-model')) {
-      if (!target.value) return;
-      const schema = JSON.stringify(ctx.project.models[target.value], null, 2);
-      if (req.schema?.trim() && req.schema !== schema && !confirm('用当前数据模型替换原响应结构？')) {
-        target.value = '';
+      const key = target.dataset.model, name = target.value, models = ctx.project.models || {};
+      if (!Object.hasOwn(schemaLabels, key) || !name || !Object.hasOwn(models, name)) return;
+      const linked = linkedModel(req[key], models);
+      if (linked === name) return;
+      if (req[key]?.trim() && !confirm(`使用模型「${name}」替换当前${schemaLabels[key]}？${!linked ? '原结构将被覆盖。' : ''}`)) {
+        target.value = linked;
         return;
       }
-      req.schema = schema;
+      const pointer = name.replaceAll('~', '~0').replaceAll('/', '~1');
+      req[key] = JSON.stringify({ $ref: '#/components/schemas/' + pointer }, null, 2);
       refresh();
     } else if (table) {
       const rows = getRows(table);
@@ -971,6 +1092,7 @@ export function mountRequest(root, ctx) {
       commitRows(table, rows);
       return;
     } else return;
+    if (field) updateDesign(field);
     ctx.dirty();
   }
 
@@ -1038,15 +1160,28 @@ export function mountRequest(root, ctx) {
       }
       return completion.open(body);
     }
-    if ('visual' in d) {
+    if ('validateExample' in d || 'validateBody' in d) return validateSample(button);
+    if ('visual' in d || 'detach' in d) {
+      const field = d.visual ?? d.detach;
+      if (!Object.hasOwn(schemaLabels, field)) return;
+      const models = ctx.project.models || {}, source = req[field] || '';
+      const name = linkedModel(source, models);
+      const apply = text => {
+        if (!view.isConnected || ctx.request !== req || ctx.readonly || (req[field] || '') !== source) {
+          throw new Error('接口已变更，请重新打开编辑器');
+        }
+        req[field] = text;
+        ctx.dirty();
+        refresh();
+      };
+      if (name && !confirm(`复制「${name}」到当前${schemaLabels[field]}？应用副本后将解除关联，原模型不会被修改。`)) return;
+      const draft = name ? JSON.stringify(models[name], null, 2) : source;
+      if ('detach' in d) return name && apply(draft);
+      const request = field === 'request_schema';
       return openSchema({
-        source: req.schema || '', example: req.example || '', title: '响应结构', readonly: ro,
-        apply: text => {
-          if (!view.isConnected || ctx.request !== req || ctx.readonly) throw new Error('接口已切换，请重新打开');
-          req.schema = text;
-          ctx.dirty();
-          refresh();
-        },
+        source: draft, title: schemaLabels[field], readonly: ro, apply,
+        example: (request ? req.body_kind === 'json' && req.body : req.example) || '',
+        exampleLabel: request ? '请求正文' : '响应示例',
       });
     }
     if ('focusKey' in d) return button.closest('[data-index]').querySelector('[data-cell=key]').focus();
