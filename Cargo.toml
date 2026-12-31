@@ -93,6 +93,8 @@ repository.workspace=true
 description="Local-first native API workbench"
 
 [dependencies]
+sha2 = "0.10"
+reqwest={version="0.12",default-features=false,features=["rustls-tls-native-roots","json","stream"]}
 image={version="0.25",default-features=false,features=["png","jpeg","webp"]}
 base64="0.22"
 indexmap = "2"
@@ -123,3 +125,7 @@ objc2-app-kit = { version="0.3", default-features=false, features=["std","NSAppl
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace=true, features=["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_UI_Shell"] }
+
+[dev-dependencies]
+apikit-server = { path = "crates/apikit-server" }
+axum = "0.8"
