@@ -18,6 +18,8 @@ pub use timing::Timing;
 use crate::{Request, Response, Row, Vars, runner, store};
 use receive::{Progress, Receiver};
 use reqwest::{Client, Method, Url, header::LOCATION};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -118,6 +120,16 @@ pub async fn execute(req: &Request, vars: &Vars, cancel: CancellationToken) -> R
     execute_step(req, vars, cancel, Arc::new(Jar::default())).await
 }
 
+/// Execute with access to local project models, including nested references.
+pub async fn execute_with_models(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    models: &BTreeMap<String, Value>,
+) -> Response {
+    execute_checked(req, vars, cancel, Arc::new(Jar::default()), None, models).await
+}
+
 /// Send with a cookie jar scoped to one project/environment or a single scenario row.
 pub async fn execute_step(
     req: &Request,
@@ -125,7 +137,7 @@ pub async fn execute_step(
     cancel: CancellationToken,
     jar: Arc<Jar>,
 ) -> Response {
-    execute_checked(req, vars, cancel, jar, None).await
+    execute_checked(req, vars, cancel, jar, None, &BTreeMap::new()).await
 }
 
 /// Execute a request and publish bounded, coalesced event-stream previews.
@@ -138,7 +150,20 @@ pub async fn execute_live(
     jar: Arc<Jar>,
     progress: impl Fn(Response) + Send + Sync,
 ) -> Response {
-    execute_checked(req, vars, cancel, jar, Some(&progress)).await
+    execute_live_with_models(req, vars, cancel, jar, &BTreeMap::new(), progress).await
+}
+
+/// Model definitions belong to the send-time project snapshot. Only check the
+/// completed response, never a partially delivered JSON or event stream.
+pub async fn execute_live_with_models(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+    models: &BTreeMap<String, Value>,
+    progress: impl Fn(Response) + Send + Sync,
+) -> Response {
+    execute_checked(req, vars, cancel, jar, Some(&progress), models).await
 }
 
 async fn execute_checked(
@@ -147,6 +172,7 @@ async fn execute_checked(
     cancel: CancellationToken,
     jar: Arc<Jar>,
     progress: Option<&Progress<'_>>,
+    models: &BTreeMap<String, Value>,
 ) -> Response {
     if cancel.is_cancelled() {
         return Response {
@@ -182,6 +208,9 @@ async fn execute_checked(
     let mut out = transfer(req, vars, cancel, jar, progress).await;
     if out.error.is_empty() && !req.rules.is_empty() {
         out.checks = runner::evaluate(&out, &req.rules, vars).0;
+    }
+    if let Some(check) = crate::contract::check(req, &out, models) {
+        out.checks.push(check);
     }
     out
 }

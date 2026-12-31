@@ -414,7 +414,8 @@ async fn auth_and_secrets_are_separate_from_the_summary() {
             ..Row::new("X-Custom", "private-field")
         }],
         body_kind: "json".into(),
-        body: r#"{"privateKey":"private-body","item":"not-private"}"#.into(),
+        body: r#"{"privateKey":"private-body","item":"not-private","pin":"private-pin","inner":{"k":"private-ref"}}"#.into(),
+        request_schema: r##"{"properties":{"pin":{"format":"password"},"inner":{"$ref":"#/components/schemas/Item"}}}"##.into(),
         ..Request::new()
     };
     let vars = Vars::new();
@@ -425,8 +426,18 @@ async fn auth_and_secrets_are_separate_from_the_summary() {
         .await
         .unwrap();
     assert_eq!(built.headers()["authorization"], "Basic dGVzdDp0ZXN0");
+    assert_eq!(
+        built.body().unwrap().as_bytes().unwrap(),
+        req.body.as_bytes()
+    );
     let summary = request::summary(&built, &req, true, &req.url);
-    for private in ["dGVzdDp0ZXN0", "private-field", "private-body"] {
+    for private in [
+        "dGVzdDp0ZXN0",
+        "private-field",
+        "private-body",
+        "private-pin",
+        "private-ref",
+    ] {
         assert!(!summary.contains(private), "{summary}");
     }
     assert!(summary.contains("not-private"));
@@ -659,4 +670,54 @@ async fn nonstream_message_retains_body_without_guessing_first_token() {
     assert!(!output.streaming);
     assert_eq!(output.first_token_ms, None);
     assert_eq!(output.text, "hello");
+}
+
+#[tokio::test]
+async fn a_reference_uses_the_supplied_models_and_preserves_http_and_rule_results() {
+    const REPLY: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"qty\":3}";
+    let (url, seen) = wire(vec![REPLY; 4]).await;
+    let mut req = Request {
+        url,
+        validate_response: true,
+        schema: r##"{"$ref":"#/components/schemas/Order"}"##.into(),
+        rules: vec![Rule {
+            source: "status".into(),
+            op: "eq".into(),
+            expected: "200".into(),
+            ..Default::default()
+        }],
+        ..Request::new()
+    };
+    let vars = Vars::new();
+    let models = |kind| {
+        BTreeMap::from([(
+            "Order".into(),
+            serde_json::json!({"type":"object","required":["qty"],"properties":{"qty":{"type":kind}}}),
+        )])
+    };
+    let valid =
+        execute_with_models(&req, &vars, CancellationToken::new(), &models("integer")).await;
+    assert_eq!(valid.checks.len(), 2);
+    assert!(valid.checks.iter().all(|c| c.passed));
+    let invalid = execute_live_with_models(
+        &req,
+        &vars,
+        CancellationToken::new(),
+        Arc::new(Jar::default()),
+        &models("string"),
+        |_| {},
+    )
+    .await;
+    assert!(invalid.error.is_empty());
+    assert_eq!(invalid.status, 200);
+    assert_eq!(invalid.body, valid.body);
+    assert!(invalid.checks[0].passed && !invalid.checks[1].passed);
+    assert!(invalid.checks[1].actual.contains("qty"));
+    let unresolved = execute(&req, &vars, CancellationToken::new()).await;
+    assert!(!unresolved.checks[1].passed);
+    req.validate_response = false;
+    let off = execute(&req, &vars, CancellationToken::new()).await;
+    assert_eq!(off.checks.len(), 1);
+    assert_eq!(seen.await.unwrap().len(), 4);
 }

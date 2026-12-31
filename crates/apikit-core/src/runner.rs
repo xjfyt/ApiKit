@@ -1,5 +1,7 @@
 //! Scenario execution. Each invocation sees one immutable project snapshot.
 //! Each row starts with fresh variables and a fresh cookie jar.
+#[cfg(test)]
+mod branch_tests;
 mod dataset;
 mod plan;
 mod rules;
@@ -8,7 +10,10 @@ mod tests;
 
 pub use dataset::dataset;
 pub(crate) use plan::planned_wait_ms_with;
-pub use plan::{planned_delay_ms, planned_steps, planned_wait_ms, validate_options, validate_step};
+pub use plan::{
+    planned_delay_ms, planned_entries, planned_positions, planned_positions_for_rows,
+    planned_steps, planned_wait_ms, validate_options, validate_step,
+};
 pub use rules::capture_name;
 pub use rules::evaluate;
 
@@ -97,7 +102,7 @@ pub fn destinations(project: &Project, scene: &Scenario) -> Result<BTreeSet<Stri
         if let Some(values) = data.get(row) {
             vars.extend(values.clone());
         }
-        for (_, key, options) in plan::steps(scene) {
+        for (_, key, options, _) in plan::steps(scene) {
             if options.disabled {
                 continue;
             }
@@ -243,23 +248,28 @@ pub async fn run_with(
             );
         }
         let mut current = ExecutionRow {
+            project,
             vars: context,
             secret_names,
             jar: Arc::new(http::Jar::default()),
         };
         let mut failed = None;
-        for (step, key, options) in plan::steps(scene) {
+        let mut take_else = false;
+        for (step, key, options, cycle) in plan::steps(scene) {
             let req = requests.get(key.as_str()).copied();
             let entry = |iteration| StepResult {
                 row,
                 step,
+                cycle,
                 iteration,
                 request_id: key.clone(),
                 name: req.map_or_else(|| "未找到接口".into(), |r| r.name.clone()),
                 ..StepResult::default()
             };
-            // Test the condition once, before any iteration has changed the row.
-            // A bypassed step gets one report entry regardless of its repeat count.
+            // Only the very next position can consume a failed condition.
+            // Do not re-evaluate after a capture, or treat a disabled IF,
+            // a failed assertion or cancellation as permission to run ELSE.
+            let preceding_if_was_false = std::mem::take(&mut take_else);
             let bypass = if cancel.is_cancelled() {
                 Some(("cancelled", String::new()))
             } else if let Some(idx) = failed {
@@ -268,7 +278,11 @@ pub async fn run_with(
                 Some(("skip", "前序数据行未通过，场景已停止".into()))
             } else if options.disabled {
                 Some(("skip", "步骤已停用".into()))
+            } else if options.op == "else" {
+                (!preceding_if_was_false).then(|| ("skip", "未进入 ELSE 分支".into()))
             } else if !options.matches(&current.vars) {
+                take_else = scene.options.get(step + 1).is_some_and(|o| o.op == "else")
+                    && !options.masked_input(&current.vars);
                 Some(("skip", "未满足执行条件".into()))
             } else {
                 None
@@ -314,6 +328,7 @@ pub async fn run_with(
 }
 
 struct ExecutionRow<'a> {
+    project: &'a Project,
     vars: Vars,
     secret_names: Vec<&'a str>,
     jar: Arc<http::Jar>,
@@ -332,16 +347,7 @@ impl<'a> ExecutionRow<'a> {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            run_step(
-                transport,
-                req,
-                &self.vars,
-                &self.secret_names,
-                self.jar.clone(),
-                cancel.clone(),
-                result,
-            )
-            .await
+            run_step(transport, req, self, cancel.clone(), result).await
         };
         let captures = tokio::select! {
             biased;
@@ -370,13 +376,12 @@ impl<'a> ExecutionRow<'a> {
 async fn run_step(
     transport: &impl Transport,
     req: &Request,
-    context: &Vars,
-    secret_names: &[&str],
-    jar: Arc<http::Jar>,
+    row: &ExecutionRow<'_>,
     cancel: CancellationToken,
     result: &mut StepResult,
 ) -> Vars {
     result.state = "error".into();
+    let context = &row.vars;
     let assignments;
     let vars = if req.pre.is_empty() {
         context
@@ -402,7 +407,9 @@ async fn run_step(
             return Vars::new();
         }
     }
-    let response = transport.execute(req, vars, cancel.clone(), jar).await;
+    let response = transport
+        .execute(req, vars, cancel.clone(), row.jar.clone())
+        .await;
     result.elapsed_ms = response.elapsed_ms;
     result.elapsed_us = response.elapsed_us;
     result.status = response.status;
@@ -421,7 +428,7 @@ async fn run_step(
     let mut secrets = Vec::new();
     let credentials = http::resolve(&req.auth_value, vars).unwrap_or_default();
     secrets.push(credentials.as_str());
-    for name in secret_names {
+    for name in &row.secret_names {
         if let Some(value) = vars.get(*name) {
             secrets.push(value.as_str());
         }
@@ -449,6 +456,9 @@ async fn run_step(
         }
     }
     let (mut checks, captures) = rules::evaluate_private(&response, &req.rules, vars, &secrets);
+    if let Some(check) = crate::contract::check(req, &response, &row.project.models) {
+        checks.push(check);
+    }
     if !req
         .rules
         .iter()
