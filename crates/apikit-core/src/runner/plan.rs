@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 const MAX_STEPS: usize = 10_000;
+const MAX_GROUPS: usize = 8;
+const MAX_CONDITIONS: usize = 8;
 
 /// Check the saved settings even when a step is disabled. A scene can be saved
 /// while empty or entirely disabled, but cannot yield a passing run that way.
@@ -26,12 +28,43 @@ pub fn validate_step(options: &StepOptions) -> Result<(), String> {
     if options.delay_ms > 60_000 {
         return Err("每次执行前最多等待 60,000 毫秒".into());
     }
-    match options.op.as_str() {
-        "" => return Ok(()),
-        "eq" | "ne" | "contains" | "exists" | "missing" => {}
-        _ => return Err("执行条件不受支持".into()),
+    // Older runners reject the new operator even when their deserializer
+    // ignores the group data. Never accept groups as an unconditional step.
+    if options.op != "groups" {
+        if !options.groups.is_empty() {
+            return Err("条件组与执行模式不匹配".into());
+        }
+        if options.op.is_empty() {
+            return Ok(());
+        }
+        return validate_condition(&options.variable, &options.op);
     }
-    let key = options.variable.trim();
+    if !options.variable.is_empty() || !options.expected.is_empty() {
+        return Err("条件组不能与单条条件混用".into());
+    }
+    if !(1..=MAX_GROUPS).contains(&options.groups.len()) {
+        return Err(format!("请设置 1 至 {MAX_GROUPS} 个条件组"));
+    }
+    for (i, group) in options.groups.iter().enumerate() {
+        if !(1..=MAX_CONDITIONS).contains(&group.len()) {
+            return Err(format!(
+                "第 {} 组需设置 1 至 {MAX_CONDITIONS} 条条件",
+                i + 1
+            ));
+        }
+        for (j, item) in group.iter().enumerate() {
+            validate_condition(&item.variable, &item.op)
+                .map_err(|why| format!("第 {} 组第 {} 条 · {why}", i + 1, j + 1))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_condition(variable: &str, op: &str) -> Result<(), String> {
+    if !matches!(op, "eq" | "ne" | "contains" | "exists" | "missing") {
+        return Err("执行条件不受支持".into());
+    }
+    let key = variable.trim();
     if key.is_empty()
         || key.len() > 256
         || key.contains(['{', '}'])
@@ -56,26 +89,58 @@ impl StepOptions {
         self.repeat.max(1)
     }
 
-    /// Compare the row's existing value before local step assignments. A missing
-    /// key must not silently satisfy a negative comparison such as "not equal".
+    /// Inspect even inactive fields when filtering archives and drafts.
+    pub(crate) fn operands_mut(&mut self) -> impl Iterator<Item = (&str, &mut String)> {
+        std::iter::once((self.variable.as_str(), &mut self.expected)).chain(
+            self.groups
+                .iter_mut()
+                .flatten()
+                .map(|item| (item.variable.as_str(), &mut item.expected)),
+        )
+    }
+
+    /// Check every literal before evaluating any alternative. A redacted
+    /// comparison needs user input even if another branch might succeed.
+    pub fn needs_private_value(&self) -> bool {
+        let masked = |op: &str, expected: &str| {
+            matches!(op, "eq" | "ne" | "contains") && expected.contains(PRIVATE)
+        };
+        masked(&self.op, &self.expected)
+            || self
+                .groups
+                .iter()
+                .flatten()
+                .any(|item| masked(&item.op, &item.expected))
+    }
+
+    /// Decide once per row, before this step changes local assignments.
     pub(super) fn matches(&self, context: &Vars) -> bool {
-        if self.op.is_empty() {
-            return true;
-        }
-        let value = context.get(self.variable.trim());
-        // An exported placeholder must not turn a negative comparison into
-        // an instruction to send a request using an unavailable credential.
-        if value.is_some_and(|v| v.contains(PRIVATE)) {
-            return false;
-        }
         match self.op.as_str() {
-            "eq" => value == Some(&self.expected),
-            "ne" => value.is_some_and(|v| v != &self.expected),
-            "contains" => value.is_some_and(|v| v.contains(&self.expected)),
-            "exists" => value.is_some(),
-            "missing" => value.is_none(),
-            _ => false,
+            "" => self.groups.is_empty(),
+            "groups" => self.groups.iter().any(|group| {
+                !group.is_empty()
+                    && group
+                        .iter()
+                        .all(|item| compare(context, &item.variable, &item.op, &item.expected))
+            }),
+            _ => compare(context, &self.variable, &self.op, &self.expected),
         }
+    }
+}
+
+fn compare(context: &Vars, variable: &str, op: &str, expected: &str) -> bool {
+    let value = context.get(variable.trim()).map(String::as_str);
+    // Missing or redacted values cannot satisfy negative comparisons.
+    if value.is_some_and(|v| v.contains(PRIVATE)) {
+        return false;
+    }
+    match op {
+        "eq" => value == Some(expected),
+        "ne" => value.is_some_and(|v| v != expected),
+        "contains" => value.is_some_and(|v| v.contains(expected)),
+        "exists" => value.is_some(),
+        "missing" => value.is_none(),
+        _ => false,
     }
 }
 
@@ -100,9 +165,7 @@ pub(super) fn preflight<'a>(project: &'a Project, scene: &'a Scenario) -> Result
         if options.disabled {
             continue;
         }
-        if matches!(options.op.as_str(), "eq" | "ne" | "contains")
-            && options.expected.contains(PRIVATE)
-        {
+        if options.needs_private_value() {
             return Err(format!("第 {} 步的条件值已脱敏，请重新填写", step + 1));
         }
         let calls = options.iterations() * rows;

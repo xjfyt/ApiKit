@@ -89,11 +89,17 @@ record!(Response{
     checks: Vec<Check>,
     error: String
 });
+record!(StepCondition {
+    variable: String,
+    op: String,
+    expected: String
+});
 record!(StepOptions {
     disabled: bool,
     variable: String,
     op: String,
     expected: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")] groups: Vec<Vec<StepCondition>>,
     repeat: usize,
     delay_ms: u64
 });
@@ -120,6 +126,8 @@ record!(Report {
     name: String,
     created: u64,
     #[serde(skip_serializing_if = "Option::is_none")] duration_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] suite_duration_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] suite_parallelism: Option<usize>,
     steps: Vec<StepResult>,
     passed: bool
 });

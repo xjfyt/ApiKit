@@ -308,6 +308,7 @@ pub(super) fn report(r: &Report) -> Value {
         })
         .collect::<Vec<_>>();
     json!({"id":r.id,"scene_id":r.scene_id,"suite_id":r.suite_id,"run_id":r.run_id,
+      "suite_duration_us":r.suite_duration_us,"suite_parallelism":r.suite_parallelism,
       "created":r.created,"passed":r.passed,"duration_us":r.duration_us,"steps":steps,
       "total":r.steps.len(),"truncated":steps.len()!=r.steps.len()})
 }

@@ -72,6 +72,38 @@ fn fixture() -> Project {
 }
 
 #[test]
+fn grouped_conditions_keep_their_shape_but_exclude_local_inputs() {
+    let mut p = fixture();
+    p.scenarios[0].options.push(
+        serde_json::from_value(json!({
+            "op":"groups","groups":[
+                [{"variable":"page","op":"eq","expected":"1"}],
+                [{"variable":"target","op":"ne","expected":"http://localhost:8080"},
+                 {"variable":"token","op":"eq","expected":"private-marker"}]
+            ]
+        }))
+        .unwrap(),
+    );
+    let clean = snapshot(&p).unwrap();
+    let groups = &clean.scenarios[0].options[0].groups;
+    assert_eq!(groups[0][0].expected, "1");
+    assert!(groups[1].iter().all(|item| item.expected == PRIVATE));
+    assert_eq!(snapshot(&clean).unwrap(), clean);
+    assert!(crate::runner::planned_steps(&clean, &clean.scenarios[0]).is_err());
+    let baseline = snapshot(&fixture()).unwrap();
+    let patch = delta::between(&baseline, &clean);
+    assert!(!patch.to_string().contains("private-marker"));
+    let downloaded = delta::apply(&baseline, patch).unwrap();
+    assert_eq!(snapshot(&local_copy(&downloaded).unwrap()).unwrap(), clean);
+    // Do not attach the original private operand to a changed alternative.
+    let mut remote = clean.clone();
+    remote.scenarios[0].options[0].groups[0][0].expected = "2".into();
+    assert!(apply_update(&p, &remote).is_err());
+    p.scenarios[0].options[0].groups[1][0].variable = "http://localhost:8081".into();
+    assert!(snapshot(&p).is_err());
+}
+
+#[test]
 fn cloud_projection_is_stable_and_minimal() {
     let mut p = fixture();
     let r = &mut p.requests[0];

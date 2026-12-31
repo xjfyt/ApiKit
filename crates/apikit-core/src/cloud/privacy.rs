@@ -195,8 +195,10 @@ pub(super) fn clean(project: &Project) -> Result<Project, String> {
         label(&scene.folder)?;
         dataset(&mut scene.data)?;
         for option in &mut scene.options {
-            label(&option.variable)?;
-            mask(&mut option.expected);
+            for (variable, value) in option.operands_mut() {
+                label(variable)?;
+                mask(value);
+            }
         }
     }
     // Publishing only the visible subset would silently change suite coverage.

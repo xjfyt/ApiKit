@@ -244,6 +244,8 @@ fn report_never_includes_values_or_error_text() {
         scene_id: "scene".into(),
         suite_id: "suite".into(),
         run_id: "run".into(),
+        suite_duration_us: Some(123_456),
+        suite_parallelism: Some(3),
         steps: vec![StepResult {
             iteration: 2,
             checks: vec![crate::Check {
@@ -262,6 +264,8 @@ fn report_never_includes_values_or_error_text() {
     assert_eq!(result["scene_id"], "scene");
     assert_eq!(result["suite_id"], "suite");
     assert_eq!(result["run_id"], "run");
+    assert_eq!(result["suite_duration_us"], 123_456);
+    assert_eq!(result["suite_parallelism"], 3);
     assert_eq!(result["steps"][0]["iteration"], 3);
     assert_eq!(result["steps"][0]["failed_checks"], json!([1]));
 }
@@ -481,9 +485,12 @@ async fn roundtrip() {
             ..Default::default()
         },
         StepOptions {
-            variable: "hidden-condition-key".into(),
-            op: "eq".into(),
-            expected: "hidden-condition-value".into(),
+            op: "groups".into(),
+            groups: vec![vec![crate::StepCondition {
+                variable: "hidden-condition-key".into(),
+                op: "eq".into(),
+                expected: "hidden-condition-value".into(),
+            }]],
             ..Default::default()
         },
         StepOptions {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Dataset, StepOptions};
+use crate::{Dataset, StepCondition, StepOptions};
 use std::sync::Mutex;
 
 // A transport which never touches a socket. Return the call number as a
@@ -50,6 +50,108 @@ fn when(key: &str, op: &str, expected: &str) -> StepOptions {
         expected: expected.into(),
         ..Default::default()
     }
+}
+
+fn condition(variable: &str, op: &str, expected: &str) -> StepCondition {
+    StepCondition {
+        variable: variable.into(),
+        op: op.into(),
+        expected: expected.into(),
+    }
+}
+
+fn grouped(groups: Vec<Vec<StepCondition>>) -> StepOptions {
+    StepOptions {
+        op: "groups".into(),
+        groups,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn group_preflight_bounds_both_levels_and_rejects_mixed_modes() {
+    let c = condition("qty", "eq", "2");
+    let max = grouped(vec![vec![c.clone(); 8]; 8]);
+    assert!(validate_step(&max).is_ok());
+    let mut mixed = when("sku", "exists", "");
+    mixed.groups = vec![vec![c.clone()]];
+    let mut stale = max.clone();
+    stale.expected = "leftover".into();
+    for mut option in [
+        grouped(vec![]),
+        grouped(vec![vec![]]),
+        grouped(vec![vec![c.clone(); 9]]),
+        grouped(vec![vec![c.clone()]; 9]),
+        grouped(vec![vec![condition("sku", "", "")]]),
+        grouped(vec![vec![condition("sku", "groups", "")]]),
+        grouped(vec![vec![condition("{{sku}}", "ne", "")]]),
+        mixed,
+        stale,
+    ] {
+        assert!(validate_step(&option).is_err());
+        option.disabled = true;
+        assert!(validate_step(&option).is_err());
+    }
+    let old = when("sku", "exists", "");
+    assert!(serde_json::to_value(old).unwrap().get("groups").is_none());
+}
+
+#[tokio::test]
+async fn any_complete_group_matches_once_per_row_before_repeating() {
+    let lookup = request("https://example.test", vec![capture("$.token", "alias")]);
+    let price = request("https://example.test", vec![]);
+    let rows = dataset("sku,qty\nA17,1\nB32,3\nA17,2\nB32,1").unwrap();
+    let (project, mut scene) = scenario(vec![lookup, price], rows);
+    let options = grouped(vec![
+        vec![condition("sku", "eq", "A17"), condition("qty", "eq", "2")],
+        vec![
+            condition("alias", "contains", "secret-"),
+            condition("sku", "eq", "B32"),
+            condition("qty", "ne", "1"),
+            condition("limit", "missing", ""),
+        ],
+        vec![condition("absent", "ne", "x")],
+    ]);
+    scene.options = vec![
+        StepOptions::default(),
+        StepOptions {
+            repeat: 2,
+            ..options
+        },
+    ];
+    assert_eq!(planned_steps(&project, &scene).unwrap(), 12);
+    let network = Trace::default();
+    let report = trace(&project, &scene, &network).await;
+    assert_eq!(
+        states(&report),
+        [
+            "pass", "skip", "pass", "pass", "pass", "pass", "pass", "pass", "pass", "skip"
+        ]
+    );
+    assert!(report.passed);
+    assert_eq!(network.calls.lock().unwrap().len(), 8);
+    assert!(!serde_json::to_string(&report).unwrap().contains("secret-"));
+}
+
+#[tokio::test]
+async fn preflight_inspects_masked_operands_even_in_an_unused_alternative() {
+    let (project, mut scene) = scenario(vec![request("https://example.test", vec![])], vec![]);
+    let mut options = grouped(vec![
+        vec![condition("unused", "missing", "")],
+        vec![
+            condition("q", "exists", ""),
+            condition("alias", "ne", store::PRIVATE),
+        ],
+    ]);
+    assert!(validate_step(&options).is_ok());
+    scene.options.push(options.clone());
+    let network = Trace::default();
+    assert!(planned_steps(&project, &scene).is_err());
+    assert!(!trace(&project, &scene, &network).await.passed);
+    assert!(network.calls.lock().unwrap().is_empty());
+    options.groups[1][1].expected = "other".into();
+    options.groups[0][0] = condition("masked", "ne", "x");
+    assert!(!options.matches(&Vars::from([("masked".into(), store::PRIVATE.into())])));
 }
 
 #[test]

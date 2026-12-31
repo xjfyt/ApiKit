@@ -107,6 +107,31 @@ fn private_comparisons_are_blocked_after_reopen_and_export() {
 }
 
 #[test]
+fn aliases_cannot_expose_later_private_operands_across_groups() {
+    let p: Project = serde_json::from_value(json!({
+        "id":"store","name":"商店",
+        "requests":[{"id":"r","rules":[{"path":"$.auth.password","op":"capture","expected":"alias"}]}],
+        "environments":[{"id":"hidden","vars":[{"key":"custom","secret":true}]}],
+        "scenarios":[{"id":"s","steps":["r"],"options":[{"op":"groups","groups":[
+            [{"op":"ne","variable":"alias2","expected":"MARKER"},{"op":"eq","variable":"page","expected":"2"}],
+            [{"op":"ne","variable":"custom","expected":"MARKER"},{"op":"eq","variable":"alias","expected":"MARKER2"}],
+            [{"op":"eq","variable":"token","expected":"MARKER3"}]
+        ]}]}]
+    })).unwrap();
+    let (safe, private) = privacy::local_copy(&p);
+    assert!(private);
+    let groups = &safe.scenarios[0].options[0].groups;
+    assert_eq!(groups[0][0].expected, PRIVATE);
+    assert_eq!(groups[0][1].expected, "2");
+    assert!(groups[1].iter().all(|c| c.expected == PRIVATE));
+    assert_eq!(groups[2][0].expected, PRIVATE);
+    assert_eq!(privacy::local_copy(&safe), (safe.clone(), false));
+    assert!(crate::runner::planned_steps(&safe, &safe.scenarios[0]).is_err());
+    assert!(!crate::import::export(&p).unwrap().contains("MARKER"));
+    assert!(!privacy::session_is_safe(&json!(p.scenarios[0].options)));
+}
+
+#[test]
 fn report_metadata_survives_but_only_fixed_skip_diagnostics_are_persisted() {
     let mut p = project();
     let reasons = [

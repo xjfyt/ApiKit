@@ -3,7 +3,7 @@
 //! explicitly, or supplied via a variable in a private environment row.
 
 use super::{MAX_AGE, MAX_HISTORY, MAX_REPORTS};
-use crate::{Project, Request, Row, StepOptions, Vars, now};
+use crate::{Project, Request, Row, Vars, now};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
@@ -356,15 +356,14 @@ impl Filter {
         }
     }
 
-    fn condition(&mut self, option: &mut StepOptions, private_inputs: &BTreeSet<&str>) {
-        let value = &mut option.expected;
+    fn condition(&mut self, variable: &str, value: &mut String, private_inputs: &BTreeSet<&str>) {
         if value.is_empty() || value == PRIVATE {
             return;
         }
         // Unlike request templates, comparison operands are *literal*. Never
         // leave a partial redaction in a condition such as "not equal" that
         // could silently enable a step when reopening the project.
-        let key = option.variable.trim();
+        let key = variable.trim();
         if sensitive(key) || private_inputs.contains(key) || self.known.contains(value) {
             self.mask_literal(value);
             return;
@@ -436,7 +435,20 @@ impl Filter {
             .filter(|key| !key.is_empty())
             .collect();
         for option in out.scenarios.iter_mut().flat_map(|s| &mut s.options) {
-            self.condition(option, &private_inputs);
+            for (variable, value) in option.operands_mut() {
+                self.condition(variable, value, &private_inputs);
+            }
+        }
+        // An earlier group may compare the same literal under a public
+        // alias. Finish collecting known private values before masking aliases.
+        if !self.known.is_empty() {
+            for option in out.scenarios.iter_mut().flat_map(|s| &mut s.options) {
+                for (_, value) in option.operands_mut() {
+                    if !value.is_empty() && value != PRIVATE && self.known.contains(value) {
+                        *value = PRIVATE.into();
+                    }
+                }
+            }
         }
         out
     }

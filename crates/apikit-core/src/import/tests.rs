@@ -60,7 +60,11 @@ fn suites_and_conditions_round_trip_in_scene_order_with_fresh_ids() {
     let source = &mut input["project"];
     source["scenarios"][0]["options"] = json!([
         {"variable":"isbn","op":"eq","expected":"1001","repeat":3,"delay_ms":15},
-        {"disabled":true}
+        {"disabled":true},
+        {"op":"groups","groups":[
+            [{"variable":"isbn","op":"eq","expected":"1001"},{"variable":"draft","op":"missing"}],
+            [{"variable":"override","op":"exists"}]
+        ]}
     ]);
     source["scenarios"]
         .as_array_mut()
@@ -85,6 +89,8 @@ fn suites_and_conditions_round_trip_in_scene_order_with_fresh_ids() {
     assert_eq!(options, &p.scenarios[0].options);
     assert_eq!(options[0].expected, "1001");
     assert!(options[1].disabled);
+    assert_eq!(options[2].groups[0][0].expected, "1001");
+    assert_eq!(options[2].groups[1][0].variable, "override");
     assert_eq!(
         crate::runner::planned_steps(&copy, &copy.scenarios[0]).unwrap(),
         4
@@ -111,6 +117,10 @@ fn invalid_suite_links_and_step_options_are_rejected_before_rekeying() {
         json!([{"delay_ms":60001}]),
         json!([{"op":"eq","variable":" "}]),
         json!([{"op":"other"}]),
+        json!([{"op":"groups"}]),
+        json!([{"op":"groups","groups":[[]]}]),
+        json!([{"groups":[[{"variable":"x","op":"exists"}]]}]),
+        json!([{"op":"groups","groups":[[{"variable":"x","op":"bad"}]]}]),
         json!([{}, {}, {}, {}]),
     ] {
         input["project"]["scenarios"][0]["options"] = options;
