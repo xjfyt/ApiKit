@@ -62,10 +62,81 @@ fn legacy_sqlite_projects_keep_default_module_and_revision() {
     .unwrap();
     let mut p = db.projects().unwrap().remove(0);
     assert!(p.modules.is_empty() && p.requests[0].module_id.is_empty());
+    assert!(p.suites.is_empty());
     assert!(!p.requests[0].quick);
     db.save(&mut p).unwrap();
     assert_eq!(p.revision, 8);
     assert_eq!(db.projects().unwrap()[0], p);
+}
+
+#[test]
+fn private_comparisons_are_blocked_after_reopen_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p: Project = serde_json::from_value(json!({
+        "id":"store","name":"商店",
+        "requests":[{"id":"r","rules":[{"path":"$.auth.password","op":"capture","expected":"alias"}]}],
+        "environments":[{"id":"hidden","vars":[{"key":"custom","secret":true}]}],
+        "scenarios":[{"id":"s","steps":["r","r","r","r","r"],"options":[
+            {"op":"ne","variable":"token","expected":"{{MARKER}}"},
+            {"op":"eq","variable":"custom","expected":"MARKER2"},
+            {"op":"eq","variable":"alias","expected":"MARKER3"},
+            {"op":"contains","variable":"q","expected":"https://example.test?q=1&key=MARKER4"},
+            {"op":"eq","variable":"page","expected":"3","repeat":2,"delay_ms":5}
+        ]}],
+        "suites":[{"id":"suite","name":"商店回归","scene_ids":["s"]}]
+    })).unwrap();
+    assert!(db.save(&mut p).unwrap());
+    let saved = db.projects().unwrap().remove(0);
+    assert_eq!(p.scenarios[0].options[0].expected, "{{MARKER}}");
+    assert_eq!(saved.suites, p.suites);
+    assert!(
+        saved.scenarios[0].options[..4]
+            .iter()
+            .all(|o| o.expected == PRIVATE)
+    );
+    assert_eq!(saved.scenarios[0].options[4], p.scenarios[0].options[4]);
+    assert!(!serde_json::to_string(&saved).unwrap().contains("MARKER"));
+    assert!(!crate::import::export(&p).unwrap().contains("MARKER"));
+    assert!(crate::runner::planned_steps(&saved, &saved.scenarios[0]).is_err());
+    assert_eq!(privacy::local_copy(&saved), (saved, false));
+    assert!(
+        db.save_session(r#"{"variable":"api_key","expected":"MARKER"}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn report_metadata_survives_but_only_fixed_skip_diagnostics_are_persisted() {
+    let mut p = project();
+    let reasons = [
+        "未满足执行条件",
+        "步骤已停用",
+        "第 1 步未通过，本行已停止",
+        "前序数据行未通过，场景已停止",
+        "未满足执行条件 MARKER",
+        "第 MARKER 步未通过，本行已停止",
+    ];
+    p.reports.push(Report {
+        suite_id: "suite".into(),
+        run_id: "run".into(),
+        steps: reasons
+            .iter()
+            .map(|s| StepResult {
+                iteration: 2,
+                state: "skip".into(),
+                error: s.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let report = privacy::local_copy(&p).0.reports.remove(0);
+    assert_eq!(report.suite_id, "suite");
+    assert_eq!(report.run_id, "run");
+    assert_eq!(report.steps[..4], p.reports[0].steps[..4]);
+    assert!(report.steps[4..].iter().all(|s| s.error == "请求未完成"));
+    assert!(sanitized(&p).reports.is_empty());
 }
 
 #[test]

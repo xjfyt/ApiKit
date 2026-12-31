@@ -194,6 +194,17 @@ pub(super) fn clean(project: &Project) -> Result<Project, String> {
         label(&scene.name)?;
         label(&scene.folder)?;
         dataset(&mut scene.data)?;
+        for option in &mut scene.options {
+            label(&option.variable)?;
+            mask(&mut option.expected);
+        }
+    }
+    // Publishing only the visible subset would silently change suite coverage.
+    let scenes: HashSet<_> = p.scenarios.iter().map(|s| s.id.as_str()).collect();
+    p.suites
+        .retain(|s| s.scene_ids.iter().all(|id| scenes.contains(id.as_str())));
+    for suite in &p.suites {
+        label(&suite.name)?;
     }
     Ok(p)
 }

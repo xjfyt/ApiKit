@@ -55,6 +55,86 @@ fn project_copy_rebinds_module_owners_and_reusable_datasets() {
 }
 
 #[test]
+fn suites_and_conditions_round_trip_in_scene_order_with_fresh_ids() {
+    let mut input = resource_package();
+    let source = &mut input["project"];
+    source["scenarios"][0]["options"] = json!([
+        {"variable":"isbn","op":"eq","expected":"1001","repeat":3,"delay_ms":15},
+        {"disabled":true}
+    ]);
+    source["scenarios"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"s2","steps":["a"]}));
+    source["suites"] = json!([
+        {"id":"t","name":"库存回归","scene_ids":["s2","s"],"stop_on_fail":true},
+        {"id":"empty","name":"待配置"}
+    ]);
+    let (p, warnings) = parse(&input.to_string()).unwrap();
+    assert!(warnings.is_empty());
+    let (copy, _) = parse(&export(&p).unwrap()).unwrap();
+    let suite = &copy.suites[0];
+    assert!(suite.stop_on_fail && copy.suites[1].scene_ids.is_empty());
+    assert_ne!(suite.id, p.suites[0].id);
+    assert_ne!(suite.scene_ids, p.suites[0].scene_ids);
+    assert_eq!(
+        suite.scene_ids,
+        [copy.scenarios[1].id.clone(), copy.scenarios[0].id.clone()]
+    );
+    let options = &copy.scenarios[0].options;
+    assert_eq!(options, &p.scenarios[0].options);
+    assert_eq!(options[0].expected, "1001");
+    assert!(options[1].disabled);
+    assert_eq!(
+        crate::runner::planned_steps(&copy, &copy.scenarios[0]).unwrap(),
+        4
+    );
+}
+
+#[test]
+fn invalid_suite_links_and_step_options_are_rejected_before_rekeying() {
+    let mut input = resource_package();
+    for suites in [
+        json!([{"id":"t","name":"x","scene_ids":["s","s"]}]),
+        json!([{"id":"t","name":"x","scene_ids":["missing"]}]),
+        json!([{"id":"t","name":"x"},{"id":"t","name":"y"}]),
+        json!([{"id":"t","name":"x"},{"id":"q","name":" x "}]),
+        json!([{"id":"t","name":" "}]),
+        json!([{"id":"","name":"x"}]),
+    ] {
+        input["project"]["suites"] = suites;
+        assert!(parse(&input.to_string()).is_err());
+    }
+    input["project"]["suites"] = json!([]);
+    for options in [
+        json!([{"repeat":101}]),
+        json!([{"delay_ms":60001}]),
+        json!([{"op":"eq","variable":" "}]),
+        json!([{"op":"other"}]),
+        json!([{}, {}, {}, {}]),
+    ] {
+        input["project"]["scenarios"][0]["options"] = options;
+        assert!(parse(&input.to_string()).is_err());
+    }
+    let (mut p, _) = parse(&resource_package().to_string()).unwrap();
+    p.scenarios = (0..101)
+        .map(|_| Scenario {
+            id: id(),
+            ..Default::default()
+        })
+        .collect();
+    p.suites.push(crate::Suite {
+        id: id(),
+        name: "回归".into(),
+        scene_ids: p.scenarios.iter().map(|s| s.id.clone()).collect(),
+        ..Default::default()
+    });
+    assert!(export(&p).is_err());
+    p.suites[0].scene_ids.pop();
+    assert!(export(&p).is_ok());
+}
+
+#[test]
 fn reject_ambiguous_or_dangling_resource_references() {
     for path in [
         "/modules/0/id",
@@ -90,6 +170,7 @@ fn legacy_packages_default_to_normal_requests_and_inline_data() {
     assert!(!p.requests[0].quick);
     assert!(p.requests[0].module_id.is_empty());
     assert!(p.scenarios[0].dataset_id.is_empty());
+    assert!(p.scenarios[0].options.is_empty() && p.suites.is_empty());
     assert_eq!(p.scenarios[0].data[0]["size"], "4");
     assert_eq!(p.scenarios[0].steps[0], p.requests[0].id);
 }

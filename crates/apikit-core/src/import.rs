@@ -46,6 +46,7 @@ pub fn parse(input: &str) -> Result<(Project, Vec<String>), String> {
         && draft.project.modules.is_empty()
         && draft.project.datasets.is_empty()
         && draft.project.scenarios.is_empty()
+        && draft.project.suites.is_empty()
     {
         draft.warn("项目中没有可导入的接口、模型、文档或测试资源");
     }
@@ -103,6 +104,7 @@ fn check_size(p: &Project) -> Result<(), String> {
     if [
         p.requests.len(),
         p.scenarios.len(),
+        p.suites.len(),
         p.models.len(),
         p.modules.len(),
         p.documents.len(),
@@ -140,7 +142,8 @@ pub(crate) fn validate(p: &Project) -> Result<(), String> {
     let datasets = ids(p.datasets.iter().map(|d| &d.id), "数据集")?;
     let envs = ids(p.environments.iter().map(|e| &e.id), "环境")?;
     ids(p.documents.iter().map(|d| &d.id), "文档")?;
-    ids(p.scenarios.iter().map(|s| &s.id), "场景")?;
+    let scenarios = ids(p.scenarios.iter().map(|s| &s.id), "场景")?;
+    ids(p.suites.iter().map(|s| &s.id), "测试套件")?;
     if p.requests
         .iter()
         .map(|r| &r.module_id)
@@ -168,6 +171,26 @@ pub(crate) fn validate(p: &Project) -> Result<(), String> {
         if s.steps.iter().any(|r| !requests.contains(r)) {
             return Err("场景引用了不存在的接口，请先修复源项目".into());
         }
+        crate::runner::validate_options(s)?;
+    }
+    let mut names = BTreeSet::new();
+    for suite in &p.suites {
+        let name = suite.name.trim();
+        if name.is_empty() || !names.insert(name) {
+            return Err("测试套件名称不能为空或重复".into());
+        }
+        if suite.scene_ids.len() > 100 {
+            return Err("单个测试套件最多包含 100 个场景".into());
+        }
+        let mut seen = BTreeSet::new();
+        for key in &suite.scene_ids {
+            if !scenarios.contains(key) {
+                return Err("测试套件引用了不存在的场景".into());
+            }
+            if !seen.insert(key) {
+                return Err("测试套件不能重复引用同一场景".into());
+            }
+        }
     }
     if !p.active_env.is_empty() && !envs.contains(&p.active_env) {
         return Err("项目引用了不存在的活动环境".into());
@@ -192,6 +215,7 @@ fn unpack(doc: Value) -> Result<Draft, String> {
     let modules = rekey(p.modules.iter_mut().map(|m| &mut m.id));
     let datasets = rekey(p.datasets.iter_mut().map(|d| &mut d.id));
     let requests = rekey(p.requests.iter_mut().map(|r| &mut r.id));
+    let scenes = rekey(p.scenarios.iter_mut().map(|s| &mut s.id));
     for owner in p
         .requests
         .iter_mut()
@@ -207,12 +231,17 @@ fn unpack(doc: Value) -> Result<Draft, String> {
         doc.id = id();
     }
     for s in &mut p.scenarios {
-        s.id = id();
         if !s.dataset_id.is_empty() {
             s.dataset_id = datasets.get(&s.dataset_id).ok_or("数据集引用缺失")?.clone();
         }
         for r in &mut s.steps {
             *r = requests.get(r).ok_or("接口引用缺失")?.clone();
+        }
+    }
+    for suite in &mut p.suites {
+        suite.id = id();
+        for scene in &mut suite.scene_ids {
+            *scene = scenes.get(scene).ok_or("场景引用缺失")?.clone();
         }
     }
     let old_active = std::mem::take(&mut p.active_env);

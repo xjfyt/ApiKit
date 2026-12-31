@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Dataset, Environment, History, Module, ProjectDoc, Report, Request, Row, Scenario,
-    store::PRIVATE,
+    Dataset, Environment, History, Module, ProjectDoc, Report, Request, Row, Scenario, StepOptions,
+    Suite, store::PRIVATE,
 };
 use serde_json::json;
 
@@ -42,6 +42,12 @@ fn fixture() -> Project {
             id: "scene".into(),
             steps: vec!["req".into(), "req".into()],
             dataset_id: "data".into(),
+            ..Default::default()
+        }],
+        suites: vec![Suite {
+            id: "suite".into(),
+            name: "商品回归".into(),
+            scene_ids: vec!["scene".into()],
             ..Default::default()
         }],
         active_env: "local".into(),
@@ -97,11 +103,32 @@ fn cloud_projection_is_stable_and_minimal() {
     p.scenarios[0]
         .data
         .push([("target".into(), "http://10.0.0.1".into())].into());
+    p.scenarios[0].options = vec![
+        StepOptions {
+            variable: "target".into(),
+            op: "ne".into(),
+            expected: "http://localhost:8080".into(),
+            ..Default::default()
+        },
+        StepOptions {
+            variable: "access_token".into(),
+            op: "eq".into(),
+            expected: "private-key".into(),
+            ..Default::default()
+        },
+    ];
     let clean = snapshot(&p).unwrap();
     assert_eq!(snapshot(&clean).unwrap(), clean);
     assert!(clean.id.is_empty() && clean.revision == 0);
     assert!(clean.environments.is_empty() && clean.active_env.is_empty());
     assert!(clean.history.is_empty() && clean.reports.is_empty());
+    assert!(
+        clean.scenarios[0]
+            .options
+            .iter()
+            .all(|o| o.expected == PRIVATE)
+    );
+    assert!(crate::runner::planned_steps(&clean, &clean.scenarios[0]).is_err());
     let wire = serde_json::to_string(&clean).unwrap();
     for term in [
         "private-",
@@ -151,9 +178,19 @@ fn local_targets_and_dependent_scenarios_stay_on_device() {
         });
         p.requests.push(req);
     }
+    p.suites.insert(
+        0,
+        Suite {
+            id: "mixed".into(),
+            name: "本地与线上".into(),
+            scene_ids: p.scenarios.iter().map(|s| s.id.clone()).collect(),
+            ..Default::default()
+        },
+    );
     let public = snapshot(&p).unwrap();
     assert_eq!(public.requests.len(), 1);
     assert_eq!(public.scenarios.len(), 1);
+    assert_eq!(public.suites, p.suites[1..]);
     assert_eq!(apply_update(&p, &public).unwrap(), p);
     for url in [
         "https://api.example.com",
@@ -178,6 +215,8 @@ fn fresh_copies_have_distinct_ids_and_reversible_references() {
     assert_eq!(a.model_modules["Item"], a.modules[0].id);
     assert_eq!(a.scenarios[0].steps, vec![a.requests[0].id.clone(); 2]);
     assert_eq!(a.scenarios[0].dataset_id, a.datasets[0].id);
+    assert_ne!(a.suites[0].id, b.suites[0].id);
+    assert_eq!(a.suites[0].scene_ids[0], a.scenarios[0].id);
     assert_eq!(a.revision, 0);
     assert!(a.environments.is_empty() && a.history.is_empty() && a.reports.is_empty());
     assert_eq!(snapshot(&a).unwrap(), snapshot(&p).unwrap());
@@ -281,4 +320,26 @@ fn no_op_pull_keeps_local_order() {
         apply_update(&local, &snapshot(&local).unwrap()).unwrap(),
         local
     );
+}
+
+#[test]
+fn private_resources_cannot_be_added_to_a_new_execution_path_by_suite_edits() {
+    let mut local = fixture();
+    local.requests[0].auth_value = "private-auth".into();
+    let mut remote = snapshot(&local).unwrap();
+    remote.suites[0].stop_on_fail = true;
+    assert_eq!(apply_update(&local, &remote).unwrap_err(), CONFLICT);
+    local.requests[0].auth_value.clear();
+    let merged = apply_update(&local, &remote).unwrap();
+    assert!(merged.suites[0].stop_on_fail);
+    assert!(merged.active_env.is_empty());
+
+    local.requests[0].url = "http://localhost:3000".into();
+    let mut remote = snapshot(&local).unwrap();
+    assert!(remote.suites.is_empty());
+    remote.suites.push(Suite {
+        scene_ids: Vec::new(),
+        ..local.suites[0].clone()
+    });
+    assert_eq!(apply_update(&local, &remote).unwrap_err(), CONFLICT);
 }

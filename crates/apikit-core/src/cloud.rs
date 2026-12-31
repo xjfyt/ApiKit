@@ -1,5 +1,6 @@
 //! Shared opt-in synchronization boundary. A cloud revision, a local SQLite
 //! revision and the stable resource identifiers are independent of each other.
+pub mod delta;
 mod privacy;
 pub mod public_host;
 mod text_filter;
@@ -24,6 +25,7 @@ fn map_ids(
         .chain(p.documents.iter_mut().map(|v| &mut v.id))
         .chain(p.datasets.iter_mut().map(|v| &mut v.id))
         .chain(p.scenarios.iter_mut().map(|v| &mut v.id))
+        .chain(p.suites.iter_mut().map(|v| &mut v.id))
     {
         map(key)?;
     }
@@ -38,8 +40,13 @@ fn map_ids(
     {
         map(owner)?;
     }
-    for step in p.scenarios.iter_mut().flat_map(|s| &mut s.steps) {
-        map(step)?;
+    for reference in p
+        .scenarios
+        .iter_mut()
+        .flat_map(|s| &mut s.steps)
+        .chain(p.suites.iter_mut().flat_map(|s| &mut s.scene_ids))
+    {
+        map(reference)?;
     }
     Ok(())
 }
@@ -78,6 +85,7 @@ fn localize(remote: &Project, local: &Project) -> Result<Project, String> {
         .chain(local.documents.iter().map(|v| &v.id))
         .chain(local.datasets.iter().map(|v| &v.id))
         .chain(local.scenarios.iter().map(|v| &v.id))
+        .chain(local.suites.iter().map(|v| &v.id))
         .collect();
     map_ids(&mut out, |key| {
         if !native.contains(key) {
@@ -165,7 +173,8 @@ fn protect_scenarios(local: &Project, base: &Project, out: &Project) -> Result<(
         let requests = changed(&a.requests, &b.requests, |v| &v.id);
         let datasets = changed(&a.datasets, &b.datasets, |v| &v.id);
         let scenes = changed(&a.scenarios, &b.scenarios, |v| &v.id);
-        out.scenarios
+        let scenes = out
+            .scenarios
             .iter()
             .filter(|s| {
                 scenes.contains(s.id.as_str())
@@ -173,9 +182,23 @@ fn protect_scenarios(local: &Project, base: &Project, out: &Project) -> Result<(
                     || s.steps.iter().any(|key| requests.contains(key.as_str()))
             })
             .map(|s| &s.id)
-            .collect::<HashSet<_>>()
+            .collect::<HashSet<_>>();
+        // A suite can indirectly start a scenario with local credentials.
+        // Track affected suites separately as IDs are scoped by resource kind.
+        let suites = changed(&a.suites, &b.suites, |v| &v.id);
+        let suites = out
+            .suites
+            .iter()
+            .filter(|s| {
+                suites.contains(s.id.as_str()) || s.scene_ids.iter().any(|key| scenes.contains(key))
+            })
+            .map(|s| &s.id)
+            .collect::<HashSet<_>>();
+        (scenes, suites)
     };
-    if !affected(base, local).is_disjoint(&affected(local, out)) {
+    let (private_scenes, private_suites) = affected(base, local);
+    let (new_scenes, new_suites) = affected(local, out);
+    if !private_scenes.is_disjoint(&new_scenes) || !private_suites.is_disjoint(&new_suites) {
         return Err(CONFLICT.into());
     }
     Ok(())
@@ -192,13 +215,15 @@ pub fn apply_update(local: &Project, remote: &Project) -> Result<Project, String
     let mut out = localize(remote, local)?;
     let execution_changed = out.requests != base.requests
         || out.datasets != base.datasets
-        || out.scenarios != base.scenarios;
+        || out.scenarios != base.scenarios
+        || out.suites != base.suites;
     preserve(&mut out.requests, &local.requests, &base.requests, |v| {
         &v.id
     })?;
     preserve(&mut out.scenarios, &local.scenarios, &base.scenarios, |v| {
         &v.id
     })?;
+    preserve(&mut out.suites, &local.suites, &base.suites, |v| &v.id)?;
     preserve(&mut out.datasets, &local.datasets, &base.datasets, |v| {
         &v.id
     })?;
