@@ -13,8 +13,12 @@ mod native;
 mod network;
 mod palette;
 mod projects;
+mod protocol;
+mod realtime;
 mod resources;
+mod scheduler;
 mod snippets;
+mod suites;
 mod theme;
 use motion::Part;
 mod request;
@@ -117,7 +121,7 @@ impl App {
     fn sync(&mut self) {
         if let Some(v) = &self.io.focus {
             self.work.change(&v.field, v.editor.text().to_owned());
-            if matches!(v.field, F::Url | F::Req(_) | F::Auto(_)) {
+            if matches!(v.field, F::Url | F::Req(_) | F::Auto(_) | F::Suites(_)) {
                 self.schedule()
             }
         }
@@ -185,7 +189,19 @@ impl App {
             | A::CloseDraft
             | A::CodeSent
             | A::Expand => self.io.motion.start(Part::Response),
-            A::SettingsPage(_)
+            A::Suites(
+                suites::Action::Pick
+                | suites::Action::Done
+                | suites::Action::Schedule
+                | suites::Action::Select(_)
+                | suites::Action::New,
+            )
+            | A::OpenProtocol(_)
+            | A::OpenRealtime(_)
+            | A::OpenSuites
+            | A::Realtime(realtime::Action::Close)
+            | A::Protocol(protocol::Action::Close | protocol::Action::Build)
+            | A::SettingsPage(_)
             | A::Auto(
                 automation::Action::Page(_)
                 | automation::Action::NewDataset
@@ -274,6 +290,7 @@ impl App {
             return;
         };
         if self.work.modal.is_none()
+            && !self.work.special_pane()
             && self.io.focus.as_ref().is_none_or(|f| f.field == F::Url)
             && text
                 .trim_start()
@@ -314,10 +331,20 @@ impl App {
             } else if self.work.tab_drag.cancel() || library::escape(&mut self.work) {
                 self.drag = None;
                 self.io.pressed = None;
+            } else if self.work.special_pane() {
+                if self.work.realtime.active() {
+                    self.act(A::Realtime(realtime::Action::Disconnect))
+                } else if self.io.focus.is_some() {
+                    self.io.focus = None;
+                } else {
+                    self.act(self.work.close_pane());
+                }
             } else if self.work.nav == 0 && self.work.tab().view.search {
                 self.act(A::Resp(response::Action::Search));
             } else if self.work.nav == 1 && self.work.running.is_some() {
                 self.act(A::Run)
+            } else if self.work.nav == 1 && self.work.suites.open && !self.work.suites.can_run() {
+                self.act(A::Suites(suites::Action::Done))
             } else if self.work.nav == 0 && self.work.tab().running.is_some() {
                 self.act(A::Send)
             } else if self.work.nav == 0
@@ -383,6 +410,7 @@ impl App {
             && self.io.focus.is_none()
             && self.work.nav == 0
             && self.work.popup.is_none()
+            && !self.work.special_pane()
             && self.work.tab().draft.is_none()
             && let Key::Character(c) = &key
         {
@@ -400,6 +428,7 @@ impl App {
             && self.io.focus.is_none()
             && self.work.nav == 0
             && self.work.popup.is_none()
+            && !self.work.special_pane()
             && let Some(state) = self.work.t().active_code()
         {
             if cmd && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("c")) && !repeat {
@@ -428,6 +457,29 @@ impl App {
                     .is_some_and(|f| f.field == F::Cloud(cloud::Field::Code))
             {
                 self.act(A::Cloud(cloud::Action::Pair));
+                return;
+            }
+            if !modal
+                && self.work.nav == 0
+                && self.work.realtime.open
+                && self
+                    .io
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.field == F::Realtime(realtime::Field::Search))
+            {
+                return;
+            }
+            if !modal
+                && self.work.nav == 0
+                && self.work.realtime.open
+                && self
+                    .io
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.field == F::Realtime(realtime::Field::Url))
+            {
+                self.act(A::Realtime(realtime::Action::Connect));
                 return;
             }
             if !modal && cmd {
@@ -481,6 +533,22 @@ impl App {
                 _ if modal || repeat => {}
                 "i" => self.act(A::Curl),
                 "k" => self.act(A::Palette(palette::Action::Open)),
+                "f" | "l" if self.work.special_pane() => {
+                    if self.work.protocol.open && c.eq_ignore_ascii_case("l") {
+                        self.io.pending = Some((F::Protocol(protocol::Field::Endpoint), None));
+                    } else if self.work.realtime.open {
+                        self.io.pending = Some((
+                            F::Realtime(if c.eq_ignore_ascii_case("f") {
+                                realtime::Field::Search
+                            } else {
+                                realtime::Field::Url
+                            }),
+                            None,
+                        ));
+                    }
+                }
+                "w" if self.work.special_pane() => self.act(self.work.close_pane()),
+                "g" if self.work.special_pane() => {}
                 "g" if shift && self.work.nav == 0 && !self.work.landing => {
                     self.act(if self.work.tab().sent.is_some() {
                         A::CodeSent
@@ -768,6 +836,10 @@ impl App {
                 }
                 t.view.scroll(dx, dy)
             }
+            None if w.nav == 0 && w.realtime.open && w.content.contains(x, y) => {
+                w.realtime.scroll(w.content, x, y, dy)
+            }
+            None if w.nav == 1 && w.suites.open => w.suites.offset += dy,
             None if w.nav == 1 => w.auto.offset += dy,
             None => w.settings_y += dy,
         }
@@ -839,7 +911,7 @@ impl ApplicationHandler<Event> for App {
             {
                 Some(Part::Response)
             }
-            Event::Report(..) if self.work.nav == 1 => Some(Part::Page),
+            Event::Report(..) | Event::SuiteDone(..) if self.work.nav == 1 => Some(Part::Page),
             _ => None,
         };
         if let Some(part) = part {
@@ -962,6 +1034,22 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let mut next = Vec::new();
+        if self.work.realtime.open {
+            if self.work.realtime.poll() {
+                self.redraw();
+            }
+            if self.work.realtime.active() {
+                next.push(now + Duration::from_millis(40));
+            }
+        }
+        if self.work.schedule.is_some() {
+            if self.work.scheduler_tick(now) {
+                self.redraw();
+            }
+            if let Some(schedule) = &self.work.schedule {
+                next.push(schedule.wake_at());
+            }
+        }
         if self.work.nav == 0
             && self.work.tab().running.is_some()
             && self.work.tab().response.is_none()

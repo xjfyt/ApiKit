@@ -153,7 +153,10 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     w.req_area = Rect::default();
     w.resp_area = Rect::default();
     match w.nav {
+        0 if w.realtime.open => crate::realtime::draw(&mut u, body, w),
+        0 if w.protocol.open => crate::protocol::draw(&mut u, body, w),
         0 => workspace(&mut u, w, body),
+        1 if w.suites.open => crate::suites::draw(&mut u, body, w),
         1 => automation::draw(
             &mut u,
             body,
@@ -742,7 +745,7 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
     let dirty = if w.nav == 1 {
         w.scene_dirty
     } else {
-        w.tab().dirty
+        w.nav == 0 && !w.special_pane() && w.tab().dirty
     };
     u.fill(
         r(x, b.y + 13., 7., 7.),
@@ -753,6 +756,8 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
         r(x + 14., b.y, 170., b.h),
         if dirty {
             "未保存的修改"
+        } else if w.special_pane() {
+            "临时会话"
         } else {
             "本地工作区"
         },
@@ -760,6 +765,22 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
         MUTED,
         false,
     );
+    if let Some(timer) = &w.schedule {
+        let badge = r(x + 108., b.y + 4., 134., 25.);
+        if u.hover(badge) {
+            u.io.hint = "查看或关闭定时任务".into();
+        }
+        u.fill(badge, PALE, 9.);
+        u.icon(r(badge.x + 7., badge.y + 5., 15., 15.), "clock", ACCENT);
+        u.text(
+            r(badge.x + 26., badge.y, badge.w - 29., badge.h),
+            &format!("定时 · 每 {} 分钟", timer.minutes),
+            12.,
+            ACCENT,
+            true,
+        );
+        u.hit(badge, A::OpenSuites);
+    }
     let right = b.right() - 13.;
     let count = w.jars.get(&w.jar_key()).map_or(0, |a| a.len());
     let mut idx = right;
@@ -778,6 +799,9 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
             88.,
         ),
     ] {
+        if w.special_pane() && icon != "history" {
+            continue;
+        }
         idx -= width;
         let area = r(idx, b.y + 3., width, 27.);
         if u.hover(area) {
@@ -795,14 +819,42 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
     }
 }
 fn popup(u: &mut Ui, p: &mut Popup) {
+    fn glyph(action: &A) -> Option<&'static str> {
+        use crate::{library::Action as L, resources::Action as R};
+        Some(match action {
+            A::Open(_) | A::Library(L::Quick) => "api",
+            A::Close(_) => "close",
+            A::TogglePin(_) => "pin",
+            A::Reorder(i, j) if i > j => "left",
+            A::Reorder(_, _) => "right",
+            A::CopyCurl => "terminal",
+            A::CodeDraft | A::CodeSent => "code",
+            A::Duplicate | A::Copy(_) | A::Library(L::Targets(_, true)) => "copy",
+            A::SaveAs | A::Resource(R::EditDoc(_) | R::EditModel(_) | R::EditModule(_)) => "edit",
+            A::Library(L::Read(_)) => "book",
+            A::Library(L::SingleCase(_)) => "automation",
+            A::Library(L::Pick(_, _) | L::Group(_)) => "check_circle",
+            A::Library(L::Transfer(..) | L::Targets(_, false)) => "open_folder",
+            A::Library(L::MoveOptions(_) | L::ChangeModule(_, _) | L::SelectModule(_)) => "layers",
+            A::Library(L::NewRequest(_)) => "plus",
+            A::Library(L::NewChild(_)) => "folder",
+            A::Model(_) => "braces",
+            A::DeleteRequest | A::ClearHistory | A::ReleaseResponses => "trash",
+            _ => return None,
+        })
+    }
     let bounds = u.f.bounds();
+    // Plain value lists (methods, fields, environments) stay compact.
+    let icons = p.items.iter().all(|(_, a)| glyph(a).is_some());
+    let gutter = if icons { 25. } else { 0. };
     let width = p
         .items
         .iter()
         .map(|(s, _)| u.width(s, 13.4))
         .fold(135., f32::max)
         .min(360.)
-        + 38.;
+        + 38.
+        + gutter;
     let h = (p.items.len() as f32 * 33. + 12.).min(bounds.h - 50.);
     let x = p.anchor.x.clamp(10., (bounds.w - width - 10.).max(10.));
     let y = if p.anchor.bottom() + h + 17. < bounds.h {
@@ -813,8 +865,9 @@ fn popup(u: &mut Ui, p: &mut Popup) {
     let b = r(x, y - (1. - u.io.motion.show(Part::Popup)) * 6., width, h);
     u.hit(bounds, A::Dismiss);
     u.f.shadow(b, 15., 22., 6., INK.alpha(0.16), Some(u.f.covered(b, 15.)));
-    u.fill(b, Color::hex(0xfafbff), 15.);
-    u.border(b, LINE, 15.);
+    u.gradient(b, 15., Color::hex(0xfafbff), Color::hex(0xf3f6ff), 155.);
+    u.border(b, WHITE.alpha(0.94), 15.);
+    u.border(b.inset(-0.5, -0.5), MUTED.alpha(0.14), 15.5);
     u.hit(b, A::Idle);
     u.clip = b.inset(6., 6.);
     let total = p.items.len() as f32 * 33.;
@@ -829,19 +882,32 @@ fn popup(u: &mut Ui, p: &mut Popup) {
         if row.bottom() < u.clip.y || row.y > u.clip.bottom() {
             continue;
         }
-        if u.hover(row) {
-            u.fill(row, PALE, 8.)
+        let hot = u.hover(row);
+        let heat = u.io.motion.heat(row, hot);
+        if hot {
+            u.fill(row, PALE.alpha(0.35 + 0.65 * heat), 8.)
         }
         let c = match a {
             A::DeleteRequest | A::ClearHistory | A::ReleaseResponses => RED,
             _ if u.hover(row) => ACCENT,
             _ => INK,
         };
-        let title = folio_cpui::truncate_middle(s, row.w - 22., |text| u.width(text, 13.4));
-        if title.as_ref() != s && u.hover(row) {
+        if icons && let Some(icon) = glyph(a) {
+            let side = 15.5 + 0.75 * heat;
+            let icon_box = r(
+                row.x + 18. - side * 0.5,
+                row.y + (row.h - side) * 0.5,
+                side,
+                side,
+            );
+            u.icon(icon_box, icon, if c == INK { MUTED } else { c });
+        }
+        let label = r(row.x + 11. + gutter, row.y, row.w - 22. - gutter, row.h);
+        let title = folio_cpui::truncate_middle(s, label.w, |text| u.width(text, 13.4));
+        if title.as_ref() != s && hot {
             u.io.hint = s.clone();
         }
-        u.text(row.inset(11., 0.), &title, 13.4, c, false);
+        u.text(label, &title, 13.4, c, false);
         u.hit(row, a.clone())
     }
     u.scrollbar(u.clip, total, p.offset);
