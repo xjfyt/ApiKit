@@ -132,6 +132,53 @@ fn timer_skips_busy_or_missed_ticks_and_disarms_for_changed_inputs() {
 }
 
 #[test]
+fn model_edits_invalidate_a_pending_or_active_timer() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    w.review_suite(0, Some(2)).unwrap();
+    w.projects[0]
+        .models
+        .insert("商品".into(), serde_json::json!(false));
+    assert!(w.confirm_suite().is_err());
+    w.review_suite(0, Some(2)).unwrap();
+    w.confirm_suite().unwrap();
+    w.dismiss();
+    assert!(w.schedule.is_some());
+    w.projects[0].models.clear();
+    w.check_schedule();
+    assert!(w.schedule.is_none());
+}
+
+#[test]
+fn suite_budget_counts_disabled_positions_alongside_repeats_in_other_scenes() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    for scene in &mut w.projects[0].scenarios[..2] {
+        scene.data.clear();
+        scene.dataset_id.clear();
+        scene.steps = vec![scene.steps[0].clone(); 2];
+        scene.options = vec![
+            StepOptions {
+                loop_steps: 2,
+                loop_count: 50,
+                repeat: 100,
+                ..Default::default()
+            },
+            StepOptions {
+                disabled: true,
+                ..Default::default()
+            },
+        ];
+    }
+    assert!(
+        w.review_suite(0, None)
+            .unwrap_err()
+            .contains("每次套件运行最多 10,000")
+    );
+    assert!(w.pending_suite.is_none());
+}
+
+#[test]
 fn reject_unsafe_or_over_budget_schedules_before_the_first_step() {
     let (_rt, mut app) = fixture();
     let w = &mut app.work;

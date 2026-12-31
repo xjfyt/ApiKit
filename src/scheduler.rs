@@ -62,6 +62,7 @@ pub fn snapshot(p: &Project) -> Project {
         active_env: p.active_env.clone(),
         environments: p.environments.clone(),
         datasets: p.datasets.clone(),
+        models: p.models.clone(),
         ..Default::default()
     }
 }
@@ -76,12 +77,13 @@ impl Plan {
             && p.requests == saved.requests
             && p.scenarios == saved.scenarios
             && p.datasets == saved.datasets
+            && p.models == saved.models
             && p.suites.iter().any(|s| s == &self.suite)
             && w.network.saved() == &self.network
     }
     fn preflight(&self) -> Result<(String, String), String> {
         let mut count = 0usize;
-        let mut logical = 0usize;
+        let mut entries = 0usize;
         let mut wait = 0u64;
         let mut hosts = BTreeSet::new();
         let mut methods = BTreeSet::new();
@@ -102,9 +104,9 @@ impl Plan {
             if n == 0 {
                 return Err(format!("请为「{}」启用至少一个步骤", scene.name));
             }
-            logical += runner::scenario_data(p, scene)?.len().max(1) * scene.steps.len();
+            entries += runner::planned_entries(p, scene)?;
             count += n;
-            if count > 10_000 || logical > 10_000 {
+            if entries > 10_000 {
                 return Err("每次套件运行最多 10,000 个步骤和请求".into());
             }
             wait = wait.saturating_add(runner::planned_wait_ms(p, scene)?);

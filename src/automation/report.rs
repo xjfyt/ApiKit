@@ -106,7 +106,10 @@ fn iteration(report: &Report, index: usize) -> Option<usize> {
     let step = report.steps.get(index)?;
     let repeated = step.iteration > 0
         || report.steps.get(index + 1).is_some_and(|next| {
-            next.row == step.row && next.step == step.step && next.iteration > 0
+            next.row == step.row
+                && next.step == step.step
+                && next.cycle == step.cycle
+                && next.iteration > 0
         });
     repeated.then(|| step.iteration.saturating_add(1))
 }
@@ -123,6 +126,7 @@ fn summary(report: &Report) -> serde_json::Value {
                 "row":step.row,
                 "step":step.step,
                 "iteration":step.iteration,
+                "cycle":step.cycle,
                 "state":step.state,
                 "status":step.status,
                 "elapsed_ms":step.elapsed_ms,"elapsed_us":step.elapsed_us,
@@ -298,9 +302,14 @@ fn row(ui: &mut Ui<'_, '_>, area: Rect, report: &Report, index: usize, active: b
     let order_width = ui.width(&order, 12.5).min(40.) + 4.;
     ui.text(r(at, y, order_width, ROW), &order, 12.5, MUTED, true);
     at += order_width + 6.;
-    if let Some(pass) = iteration(report, index) {
-        let label = format!("第 {pass} 次");
-        let width = ui.width(&label, 11.5).min(54.) + 13.;
+    let repeat = iteration(report, index);
+    if step.cycle > 0 || repeat.is_some() {
+        let label = match (step.cycle, repeat) {
+            (0, Some(pass)) => format!("第 {pass} 次"),
+            (cycle, Some(pass)) => format!("{cycle} 轮 · {pass} 次"),
+            (cycle, None) => format!("第 {cycle} 轮"),
+        };
+        let width = ui.width(&label, 11.5) + 13.;
         let chip = r(at, y + 11., width, 20.);
         ui.fill(chip, BLUE.alpha(0.09), 7.);
         ui.center(chip, &label, 11.5, BLUE, false);
@@ -461,13 +470,11 @@ fn detail(ui: &mut Ui<'_, '_>, b: Rect, step: &StepResult, project: &Project) {
                 MUTED,
                 false,
             );
-            ui.mono(
-                r(x + w * 0.73, top, w * 0.262, CHECK),
-                &check.actual,
-                12.,
-                color,
-                true,
-            );
+            let actual = r(x + w * 0.73, top, w * 0.262, CHECK);
+            if ui.hover(actual) && !check.actual.is_empty() {
+                ui.io.hint = check.actual.clone();
+            }
+            ui.mono(actual, &check.actual, 12., color, true);
         }
     }
     ui.line(x, y + b.h - 1., w);
@@ -633,6 +640,25 @@ mod tests {
         assert_eq!(summary(&report)["steps"][3]["iteration"], 2);
         let totals = Tally::of(&report);
         assert_eq!((totals.passed, totals.failed, totals.skipped), (4, 1, 1));
+    }
+
+    #[test]
+    fn a_new_loop_cycle_does_not_appear_as_another_repeat() {
+        let report = Report {
+            steps: vec![
+                StepResult {
+                    cycle: 1,
+                    ..result(1, 0, "skip")
+                },
+                StepResult {
+                    cycle: 2,
+                    ..result(1, 1, "pass")
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(iteration(&report, 0), None);
+        assert_eq!(summary(&report)["steps"][1]["cycle"], 2);
     }
 
     #[test]
