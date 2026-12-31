@@ -88,3 +88,18 @@ test('核对服务端路径、方法、说明和清单之外的新模块', t => 
     assert.ok(errors.some(err => err.includes(message)), message);
   }
 });
+
+test('增量拉取和审计入口须在接口导航中可查，协议实现变化需复核云端说明', t => {
+  const root = fixture(t);
+  const routes = ['GET /api/projects/{id}/delta', 'GET /api/projects/{id}/audit', 'GET /api/admin/audit'];
+  const guide = 'docs/03-config/02-cloud.md';
+  for (const file of ['crates/apikit-core/src/cloud/delta.rs', 'crates/apikit-server/src/audit.rs']) {
+    assert.ok(auditApi(root, new Set([file])).some(e => e.startsWith('server 实现已变更')));
+    assert.deepEqual(auditApi(root, new Set([file, guide])), []);
+  }
+  const catalog = routes.reduce((text, path) => text.replaceAll(path, 'missing'), read(contract.catalog));
+  writeFileSync(join(root, contract.catalog), catalog);
+  writeFileSync(join(root, guide), read(guide) + routes.map(path => '\n`' + path + '`').join(''));
+  const errors = auditApi(root);
+  for (const route of routes) assert.ok(errors.includes('服务端路由 文档缺少 ' + route), route);
+});

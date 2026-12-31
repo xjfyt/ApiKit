@@ -10,6 +10,9 @@
 > - `crates/apikit-server/src/users.rs` — 账号与站点权限
 > - `crates/apikit-server/src/oidc.rs` — 浏览器单点登录
 > - `crates/apikit-server/src/projects.rs` — 云端项目、成员、版本和调试路由
+> - `crates/apikit-server/src/projects/delta.rs`、`crates/apikit-core/src/cloud/delta.rs` — 增量拉取与快照还原
+> - `crates/apikit-server/src/audit.rs` — 审计记录与分页
+> - `crates/apikit-server/src/projects/tools.rs`、`crates/apikit-server/src/execute.rs` — 在线调试与场景执行
 >
 > **维护提示** — 调整命令行、MCP、Skill 或 HTTP 路由、权限和返回值时同步更新入口和验证步骤。
 > **最后验证** — 2026-12-31
@@ -23,7 +26,7 @@
 | `cli` | 启动工作台、查询版本或选择服务模式 | [命令行实现](../../src/main.rs)，参数见下节 |
 | `mcp` | 查询已保存的项目与测试报告，按权限保存定义或运行测试 | [MCP](../04-modules/04-mcp.md)，由客户端启动本机进程 |
 | `skill` | 指导外部客户端选择工具、核对目标与处理结果 | [Skill](../../skills/apikit/SKILL.md)，配合已经连接的 MCP 使用 |
-| `server` | 管理云端账号、项目版本和成员权限，运行线上测试 | [服务配置与部署](../03-config/02-cloud.md)，网页和桌面共用 HTTP 接口 |
+| `server` | 管理账号、成员和版本，增量拉取项目，运行线上测试并查询审计记录 | [服务配置与部署](../03-config/02-cloud.md)，网页和桌面共用 HTTP 接口 |
 
 ## 二、命令行
 
@@ -42,8 +45,10 @@
 
 1. 使用 `apikit --version` 和 `apikit --help` 核对正在使用的可执行文件。
 2. 按 [MCP 接入说明](../04-modules/04-mcp.md) 启动 `apikit --mcp`，完成 `initialize` 后调用 `tools/list`。默认可以看到六个只读工具。
-3. 调用 `list_projects` 核对项目 ID 和版本。用 `list_requests` 返回的 `module_id` 和 `quick` 区分同名接口与快捷请求。空模块 ID 表示默认模块。工具新增请求落在默认模块，修改已有请求保留其模块。`list_scenarios` 的 `rows` 计入引用的静态测试数据。写入和联网分别授权。
-4. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
+3. 调用 `list_projects` 核对项目 ID 和版本。用 `list_requests` 返回的 `module_id` 和 `quick` 区分同名接口与快捷请求。空模块 ID 表示默认模块。工具新增请求落在默认模块，修改已有请求保留其模块。写入和联网分别授权。
+4. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和每个场景的执行规则摘要。运行场景前核对 `rows`、`planned_steps` 和 `planned_wait_ms`。总等待含每次执行前的步骤等待和请求等待。MCP 单次场景最多 100 个步骤位置（含所有数据行）和 100 次请求，计划等待须少于 120 秒。
+5. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。
+6. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
 
 ## 四、协作服务接口
 
@@ -64,35 +69,65 @@
 | `POST /api/pair` | 网页会话生成一次性配对码 `code`，`expires_in` 为 300 秒，同一会话仅最新码有效 |
 | `POST /api/pair/exchange` | 桌面提交 `code`，换取 `user` 和 `token` |
 | `POST /api/logout` | 注销当前会话，成功返回 `ok` |
-| `GET /api/users` | 站点管理员或项目所有者查询用户目录 `users`，每项另有 `sso` 标志 |
+| `GET /api/users` | 站点管理员、项目所有者或维护者查询用户目录 `users`，每项另有 `sso` 标志 |
 | `POST /api/users` | 站点管理员提交 `username`、`password` 和可选 `admin`，返回新账号 `user` |
 | `PUT /api/users/{user_id}` | 站点管理员设置 `disabled`、`admin` 或重设本地账号 `password`，返回 `user`。不能停用自己或移除自己的管理员权限 |
 
 ### 2、项目与版本
 
-路径中的 `{id}` 使用云端分配的项目 ID，`version` 从 1 递增，均与桌面工程内的 `project.id` 和 `project.revision` 分开。项目详情包含 `id`、`name`、`version`、`role` 和 `project` 快照。站点管理员同样需要获得项目角色。所有者 `owner` 管理成员，编辑者 `editor` 和所有者可以写入与执行，查看者 `viewer` 只读。
+路径中的 `{id}` 使用云端分配的项目 ID，`version` 从 1 递增，均与桌面工程内的 `project.id` 和 `project.revision` 分开。项目详情包含 `id`、`name`、`version`、`role` 和 `project` 快照。站点管理员同样需要获得项目角色。所有者 `owner`、维护者 `maintainer` 和编辑者 `editor` 可以写入与执行。执行者 `runner` 可以执行已保存的请求和场景，查看者 `viewer` 只读。
 
 | 方法与路径 | 条件和结果 |
 | --- | --- |
 | `GET /api/projects` | 返回已加入项目的 `projects` 摘要列表，省略快照 |
 | `POST /api/projects` | 提交 `project` 创建项目并成为所有者，返回项目详情 |
 | `GET /api/projects/{id}` | 读取当前项目详情 |
+| `GET /api/projects/{id}/delta` | 携带基准版本查询参数 `base`，返回增量或完整项目详情 |
 | `PUT /api/projects/{id}` | 提交最近读到的 `version` 和修改后的 `project`，成功返回新版本详情。遇到冲突先拉取并核对差异 |
 | `GET /api/projects/{id}/versions` | 返回最近 100 个版本的 `versions` 列表，含 `version`、`username` 和以 Unix 秒计的 `created_at` |
 | `GET /api/projects/{id}/versions/{version}` | 读取指定版本详情。恢复时以当前版本号和历史快照写入新版本 |
 | `GET /api/projects/{id}/members` | 项目成员查询 `members`，含 `id`、`username`、`role`、`disabled` |
-| `PUT /api/projects/{id}/members/{user_id}` | 所有者将指定用户的 `role` 设为 `editor` 或 `viewer` |
-| `DELETE /api/projects/{id}/members/{user_id}` | 所有者移除指定成员，所有者自身角色固定 |
+| `PUT /api/projects/{id}/members/{user_id}` | 所有者和维护者可分配 `editor`、`runner` 或 `viewer`。只有所有者可授予或变更 `maintainer` |
+| `DELETE /api/projects/{id}/members/{user_id}` | 所有者可移除其他成员，维护者仅可移除编辑者、执行者和查看者。所有者角色固定 |
 
-### 3、调试与转换
+以 `?base=7` 拉取版本 7 之后的变化。若返回 `project`，按完整快照处理。增量响应包含 `id`、`name`、`version`、`role`、`base` 和 `delta`。只对相同项目、相同基准版本的共享快照应用增量。请用[快照还原实现](../../crates/apikit-core/src/cloud/delta.rs)校验基准与结果，校验失败时重新读取项目详情。
 
-以下三个入口限编辑者和所有者调用。生成代码和执行请求时可以附带 `version`，服务端在项目已更新时返回 `409`。这些操作不会改写项目快照。
+`delta.schema` 当前为 1。`delta.source` 和 `delta.result` 记录增量应用前后的共享快照摘要，对 `serde_json::to_vec(&project)` 的字节计算 SHA-256，采用小写十六进制。未包含的资源沿用基准快照。
+
+| 字段 | 增量中的表示 |
+| --- | --- |
+| `name`、`description`、`folders` | 各自的新值，整体替换该字段 |
+| `requests`、`modules`、`documents`、`datasets`、`scenarios`、`suites` | `set` 数组包含新增或修改后的完整资源。若有 `order`，只保留所列 ID 并按其顺序重排 |
+| `models`、`model_modules` | `set` 对象存放新增或修改的键值，`remove` 数组列出删除的键 |
+
+### 3、审计记录
+
+| 方法与路径 | 读取条件与范围 |
+| --- | --- |
+| `GET /api/admin/audit` | 站点管理员查询账号、会话与配对事件 |
+| `GET /api/projects/{id}/audit` | 项目所有者查询版本、成员和在线执行事件 |
+
+首次读取不传参数，按事件 ID 倒序返回最多 50 条 `events`。有更多记录时，把 `next` 值作为下一次请求的 `before` 查询参数，只取该 ID 之前的事件。`next` 为 `null` 时已到末页。游标仅适用于原站点或项目的对应列表。
+
+每条记录包含 `id`、Unix 秒时间 `created`、操作人用户名 `actor`、操作类型 `action`，以及可能为 `null` 的目标用户名 `target`、项目版本 `version` 和角色 `role`。执行记录表示已获授权的调用尝试，不能据此判断目标是否响应或断言是否通过。
+
+### 4、调试与转换
+
+以下入口均要求执行权限，其中导入 cURL 还需要项目写权限。生成代码和执行请求时，服务端会检查已提供的 `version`，版本过期返回 `409`。这些操作不会改写项目快照。
 
 | 方法与路径 | 输入和结果 |
 | --- | --- |
 | `POST /api/projects/{id}/import-curl` | 提交最多 64 KiB 的命令文本 `text`，返回解析后的 `request` 和 `warnings` |
 | `POST /api/projects/{id}/codegen` | 提交 `request` 和从 0 开始的[客户端索引](../../crates/apikit-core/src/codegen.rs) `index`，返回 `code` 和 `warnings` |
-| `POST /api/projects/{id}/execute` | 提交单个 `request` 获取响应，或提交已保存的 `scenario_id` 获取运行报告。测试数据按行展开，最多执行 100 步 |
+| `POST /api/projects/{id}/execute` | 使用下表中的一种方式提交，返回请求响应或场景报告。执行者不能追加覆盖字段 |
+
+| 执行内容 | 提交字段 | 权限与版本 |
+| --- | --- | --- |
+| 已保存请求 | `request_id`、`version` | 有执行权限即可，必须提供版本 |
+| 已保存场景 | `scenario_id`、`version` | 执行者必须提供版本，有写权限者可省略版本 |
+| 临时调试 | `request`、`version` | 需要写权限，版本可省略 |
+
+例如执行版本 7 的既有请求，提交 `{"version":7,"request_id":"item-detail"}`，把 `item-detail` 换成当前项目的请求 ID。网页运行套件时按顺序提交多个场景，沿用同一项目版本。HTTP 场景报告中的 `row`、`step` 和 `iteration` 从 0 开始。计划请求数计入执行次数和所有数据行，条件步骤按可能执行计算。线上场景的步数和等待上限见[网页执行范围](../03-config/02-cloud.md)。
 
 服务端仅允许访问 `APIKIT_ONLINE_ORIGINS` 列出的公网来源，留空时关闭在线执行。涉及本机接口、私密变量或本地附件的操作请在桌面完成。调试请求成功送达服务端后，还要核对目标响应的 `status`、`error` 或场景报告的 `passed` 及各步结果。
 

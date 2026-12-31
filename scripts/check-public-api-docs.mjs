@@ -116,7 +116,9 @@ export function auditApi(root, changed = null) {
         if (found.length && !sources.includes(path)) errors.push(`服务端路由文件未登记 ${path}`);
         routes.push(...found);
       }
-      compare('服务端路由', routes, item.routes, text);
+      // The catalog is the HTTP reference. A route mentioned incidentally in
+      // the deployment guide cannot stand in for the catalog entry.
+      compare('服务端路由', routes, item.routes, catalog);
     }
     if (id === 'skill' && !/^name:\s*apikit\s*$/m.test(code)) errors.push('Skill 入口名称与 apikit 不符');
   }
