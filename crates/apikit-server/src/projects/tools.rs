@@ -1,7 +1,8 @@
 //! These endpoints leave project content untouched. Commit the execution
 //! audit record before doing any network I/O outside the transaction.
 use super::*;
-use apikit_core::{Request, codegen, curl, store};
+use apikit_core::{Environment, Request, codegen, curl, store};
+use std::collections::BTreeMap;
 
 pub(super) async fn execute(
     State(state): State<AppState>,
@@ -39,7 +40,9 @@ pub(super) async fn execute(
             _ => return Err(Error::bad("未知的执行类型")),
         };
         access.record(db, event, None, None)?;
-        let project = Document::load(db, access, version)?.project;
+        // Keep execution validation in this transaction: a missing request
+        // or scenario must roll back the corresponding audit record.
+        let project: Project = serde_json::from_str(&version_json(db, &access, version)?)?;
         let payload = match job.as_str() {
             "request_id" => {
                 let request = project
@@ -68,6 +71,39 @@ pub(super) async fn execute(
         .map_err(|(status, message)| Error::new(status, message))
 }
 
+/// Both tools need models, and code generation uses only the active
+/// environment. Skip requests, examples, test datasets and documents without
+/// allocating a second working copy for them.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EditorContext {
+    models: BTreeMap<String, Value>,
+    active_env: String,
+    environments: Vec<Environment>,
+}
+
+impl EditorContext {
+    fn parse(json: String) -> Result<Self> {
+        Ok(serde_json::from_str(&json)?)
+    }
+}
+
+async fn editor_json(
+    state: AppState,
+    user: User,
+    id: String,
+    action: Action,
+    expected: Option<i64>,
+) -> Result<String> {
+    with_access(state, user, id, action, move |db, access| {
+        if let Some(version) = expected {
+            access.expect_version(version)?;
+        }
+        version_json(db, &access, access.version)
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Example {
@@ -84,13 +120,9 @@ pub(super) async fn validate_schema(
     Path(id): Path<String>,
     Json(input): Json<Example>,
 ) -> Result<Json<Value>> {
-    let models = with_access(state, user, id, Action::CheckEdit, move |db, access| {
-        access.expect_version(input.version)?;
-        let version = access.version;
-        Ok(Document::load(db, access, version)?.project.models)
-    })
-    .await?;
+    let json = editor_json(state, user, id, Action::CheckEdit, Some(input.version)).await?;
     prepare(move || {
+        let models = EditorContext::parse(json)?.models;
         let verdict = apikit_core::contract::validate(&input.schema, &input.body, &models);
         Ok(Json(match verdict {
             Ok(()) => json!({"valid": true, "message": "示例符合结构"}),
@@ -113,19 +145,18 @@ pub(super) async fn codegen(
     Path(id): Path<String>,
     Json(body): Json<Generate>,
 ) -> Result<Json<Value>> {
-    let project = with_access(state, user, id, Action::Codegen, move |db, access| {
-        if let Some(expected) = body.version {
-            access.expect_version(expected)?;
-        }
-        let version = access.version;
-        Ok(Document::load(db, access, version)?.project)
-    })
-    .await?;
+    let json = editor_json(state, user, id, Action::Codegen, body.version).await?;
     prepare(move || {
+        let inputs = EditorContext::parse(json)?;
+        let project = Project {
+            active_env: inputs.active_env,
+            environments: inputs.environments,
+            ..Default::default()
+        };
         // generate validates the client index, rejects attachments and uses
         // the shared redaction policy. It never reads local files.
         let snippet = codegen::generate(
-            &codegen::public_request_with_models(&body.request, &project.models),
+            &codegen::public_request_with_models(&body.request, &inputs.models),
             &codegen::public_vars(&project),
             body.index as usize,
         )
@@ -183,4 +214,33 @@ pub(super) fn draft(text: &str) -> Result<Json<Value>> {
         warnings.push("已按云端共享规则清理请求，请核对敏感字段。".to_string());
     }
     Ok(Json(json!({"request":safe,"warnings":warnings})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_projection_preserves_model_order_and_environment_defaults() {
+        let empty = EditorContext::parse("{}".into()).unwrap();
+        assert!(
+            empty.models.is_empty() && empty.environments.is_empty() && empty.active_env.is_empty()
+        );
+        let source = json!({
+            "active_env": "e",
+            "environments": [{"id":"e","vars":[{"enabled":true,"key":"sku","value":"B12"}]}],
+            "models": {"Item": {"properties":{"sku":{"type":"string"},"cost":{"type":"integer"}}}},
+            "requests": [{"id":"a","name":"unrelated","body":"x".repeat(64 * 1024)}],
+            "datasets": [{"id":"d","rows":[{"label":"unrelated"}]}]
+        })
+        .to_string();
+        let full: Project = serde_json::from_str(&source).unwrap();
+        let context = EditorContext::parse(source).unwrap();
+        assert_eq!(context.environments, full.environments);
+        assert_eq!(context.active_env, full.active_env);
+        assert_eq!(
+            serde_json::to_vec(&context.models).unwrap(),
+            serde_json::to_vec(&full.models).unwrap()
+        );
+    }
 }

@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -82,6 +83,10 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL,
             PRIMARY KEY(project_id, version)
         );
+        -- author_id and created_at come after a potentially multi-MiB
+        -- document. Listing history should not traverse its overflow pages.
+        CREATE INDEX IF NOT EXISTS project_version_headers
+            ON project_versions(project_id, version, author_id, created_at);
         CREATE TABLE IF NOT EXISTS project_members (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             user_id TEXT NOT NULL REFERENCES users(id),
@@ -243,25 +248,49 @@ struct Document {
     project: Project,
 }
 
-impl Document {
-    fn load(db: &Connection, access: Access, version: i64) -> Result<Self> {
-        let json: String = db
-            .query_row(
-                "SELECT document FROM project_versions WHERE project_id=? AND version=?",
-                params![access.id, version],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "此项目版本不存在或已过期"))?;
+fn version_json(db: &Connection, access: &Access, version: i64) -> Result<String> {
+    db.query_row(
+        "SELECT document FROM project_versions WHERE project_id=? AND version=?",
+        params![access.id, version],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "此项目版本不存在或已过期"))
+}
+
+/// Read the role, version and stored bytes atomically. Bound memory before
+/// reading a document, then decode and encode on a worker without holding
+/// SQLite or blocking the async runtime. Older snapshots retain Project's
+/// default fields and unknown keys are never echoed to a client.
+async fn read_document(
+    state: AppState,
+    user: User,
+    id: String,
+    requested: Option<i64>,
+) -> Result<Response> {
+    static READS: Semaphore = Semaphore::const_new(4);
+    let permit = READS.acquire().await.map_err(|_| Error::internal())?;
+    let (access, version, json) = with_access(state, user, id, Action::Read, move |db, access| {
+        let version = requested.unwrap_or(access.version);
+        let json = version_json(db, &access, version)?;
+        Ok((access, version, json))
+    })
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let project: Project = serde_json::from_str(&json)?;
-        Ok(Self {
+        drop(json);
+        Ok(Json(Document {
             id: access.id,
             name: project.name.clone(),
             version,
             role: access.role,
             project,
         })
-    }
+        .into_response())
+    })
+    .await
+    .map_err(|_| Error::internal())?
 }
 
 struct Snapshot {
@@ -403,12 +432,8 @@ async fn current(
     State(state): State<AppState>,
     user: User,
     Path(id): Path<String>,
-) -> Result<Json<Document>> {
-    with_access(state, user, id, Action::Read, |db, access| {
-        let version = access.version;
-        Document::load(db, access, version).map(Json)
-    })
-    .await
+) -> Result<Response> {
+    read_document(state, user, id, None).await
 }
 
 async fn audit_log(
@@ -427,12 +452,12 @@ async fn historical(
     State(state): State<AppState>,
     user: User,
     Path((id, version)): Path<(String, i64)>,
-) -> Result<Json<Document>> {
-    with_access(state, user, id, Action::Read, move |db, access| {
-        Document::load(db, access, version).map(Json)
-    })
-    .await
+) -> Result<Response> {
+    read_document(state, user, id, Some(version)).await
 }
+
+const LIST_VERSIONS: &str = "SELECT v.version,u.username,v.created_at FROM project_versions v
+     JOIN users u ON v.author_id=u.id WHERE project_id=? ORDER BY version DESC";
 
 async fn versions(
     State(state): State<AppState>,
@@ -440,10 +465,7 @@ async fn versions(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     with_access(state, user, id, Action::Read, |db, access| {
-        let mut stmt = db.prepare(
-            "SELECT v.version,u.username,v.created_at FROM project_versions v
-             JOIN users u ON v.author_id=u.id WHERE project_id=? ORDER BY version DESC",
-        )?;
+        let mut stmt = db.prepare(LIST_VERSIONS)?;
         let versions = stmt
             .query_map([access.id], |r| {
                 Ok(json!({

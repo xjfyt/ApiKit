@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn legacy_history_listing_uses_only_indexed_metadata_after_upgrade() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::db::init(&mut db).unwrap();
+    db.execute_batch(
+        "DROP INDEX project_version_headers;
+         INSERT INTO users(id,username) VALUES ('author','Alice');
+         BEGIN;
+         INSERT INTO projects(id,version) VALUES ('a',2),('b',1);
+         INSERT INTO project_versions VALUES
+          ('a',1,'a1','{}','author',10),
+          ('b',1,'b1','{}','author',20),
+          ('a',2,'a2','{}','author',30);
+         COMMIT;",
+    )
+    .unwrap();
+    crate::db::init(&mut db).unwrap();
+    let details = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {LIST_VERSIONS}"))
+        .unwrap()
+        .query_map(["a"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|s| s.contains("COVERING INDEX project_version_headers")),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().all(|s| !s.contains("TEMP B-TREE")),
+        "{details:?}"
+    );
+    let entries = db
+        .prepare(LIST_VERSIONS)
+        .unwrap()
+        .query_map(["a"], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(entries, [(2, "Alice".into(), 30), (1, "Alice".into(), 10)]);
+}
+
 /// Testing the persistence boundary directly avoids issuing 100 HTTP requests.
 #[test]
 fn history_is_bounded_and_cannot_lose_its_current_revision() {

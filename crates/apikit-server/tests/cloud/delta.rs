@@ -17,6 +17,21 @@ async fn pull_by_version_is_scoped_and_falls_back_to_complete_snapshots() {
             StatusCode::NOT_FOUND
         );
         success(owner.put(&member, json!({"role":"viewer"}))).await;
+        let unchanged = reader.get(&delta).await;
+        assert_eq!(unchanged["role"], "viewer");
+        assert_eq!(unchanged["base"], 1);
+        assert_eq!(unchanged["version"], 1);
+        assert_eq!(unchanged["delta"]["source"], unchanged["delta"]["result"]);
+        assert!(unchanged.get("project").is_none());
+        let original = serde_json::from_value(first["project"].clone()).unwrap();
+        assert_eq!(
+            apikit_core::cloud::delta::apply(&original, unchanged["delta"].clone()).unwrap(),
+            original,
+        );
+        assert_eq!(
+            reader.get(&path).await,
+            reader.get(&format!("{path}/versions/1")).await
+        );
         sample["name"] = json!("after");
         let second = success(owner.put(&path, json!({"version":1,"project":sample}))).await;
         let changes = reader.get(&delta).await;

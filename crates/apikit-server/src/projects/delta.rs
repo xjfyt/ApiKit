@@ -30,6 +30,10 @@ pub(super) async fn pull(
 ) -> Result<Json<Pull>> {
     let (access, current, previous) =
         with_access(state, user, id, Action::Read, move |db, access| {
+            if base == access.version {
+                let current = version_json(db, &access, access.version)?;
+                return Ok((access, current, None));
+            }
             let (current, previous) = db.query_row(
                 "SELECT h.document,b.document FROM project_versions h
                  LEFT JOIN project_versions b ON b.project_id=h.project_id AND b.version=?
@@ -41,12 +45,18 @@ pub(super) async fn pull(
         })
         .await?;
     prepare(move || {
+        let full_len = current.len();
         let project: Project = serde_json::from_str(&current)?;
-        if let Some(previous) = previous
-            && let Ok(source) = serde_json::from_str::<Project>(&previous)
-        {
-            let delta = cloud::delta::between(&source, &project);
-            if !delta.is_null() && serde_json::to_vec(&delta)?.len() < current.len() {
+        drop(current);
+        let previous = previous.and_then(|raw| serde_json::from_str::<Project>(&raw).ok());
+        let source = if base == access.version {
+            Some(&project)
+        } else {
+            previous.as_ref()
+        };
+        if let Some(source) = source {
+            let delta = cloud::delta::between(source, &project);
+            if !delta.is_null() && serde_json::to_vec(&delta)?.len() < full_len {
                 return Ok(Json(Pull::Changes {
                     id: access.id,
                     name: project.name,

@@ -88,7 +88,15 @@ fn entries<T: Serialize>(
 /// Produce a versioned change document. Null tells the caller to send a full
 /// public snapshot instead, never a patch of a local project or its settings.
 pub fn between(base: &Project, current: &Project) -> Value {
-    let (Some(source), Some(result)) = (fingerprint(base), fingerprint(current)) else {
+    let Some(source) = fingerprint(base) else {
+        return Value::Null;
+    };
+    // One verified immutable snapshot can serve both sides of a no-op pull.
+    // Value equality is insufficient: model property order affects the bytes.
+    if std::ptr::eq(base, current) {
+        return json!({"schema":1, "source":source, "result":source});
+    }
+    let Some(result) = fingerprint(current) else {
         return Value::Null;
     };
     let mut delta = json!({"schema":1, "source":source, "result":result});
@@ -312,6 +320,25 @@ mod tests {
         assert!(patch["requests"].get("order").is_none());
         assert_eq!(apply(&base, patch).unwrap(), next);
         assert_eq!(apply(&base, between(&base, &base)).unwrap(), base);
+    }
+
+    #[test]
+    fn reusing_a_verified_snapshot_preserves_order_and_requires_public_data() {
+        let base = shared();
+        let identical = between(&base, &base);
+        assert_eq!(identical, between(&base, &base.clone()));
+        assert_eq!(apply(&base, identical).unwrap(), base);
+
+        let mut reordered = base.clone();
+        reordered
+            .models
+            .insert("keep".into(), json!({"properties":{"b":2,"a":1}}));
+        let delta = between(&base, &reordered);
+        assert!(delta["models"]["set"]["keep"].is_object());
+        assert_ne!(delta["source"], delta["result"]);
+        let mut private = base;
+        private.environments.push(Environment::default());
+        assert!(between(&private, &private).is_null());
     }
 
     #[test]
