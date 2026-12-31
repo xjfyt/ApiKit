@@ -202,37 +202,15 @@ fn open(w: &mut Work, target: Target) -> Result<(), String> {
             library::reveal_folder(w, &path);
             Ok(())
         }
-        Target::Resource(page) => {
-            let p = w.p();
-            let module = match &page {
-                Page::Doc(id) => p
-                    .documents
-                    .iter()
-                    .find(|doc| &doc.id == id)
-                    .ok_or("文档已移除")?
-                    .module_id
-                    .clone(),
-                Page::Model(name) if p.models.contains_key(name) => {
-                    p.model_modules.get(name).cloned().unwrap_or_default()
-                }
-                Page::Endpoint(id) => p
-                    .requests
-                    .iter()
-                    .find(|r| !r.quick && &r.id == id)
-                    .ok_or("接口已移除")?
-                    .module_id
-                    .clone(),
-                _ => return Err("资源已移除".into()),
-            };
-            command(w, A::Nav(4))?;
-            library::select_module(w, &module);
-            w.hidden = false;
-            command(w, A::Resource(Resource::Show(page)))
-        }
+        Target::Resource(page) => command(w, A::Library(library::Action::Read(page))),
         Target::Test(test) => {
             // A run can finish while the palette stays open, moving old
             // reports down the list. Resolve the original id at activation.
             let action = test.resolve(w.p())?;
+            if matches!(action, A::Suites(_)) {
+                command(w, A::OpenSuites)?;
+                return command(w, action);
+            }
             command(w, A::Nav(1))?;
             command(w, action)?;
             automation::reveal(w);

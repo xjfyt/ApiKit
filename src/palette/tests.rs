@@ -119,6 +119,9 @@ fn navigate_project_structure_without_executing_a_request_or_scenario() {
         entry.action,
         A::Library(library::Action::Quick | library::Action::NewRequest(_))
             | A::Resource(Resource::NewModule | Resource::NewDoc | Resource::NewModel)
+            | A::OpenRealtime(_)
+            | A::OpenProtocol(_)
+            | A::OpenSuites
             | A::NewScene
             | A::Curl
             | A::Environments
@@ -333,4 +336,35 @@ fn keyboard_pointer_and_ime_share_a_visible_selection() {
     app.act(A::Palette(Action::Open));
     app.key(Key::Named(NamedKey::Escape), None, false);
     assert!(app.work.modal.is_none() && app.work.palette.catalog.is_empty());
+}
+
+#[test]
+fn protocol_and_suite_search_open_editors_without_executing_or_mutating_tabs() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let active = w.tab().uid.clone();
+    let count = w.tabs.len();
+    for name in ["WebSocket", "Socket.IO", "GraphQL", "MCP"] {
+        jump(w, Scope::Commands, name);
+        let realtime = name.contains("Socket");
+        assert_eq!(w.realtime.open, realtime);
+        assert_eq!(w.protocol.open, !realtime);
+        assert!(!w.realtime.active());
+        assert_eq!(w.tab().uid, active);
+        assert_eq!(w.tabs.len(), count);
+    }
+    jump(w, Scope::Commands, "测试套件");
+    assert_eq!(w.nav, 1);
+    assert!(w.suites.open);
+    let suite = apikit_core::Suite {
+        id: "orders".into(),
+        name: "跨仓订单回归".into(),
+        ..Default::default()
+    };
+    w.projects[w.project].suites.push(suite);
+    let index = w.p().suites.len() - 1;
+    jump(w, Scope::Tests, "跨仓订单");
+    assert_eq!(w.suites.selected, index);
+    assert!(w.suites.open);
+    assert!(w.running.is_none() && w.schedule.is_none() && !w.scene_dirty);
 }

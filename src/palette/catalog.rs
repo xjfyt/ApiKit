@@ -23,6 +23,7 @@ pub(super) enum Target {
 #[derive(Clone)]
 pub(super) enum Test {
     Scene(String),
+    Suite(String),
     Dataset(String),
     Report(String),
 }
@@ -31,6 +32,11 @@ impl Test {
     pub fn resolve(&self, p: &Project) -> Result<A, String> {
         match self {
             Self::Scene(id) => p.scenarios.iter().position(|s| &s.id == id).map(A::Scene),
+            Self::Suite(id) => p
+                .suites
+                .iter()
+                .position(|s| &s.id == id)
+                .map(|i| A::Suites(crate::suites::Action::Select(i))),
             Self::Dataset(id) => p
                 .datasets
                 .iter()
@@ -277,6 +283,18 @@ pub(super) fn build(w: &Work) -> Vec<Entry> {
             method: None,
             icon: "box",
             label: "模型",
+        });
+    }
+    for suite in &p.suites {
+        rows.push(Entry {
+            title: label(&suite.name),
+            detail: format!("测试套件   ·   {} 个场景", suite.scene_ids.len()),
+            tags: "套件 自动化测试 suite test".into(),
+            scope: Scope::Tests,
+            target: Target::Test(Test::Suite(suite.id.clone())),
+            method: None,
+            icon: "layers",
+            label: "套件",
         });
     }
     for s in &p.scenarios {

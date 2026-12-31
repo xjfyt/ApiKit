@@ -24,7 +24,8 @@ pub(super) fn open(w: &mut Work, index: usize) -> Result<(), String> {
     let action = &COMMANDS[index].action;
     let section = match action {
         A::Library(_) | A::Resource(_) | A::Curl | A::NewFolder | A::Panel => Some(0),
-        A::NewScene => Some(1),
+        A::OpenRealtime(_) | A::OpenProtocol(_) => Some(0),
+        A::NewScene | A::OpenSuites => Some(1),
         _ => None,
     };
     if let Some(nav) = section
@@ -75,6 +76,34 @@ pub(super) const COMMANDS: &[Command] = &[
         "new http api",
     ),
     cmd(
+        "WebSocket",
+        A::OpenRealtime(false),
+        "websocket",
+        "调试双向消息或使用本机回显",
+        "新建 长连接 ws wss realtime",
+    ),
+    cmd(
+        "Socket.IO",
+        A::OpenRealtime(true),
+        "socketio",
+        "在默认命名空间调试事件",
+        "新建 socketio engine io eio4 实时",
+    ),
+    cmd(
+        "GraphQL",
+        A::OpenProtocol(false),
+        "graphql",
+        "编写查询和变量，生成 HTTP 草稿",
+        "新建 graphql query variables",
+    ),
+    cmd(
+        "MCP (HTTP)",
+        A::OpenProtocol(true),
+        "mcp",
+        "准备初始化、工具和资源请求",
+        "新建 mcp JSON-RPC model context protocol",
+    ),
+    cmd(
         "导入 cURL",
         A::Curl,
         "terminal",
@@ -108,6 +137,13 @@ pub(super) const COMMANDS: &[Command] = &[
         "automation",
         "查看场景用例和运行报告",
         "tests automation",
+    ),
+    cmd(
+        "测试套件",
+        A::OpenSuites,
+        "layers",
+        "组合场景或设置本机定时运行",
+        "suite automation schedule 定时任务",
     ),
     cmd(
         "切换侧栏",
