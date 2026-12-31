@@ -5,6 +5,12 @@ mod privacy;
 pub mod public_host;
 mod text_filter;
 
+/// Use the same free-text rules for local previews and shared snapshots,
+/// including common credential patterns and private filesystem paths.
+pub fn private_text(text: &str) -> bool {
+    text_filter::private(text)
+}
+
 use crate::{Project, id, import};
 use std::collections::{HashMap, HashSet};
 
