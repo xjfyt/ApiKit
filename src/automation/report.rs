@@ -5,6 +5,9 @@ use apikit_core::{Report, StepResult};
 use serde_json::json;
 use std::io::Write;
 
+mod trend;
+pub(super) use trend::select_related;
+
 const ROW: f32 = 42.;
 const CHECK: f32 = 32.;
 
@@ -20,6 +23,37 @@ fn status(state: &str) -> (&'static str, Color) {
         "skip" => ("跳过", MUTED),
         "cancelled" => ("已取消", MUTED),
         _ => ("未知", MUTED),
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Outcome {
+    Passed,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+impl Outcome {
+    fn of(report: &Report) -> Self {
+        if report.steps.iter().any(|s| s.state == "cancelled") {
+            Self::Cancelled
+        } else if report.steps.iter().all(|s| s.state == "skip") {
+            Self::Skipped
+        } else if report.passed {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
+
+    fn label(self) -> (&'static str, Color) {
+        match self {
+            Self::Passed => ("已通过", GREEN),
+            Self::Failed => ("未通过", RED),
+            Self::Cancelled => ("已取消", MUTED),
+            Self::Skipped => ("未执行", SOFT),
+        }
     }
 }
 
@@ -56,18 +90,14 @@ impl Tally {
         }
         totals
     }
+}
 
-    fn state(&self, report: &Report) -> (&'static str, Color) {
-        if self.cancelled > 0 {
-            ("已取消", MUTED)
-        } else if self.skipped > 0 && self.skipped == report.steps.len() {
-            ("未执行", MUTED)
-        } else if report.passed {
-            ("已通过", GREEN)
-        } else {
-            ("未通过", RED)
-        }
-    }
+fn local_time(report: &Report, format: &str) -> String {
+    i64::try_from(report.created)
+        .ok()
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_else(|| "时间未知".into())
 }
 
 // Use the immutable sequence, never the current scenario's repeat settings.
@@ -131,16 +161,8 @@ fn heading(ui: &mut Ui<'_, '_>, area: Rect, auto: &Automation, report: &Report, 
     let x = area.x;
     let y = area.y;
     let w = area.w;
-    let (state, color) = totals.state(report);
-    let date = i64::try_from(report.created)
-        .ok()
-        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d  %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default();
+    let (state, color) = Outcome::of(report).label();
+    let date = local_time(report, "%Y-%m-%d  %H:%M:%S");
     badge(ui, r(x, y + 17., 59., 25.), state, color);
     ui.text(
         r(x + 71., y + 12., w - 185., 34.),
@@ -222,7 +244,12 @@ fn heading(ui: &mut Ui<'_, '_>, area: Rect, auto: &Automation, report: &Report, 
         auto.only_failed,
     );
     ui.hit(filter, view(Action::OnlyFailed));
-    let head = r(x, y + 81., w - 5., 32.);
+}
+
+fn columns(ui: &mut Ui, area: Rect, y: f32) {
+    let x = area.x;
+    let w = area.w;
+    let head = r(x, y, w - 5., 32.);
     ui.fill(head, BACK, 8.);
     for (frac, title) in [
         (0.016, "数据行"),
@@ -466,7 +493,14 @@ pub(super) fn draw(
     }
     let totals = Tally::of(report);
     heading(ui, area, auto, report, &totals);
-    let body = r(area.x, area.y + 114., area.w, (area.h - 118.).max(0.));
+    let extra = trend::draw(ui, area, auto, report, project);
+    columns(ui, area, area.y + 81. + extra);
+    let body = r(
+        area.x,
+        area.y + 114. + extra,
+        area.w,
+        (area.h - 118. - extra).max(0.),
+    );
     let count = if auto.only_failed {
         totals.failed
     } else {
@@ -607,10 +641,10 @@ mod tests {
             steps: vec![result(0, 0, "skip")],
             ..Default::default()
         };
-        assert_eq!(Tally::of(&report).state(&report).0, "未执行");
+        assert_eq!(Outcome::of(&report).label().0, "未执行");
         report.steps.push(result(1, 0, "cancelled"));
         let totals = Tally::of(&report);
-        assert_eq!(totals.state(&report).0, "已取消");
+        assert_eq!(Outcome::of(&report).label().0, "已取消");
         assert_eq!((totals.failed, totals.cancelled, totals.skipped), (0, 1, 1));
     }
 
