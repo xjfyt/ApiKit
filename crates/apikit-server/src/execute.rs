@@ -65,6 +65,10 @@ async fn execute(policy: &Destinations, project: &Project, body: Value) -> Resul
             let mut response = request::send(policy, &req, &vars, &http::Jar::default()).await?;
             if response.error.is_empty() {
                 response.checks = runner::evaluate(&response, &req.rules, &vars).0;
+                if let Some(check) = apikit_core::contract::check(&req, &response, &project.models)
+                {
+                    response.checks.push(check);
+                }
             }
             response_json(response)
         }
@@ -74,8 +78,7 @@ async fn execute(policy: &Destinations, project: &Project, body: Value) -> Resul
                 .iter()
                 .find(|s| s.id == id && !id.is_empty())
                 .ok_or_else(|| invalid("未找到测试场景，请刷新项目"))?;
-            let rows = runner::scenario_data(project, scene).map_err(invalid)?;
-            let count = rows.len().max(1).saturating_mul(scene.steps.len());
+            let count = runner::planned_positions(project, scene).map_err(invalid)?;
             let calls = runner::planned_steps(project, scene).map_err(invalid)?;
             if !(1..=MAX_STEPS).contains(&count) || !(1..=MAX_STEPS).contains(&calls) {
                 return Err(invalid(

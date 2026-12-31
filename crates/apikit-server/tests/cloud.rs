@@ -278,6 +278,18 @@ async fn verify_editor_tools(editor: &Api, path: &str, first: &Value) {
         body["version"] = json!(-1);
         assert_eq!(denied(editor.post(&tool, body)).await, StatusCode::CONFLICT);
     }
+    let validate = format!("{path}/validate-schema");
+    let mut sample =
+        json!({"version":first["version"], "schema":r#"{"type":"array"}"#, "body":"[]"});
+    assert_eq!(
+        success(editor.post(&validate, sample.clone())).await["valid"],
+        true
+    );
+    sample["version"] = json!(-1);
+    assert_eq!(
+        denied(editor.post(&validate, sample)).await,
+        StatusCode::CONFLICT
+    );
     let mut invalid = first["project"].clone();
     invalid["requests"][0]["url"] = json!("http://localhost/");
     let update = json!({"version":first["version"],"project":invalid});
@@ -286,6 +298,47 @@ async fn verify_editor_tools(editor: &Api, path: &str, first: &Value) {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(editor.get(path).await["version"], first["version"]);
+}
+
+#[tokio::test]
+async fn validates_unsaved_examples_against_versioned_models_without_saving_the_input() {
+    serve(&database(), async |api| {
+        let admin = api.browser("bootstrap", credentials("admin")).await;
+        let mut fixture = project("示例校验");
+        fixture["models"] = json!({"Line":{"type":"object","required":["qty"],"properties":{
+            "qty":{"type":"integer"},"pin":{"writeOnly":true}
+        }}});
+        let saved = success(admin.post("projects", json!({"project":fixture}))).await;
+        let path = format!("projects/{}", saved["id"].as_str().unwrap());
+        let route = format!("{path}/validate-schema");
+        let mut input = json!({
+            "version":saved["version"],
+            "schema":r##"{"$ref":"#/components/schemas/Line"}"##,
+            "body":r#"{"qty":3}"#
+        });
+        assert_eq!(
+            success(admin.post(&route, input.clone())).await["valid"],
+            true
+        );
+        input["body"] = json!(r#"{"qty":"value-not-for-disclosure"}"#);
+        let rejected = success(admin.post(&route, input)).await;
+        assert_eq!(rejected["valid"], false);
+        assert!(!rejected.to_string().contains("value-not-for-disclosure"));
+        let snippet = json!({
+            "version":saved["version"],"index":0,
+            "request":{"url":"https://example.invalid/items","method":"POST","body_kind":"json",
+                "request_schema":r##"{"$ref":"#/components/schemas/Line"}"##,
+                "body":r#"{"qty":3,"pin":"value-not-for-disclosure"}"#}
+        });
+        let generated = success(admin.post(&format!("{path}/codegen"), snippet)).await;
+        let code = generated["code"].as_str().unwrap();
+        assert!(code.contains("qty") && code.contains("REPLACE_WITH_PRIVATE_VALUE"));
+        assert!(!code.contains("value-not-for-disclosure"));
+        let current = admin.get(&path).await;
+        assert_eq!(current["version"], saved["version"]);
+        assert_eq!(current["project"], saved["project"]);
+    })
+    .await
 }
 
 #[tokio::test]
@@ -346,6 +399,12 @@ async fn membership_controls_visibility_updates_execution_and_history() {
             StatusCode::FORBIDDEN
         );
 
+        let validate = format!("{path}/validate-schema");
+        let sample = json!({"version":first["version"],"schema":"{}","body":"{}"});
+        assert_eq!(
+            denied(admin.post(&validate, sample)).await,
+            StatusCode::FORBIDDEN
+        );
         success(owner.put(&admin_path, json!({"role":"editor"}))).await;
         denied(admin.request(Method::DELETE, &owner_path)).await;
         verify_editor_tools(&admin, &path, &first).await;

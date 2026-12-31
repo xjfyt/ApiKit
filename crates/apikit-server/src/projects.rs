@@ -55,6 +55,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/projects/{id}/versions/{version}", get(historical))
         .route("/api/projects/{id}/execute", post(tools::execute))
         .route("/api/projects/{id}/codegen", post(tools::codegen))
+        .route(
+            "/api/projects/{id}/validate-schema",
+            post(tools::validate_schema),
+        )
         .route("/api/projects/{id}/import-curl", post(tools::import_curl))
 }
 

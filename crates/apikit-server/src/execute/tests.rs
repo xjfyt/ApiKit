@@ -272,6 +272,24 @@ async fn repeated_jobs_reserve_the_full_budget_before_sending_even_with_conditio
     let (status, err) = execute(&policy, &project, check()).await.unwrap_err();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(err.contains("100"));
+    // The same limit applies to multi-step loops, even if a step is disabled.
+    let scene = &mut project.scenarios[0];
+    scene.steps.push(scene.steps[0].clone());
+    scene.options[0].repeat = 1;
+    scene.options[0].loop_count = 26;
+    scene.options[0].loop_steps = 2;
+    scene.options.push(apikit_core::StepOptions {
+        disabled: true,
+        ..Default::default()
+    });
+    let (status, err) = execute(&policy, &project, check()).await.unwrap_err();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.contains("100"));
+    let scene = &mut project.scenarios[0];
+    scene.steps.pop();
+    scene.options.pop();
+    scene.options[0].loop_steps = 0;
+    scene.options[0].loop_count = 0;
     project.requests[0].wait_ms = 500;
     project.scenarios[0].options[0].repeat = 50;
     project.scenarios[0].options[0].delay_ms = 400;

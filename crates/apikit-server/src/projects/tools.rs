@@ -69,6 +69,38 @@ pub(super) async fn execute(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Example {
+    version: i64,
+    schema: String,
+    body: String,
+}
+
+/// Validate an unsaved example against a consistent project revision. The
+/// example is never sent to an upstream, persisted, or put into the audit log.
+pub(super) async fn validate_schema(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Json(input): Json<Example>,
+) -> Result<Json<Value>> {
+    let models = with_access(state, user, id, Action::CheckEdit, move |db, access| {
+        access.expect_version(input.version)?;
+        let version = access.version;
+        Ok(Document::load(db, access, version)?.project.models)
+    })
+    .await?;
+    prepare(move || {
+        let verdict = apikit_core::contract::validate(&input.schema, &input.body, &models);
+        Ok(Json(match verdict {
+            Ok(()) => json!({"valid": true, "message": "示例符合结构"}),
+            Err(reason) => json!({"valid": false, "message": reason}),
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 pub(super) struct Generate {
     request: Request,
     index: u32,
@@ -93,7 +125,7 @@ pub(super) async fn codegen(
         // generate validates the client index, rejects attachments and uses
         // the shared redaction policy. It never reads local files.
         let snippet = codegen::generate(
-            &codegen::public_request(&body.request),
+            &codegen::public_request_with_models(&body.request, &project.models),
             &codegen::public_vars(&project),
             body.index as usize,
         )
