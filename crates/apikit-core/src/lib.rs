@@ -41,7 +41,9 @@ record!(QueryState {
     notes: BTreeMap<String, BTreeMap<usize, String>>,
 });
 record!(Request{
- id:String,name:String,folder:String,method:String,url:String,query_state:QueryState,headers:Vec<Row>,cookies:Vec<Row>,body_kind:String,body:String,form:Vec<Row>,auth_kind:String,auth_key:String,auth_value:String,timeout_ms:u64,follow:bool,description:String,rules:Vec<Rule>,pre:Vec<Row>,wait_ms:u64, example:String, schema:String, module_id:String, quick:bool
+ id:String,name:String,folder:String,method:String,url:String,query_state:QueryState,headers:Vec<Row>,cookies:Vec<Row>,body_kind:String,body:String,form:Vec<Row>,auth_kind:String,auth_key:String,auth_value:String,timeout_ms:u64,follow:bool,description:String,rules:Vec<Rule>,pre:Vec<Row>,wait_ms:u64, example:String, schema:String, module_id:String, quick:bool,
+ #[serde(skip_serializing_if = "String::is_empty")] request_schema:String,
+ #[serde(skip_serializing_if = "std::ops::Not::not")] validate_response:bool
 });
 impl Request {
     pub fn new() -> Self {
@@ -101,12 +103,18 @@ record!(StepOptions {
     expected: String,
     #[serde(skip_serializing_if = "Vec::is_empty")] groups: Vec<Vec<StepCondition>>,
     repeat: usize,
-    delay_ms: u64
+    delay_ms: u64,
+    #[serde(skip_serializing_if = "is_zero")] loop_steps: usize,
+    #[serde(skip_serializing_if = "is_zero")] loop_count: usize
 });
 record!(Suite{id:String,name:String,scene_ids:Vec<String>,stop_on_fail:bool});
 record!(Scenario{id:String,#[serde(skip_serializing_if = "Vec::is_empty")] options:Vec<StepOptions>,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool,dataset_id:String,folder:String});
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
 record!(StepResult {
     iteration: usize,
+    #[serde(skip_serializing_if = "is_zero")] cycle: usize,
     row: usize,
     step: usize,
     name: String,
@@ -169,6 +177,7 @@ impl Project {
     }
 }
 pub mod codegen;
+pub mod contract;
 pub mod curl;
 pub mod http;
 pub mod import;
