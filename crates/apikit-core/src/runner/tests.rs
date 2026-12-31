@@ -373,3 +373,6 @@ async fn successful_report_does_not_publish_private_captures_or_private_environm
     assert!(!json.contains("env-marker"));
     server.await.unwrap();
 }
+
+#[path = "linked_tests.rs"]
+mod linked;

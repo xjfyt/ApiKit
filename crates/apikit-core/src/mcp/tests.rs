@@ -162,6 +162,34 @@ fn scoped_tools_and_strict_updates() {
 }
 
 #[test]
+fn request_patch_respects_module_and_quick_request_ownership() {
+    let mut p: Project = serde_json::from_value(json!({
+        "modules":[{"id":"sales","name":"销售"}],
+        "requests":[
+          {"id":"a","module_id":"sales","name":"出库","url":"https://example.test"},
+          {"id":"b","module_id":"sales","name":"入库","url":"https://example.test","quick":true}
+        ]
+    }))
+    .unwrap();
+    tools::modify(
+        &mut p,
+        "save_request",
+        &json!({"request_id":"a","folder":"订单"}),
+    )
+    .unwrap();
+    tools::modify(
+        &mut p,
+        "save_request",
+        &json!({"request_id":"b","name":"调试"}),
+    )
+    .unwrap();
+    assert!(p.folders.is_empty());
+    assert_eq!(p.modules[0].folders, ["订单"]);
+    assert_eq!(p.requests[0].module_id, "sales");
+    assert!(p.requests[1].quick);
+}
+
+#[test]
 fn guard_pins_origins_blocks_files_and_disables_redirects() {
     let access = Access {
         origins: vec!["https://example.test".into()],
@@ -308,11 +336,11 @@ async fn roundtrip() {
             .is_err()
     );
     let service = tokio::spawn(async move {
-        for _ in 0..2 {
+        for path in ["/sample", "/sample", "/first", "/second"] {
             let (mut conn, _) = host.accept().await.unwrap();
             let mut data = [0; 2048];
             let n = conn.read(&mut data).await.unwrap();
-            assert!(data[..n].starts_with(b"GET /sample "));
+            assert!(data[..n].starts_with(format!("GET {path} ").as_bytes()));
             conn.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhidden",
             )
@@ -335,6 +363,61 @@ async fn roundtrip() {
     .unwrap();
     assert_eq!(run["passed"], true);
     assert!(!run.to_string().contains("hidden"));
+    let mut project = crate::store::load().unwrap().remove(0);
+    project.modules.push(crate::Module {
+        id: "stock".into(),
+        ..Default::default()
+    });
+    project.requests.push(Request {
+        id: "q".into(),
+        module_id: "stock".into(),
+        quick: true,
+        url: format!("{origin}/{{{{sku}}}}"),
+        ..Request::new()
+    });
+    project.scenarios[0].steps = vec!["q".into()];
+    project.scenarios[0].dataset_id = "set".into();
+    project.datasets.push(crate::Dataset {
+        id: "set".into(),
+        rows: vec![Vars::default(); 101],
+        ..Default::default()
+    });
+    crate::store::save(&mut project).unwrap();
+    let mut args = json!({"project_id":p["id"],"revision":project.revision,"scenario_id":scene["saved"]["id"]});
+    assert!(
+        invoke("run_scenario", args.clone())
+            .await
+            .unwrap_err()
+            .contains("100")
+    );
+    project.datasets[0].rows.clear();
+    crate::store::save(&mut project).unwrap();
+    args["revision"] = json!(project.revision);
+    assert!(
+        invoke("run_scenario", args.clone())
+            .await
+            .unwrap_err()
+            .contains("dataset")
+    );
+    project.datasets[0].rows = ["first", "second"]
+        .map(|value| Vars::from([("sku".into(), value.into())]))
+        .to_vec();
+    crate::store::save(&mut project).unwrap();
+    let list = invoke("list_requests", json!({"project_id":p["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(list["requests"][1]["module_id"], "stock");
+    assert_eq!(list["requests"][1]["quick"], true);
+    let list = invoke("list_scenarios", json!({"project_id":p["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(list["scenarios"][0]["rows"], 2);
+    assert!(!list.to_string().contains("first"));
+    args["revision"] = json!(project.revision);
+    let run = invoke("run_scenario", args).await.unwrap();
+    assert_eq!(run["passed"], true);
+    assert_eq!(run["total"], 2);
+    req["revision"] = json!(project.revision);
     let host = service.await.unwrap();
     // Leave the next request open, cancel it through stdio and check that
     // ping stays responsive. A cancelled request must not produce a result.

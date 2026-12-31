@@ -9,9 +9,91 @@ pub use dataset::dataset;
 pub use rules::evaluate;
 
 use crate::{Check, Project, Report, Request, Scenario, StepResult, Vars, http, id, now, store};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// Look up the effective rows by stable ID. A missing or emptied shared dataset
+/// must never turn into a request using only environment defaults.
+pub fn scenario_data<'a>(project: &'a Project, scene: &'a Scenario) -> Result<&'a [Vars], String> {
+    if scene.dataset_id.is_empty() {
+        return Ok(&scene.data);
+    }
+    let mut matches = project.datasets.iter().filter(|v| v.id == scene.dataset_id);
+    let dataset = matches.next().ok_or("引用的静态数据不存在，请重新选择")?;
+    if matches.next().is_some() {
+        return Err("静态数据标识重复，请检查项目".into());
+    }
+    if dataset.rows.is_empty() {
+        return Err("静态数据为空，请先添加数据行".into());
+    }
+    Ok(&dataset.rows)
+}
+
+/// The desktop confirmation lists origins only. Captures cannot be predicted
+/// before a run, so they shadow any stale environment values immediately.
+pub fn destinations(project: &Project, scene: &Scenario) -> Result<BTreeSet<String>, String> {
+    let data = scenario_data(project, scene)?;
+    let base = project.values();
+    let requests: HashMap<_, _> = project.requests.iter().map(|r| (&r.id, r)).collect();
+    let mut hosts = BTreeSet::new();
+    let mut remaining = 10_000;
+    for row in 0..data.len().max(1) {
+        let mut vars = base.clone();
+        if let Some(values) = data.get(row) {
+            vars.extend(values.clone());
+        }
+        for key in &scene.steps {
+            if remaining == 0 {
+                return Err("一次运行最多执行 10,000 个步骤".into());
+            }
+            remaining -= 1;
+            let req = requests.get(key).ok_or("引用的接口已删除")?;
+            let source = if req.pre.is_empty() {
+                http::resolve_url(&req.url, &vars)
+            } else {
+                http::prepare(req, &vars).and_then(|v| http::resolve_url(&req.url, &v))
+            };
+            hosts.insert(source.map_or_else(
+                |_| "动态或未解析地址".into(),
+                |url| url.origin().ascii_serialization(),
+            ));
+            for rule in &req.rules {
+                if rule.op == "capture" || !rule.capture.is_empty() {
+                    vars.remove(rules::capture_name(rule));
+                }
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+/// A transport receives variables after step assignments have been resolved.
+/// Both clients share assertions and control flow but supply their own network
+/// policy. Implementations are responsible for the request timeout and wait.
+pub trait Transport: Sync {
+    fn execute(
+        &self,
+        req: &Request,
+        vars: &Vars,
+        cancel: CancellationToken,
+        jar: Arc<http::Jar>,
+    ) -> impl Future<Output = crate::Response> + Send;
+}
+
+struct Desktop;
+
+impl Transport for Desktop {
+    async fn execute(
+        &self,
+        req: &Request,
+        vars: &Vars,
+        cancel: CancellationToken,
+        jar: Arc<http::Jar>,
+    ) -> crate::Response {
+        http::execute_prepared(req, vars, cancel, jar).await
+    }
+}
 
 /// Run the saved requests in order. The optional overrides take precedence over
 /// the active environment. A failed step skips dependent steps in that row,
@@ -22,13 +104,37 @@ pub async fn run(
     vars: &Vars,
     cancel: CancellationToken,
 ) -> Report {
+    run_with(project, scene, vars, cancel, &Desktop).await
+}
+
+/// Execute one scenario with the caller's transport. The transport cannot
+/// change between steps or rows of the same run.
+pub async fn run_with(
+    project: &Project,
+    scene: &Scenario,
+    vars: &Vars,
+    cancel: CancellationToken,
+    transport: &impl Transport,
+) -> Report {
     let mut report = Report {
         id: id(),
         name: scene.name.clone(),
+        scene_id: scene.id.clone(),
         created: now(),
         ..Report::default()
     };
-    let rows = scene.data.len().max(1);
+    let data = match scenario_data(project, scene) {
+        Ok(rows) => rows,
+        Err(error) => {
+            report.steps.push(StepResult {
+                state: "error".into(),
+                error,
+                ..Default::default()
+            });
+            return report;
+        }
+    };
+    let rows = data.len().max(1);
     if scene.steps.is_empty() || rows.saturating_mul(scene.steps.len()) > 10_000 {
         report.steps.push(StepResult {
             state: "error".into(),
@@ -57,8 +163,14 @@ pub async fn run(
     for row in 0..rows {
         let mut context = base.clone();
         let mut secret_names = active_secrets.clone();
-        if let Some(values) = scene.data.get(row) {
+        if let Some(values) = data.get(row) {
             context.extend(values.clone());
+            secret_names.extend(
+                values
+                    .keys()
+                    .filter(|name| store::sensitive(name))
+                    .map(String::as_str),
+            );
         }
         let jar = Arc::new(http::Jar::default());
         let mut failed = None;
@@ -81,6 +193,7 @@ pub async fn run(
                 result.error = "前序数据行未通过，场景已停止".into();
             } else if let Some(req) = req {
                 let execute = run_step(
+                    transport,
                     req,
                     &context,
                     &secret_names,
@@ -125,6 +238,7 @@ pub async fn run(
 // Move assignments into the step context once so the request and assertions
 // observe identical values. This scope is discarded when the step completes.
 async fn run_step(
+    transport: &impl Transport,
     req: &Request,
     context: &Vars,
     secret_names: &[&str],
@@ -158,7 +272,7 @@ async fn run_step(
             return Vars::new();
         }
     }
-    let response = http::execute_prepared(req, vars, cancel.clone(), jar).await;
+    let response = transport.execute(req, vars, cancel.clone(), jar).await;
     result.elapsed_ms = response.elapsed_ms;
     result.status = response.status;
     if cancel.is_cancelled() {

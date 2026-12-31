@@ -90,7 +90,7 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
     );
     register(
         "list_requests",
-        "Inspect saved request IDs, methods, fixed origins and attachment flags. Values are omitted.",
+        "Inspect saved request IDs, module IDs, quick flags, methods, fixed origins and attachment flags. Values are omitted.",
         p,
         &[],
         "read",
@@ -344,7 +344,9 @@ async fn send(
         .iter()
         .find(|s| s.id == text(args, "scenario_id"))
         .ok_or("Unknown scenario ID.")?;
-    let total = scene.steps.len().saturating_mul(scene.data.len().max(1));
+    let rows = runner::scenario_data(project, scene)
+        .map_err(|_| "Scenario dataset is missing, ambiguous or empty.")?;
+    let total = scene.steps.len().saturating_mul(rows.len().max(1));
     if !(1..=100).contains(&total) {
         return Err("MCP scenarios require 1 to 100 total steps including data rows.");
     }
@@ -356,6 +358,15 @@ async fn send(
     }
     run.active_env = project.active_env.clone();
     run.environments = project.environments.clone();
+    if !scene.dataset_id.is_empty() {
+        run.datasets.extend(
+            project
+                .datasets
+                .iter()
+                .filter(|d| d.id == scene.dataset_id)
+                .cloned(),
+        );
+    }
     let r = runner::run(&run, scene, &Vars::new(), cancel).await;
     Ok(report(&r))
 }
@@ -427,8 +438,18 @@ fn save_request(p: &mut Project, name: &str, args: &Value) -> Result<Value> {
     if has_files(&req) || store::redact(&req) != req {
         return Err("Remove credentials and files before saving through MCP.");
     }
-    if !req.folder.is_empty() && !p.folders.contains(&req.folder) {
-        p.folders.push(req.folder.clone());
+    let folders = if req.module_id.is_empty() {
+        &mut p.folders
+    } else {
+        &mut p
+            .modules
+            .iter_mut()
+            .find(|m| m.id == req.module_id)
+            .ok_or("Unknown request module.")?
+            .folders
+    };
+    if !req.quick && !req.folder.is_empty() && !folders.contains(&req.folder) {
+        folders.push(req.folder.clone());
     }
     let info = request_info(&req, &p.values());
     if let Some(i) = existing {
@@ -527,7 +548,12 @@ pub(super) async fn call(
             let list = project
                 .requests
                 .iter()
-                .map(|r| request_info(r, &vars))
+                .map(|r| {
+                    let mut info = request_info(r, &vars);
+                    info["module_id"] = json!(r.module_id);
+                    info["quick"] = json!(r.quick);
+                    info
+                })
                 .collect::<Vec<_>>();
             Ok(json!({"revision":rev,"requests":list}))
         }
@@ -535,9 +561,11 @@ pub(super) async fn call(
             let list = project
                 .scenarios
                 .iter()
-                .map(
-                    |s| json!({"id":s.id,"name":s.name,"steps":s.steps,"rows":s.data.len().max(1)}),
-                )
+                .map(|s| {
+                    let rows =
+                        runner::scenario_data(&project, s).map_or(0, |data| data.len().max(1));
+                    json!({"id":s.id,"name":s.name,"steps":s.steps,"rows":rows})
+                })
                 .collect::<Vec<_>>();
             Ok(json!({"revision":rev,"scenarios":list}))
         }

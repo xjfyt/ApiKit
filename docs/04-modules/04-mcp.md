@@ -61,12 +61,13 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | 工具 | 参数与行为 |
 | --- | --- |
 | `list_projects` | 列出项目 ID、名称、当前已保存环境、数量与 `revision`。 |
-| `list_requests` / `list_scenarios` | 用 `project_id` 查看接口和来源、场景步骤的请求 ID、数据行数。 |
+| `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。 |
+| `list_scenarios` | 用 `project_id` 查看步骤中的请求 ID 和实际数据行数 `rows`。关联静态数据时以该数据集为准，缺失、重复或空表时返回 0 并禁止运行。无静态数据且无内嵌数据时按 1 行执行。 |
 | `list_reports` / `get_report` | 列出该项目本地已保存的报告。用 `project_id`、`report_id` 查阅前 500 个步骤的状态、耗时和失败断言序号。行号与序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
 | `create_project` | 仅在允许写入、未限定单个项目时可用。用 `name` 新建空项目。 |
-| `import_curl` | 提供 `name`、`curl` 和可选 `folder`，新增未发送的请求。遇到解析警告、附件或识别出的凭据时拒绝保存，需在桌面端核对。 |
-| `save_request` | 提供 `name`、`url` 新建。提供 `request_id` 局部修改。可传 `method`、`folder`、`headers`、`body_kind`、`body`、`expected_status`。请求头对象整体替换。状态码参数将原状态码断言替换成一条相等断言，保留状态码提取规则。 |
+| `import_curl` | 提供 `name`、`curl` 和可选 `folder`，在默认模块中新增未发送的请求。遇到解析警告、附件或识别出的凭据时拒绝保存，需在桌面端核对。 |
+| `save_request` | 提供 `name`、`url` 在默认模块中新建接口。提供 `request_id` 局部修改，保留原模块及快捷请求标记。可传 `method`、`folder`、`headers`、`body_kind`、`body`、`expected_status`。请求头对象整体替换。状态码参数将原状态码断言替换成一条相等断言，保留状态码提取规则。 |
 | `create_scenario` | 用 `name` 和有序请求 ID 数组 `steps` 保存场景，不会运行。 |
 | `run_request` / `run_scenario` | 传 `request_id` 或 `scenario_id` 运行。仅返回本次结果，不写入历史或本地报告。 |
 
