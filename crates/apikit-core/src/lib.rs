@@ -109,6 +109,7 @@ record!(History {
     size: usize,
     error: String
 });
+pub mod cloud;
 record!(Module {id:String,name:String,description:String,folders:Vec<String>});
 record!(ProjectDoc {
     id: String,
