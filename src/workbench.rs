@@ -125,6 +125,7 @@ struct SavedTab {
 pub enum Modal {
     Create,
     Resource,
+    Schema,
     Palette,
     ReleaseResponses,
     Save,
@@ -152,6 +153,7 @@ pub struct Popup {
 pub struct Work {
     pub cloud: crate::cloud::State,
     pub resources: crate::resources::State,
+    pub schema: crate::schema::State,
     pub library: crate::library::State,
     pub palette: crate::palette::State,
     pub tab_drag: crate::tabs::Drag,
@@ -243,6 +245,7 @@ impl Work {
             tabs: vec![],
             cloud: crate::cloud::State::new(session.cloud.clone()),
             resources: Default::default(),
+            schema: Default::default(),
             library: Default::default(),
             palette: Default::default(),
             tab_drag: Default::default(),
@@ -588,6 +591,7 @@ impl Work {
                 }
             }
             F::Env(k) => environment::change(k, s, &mut self.env, &mut self.temp),
+            F::Schema(k) => crate::schema::change(self, k, s),
             F::Resource(k) => crate::resources::change(self, k, s),
             F::Cloud(k) => crate::cloud::change(self, k, s),
             F::Network(k) => self.network.change(*k, s),
@@ -817,6 +821,7 @@ impl Work {
         }
         match m {
             Modal::Create => return Ok(()),
+            Modal::Schema => return crate::schema::confirm(self),
             Modal::Resource => return crate::resources::confirm(self),
             Modal::Palette => return crate::palette::apply(self, crate::palette::Action::Accept),
             Modal::ReleaseResponses => {
@@ -1065,6 +1070,7 @@ impl Work {
             A::Resource(crate::resources::Action::SchemaMenu) => {
                 crate::resources::schema_menu(self, anchor)?
             }
+            A::Schema(a) => crate::schema::apply(self, a, anchor)?,
             A::Resource(a) => crate::resources::apply(self, a)?,
             A::Library(a) => crate::library::apply(self, a, anchor)?,
             A::Palette(a) => crate::palette::apply(self, a)?,
@@ -1077,6 +1083,7 @@ impl Work {
             }
             A::Reorder(from, to) => crate::tabs::reorder(self, from, to),
             A::Idle
+            | A::Completion(_)
             | A::Focus(_)
             | A::Window(_)
             | A::Drag
@@ -1173,6 +1180,16 @@ impl Work {
                 self.notice("已添加后置操作，可编辑并保存")
             }
             A::Expand => self.expanded = !self.expanded,
+            A::BindPath(name) => {
+                let (index, added) = request::path::bind(&mut self.t().request, &name)?;
+                if added {
+                    self.t().dirty = true;
+                    self.t().invalidate_preview();
+                    self.notice("已添加前置赋值，填写后勾选启用");
+                }
+                self.select_page(5);
+                self.t().scroll = request::path::scroll_to_assignment(index);
+            }
             A::Req(request::Action::Bulk(kind)) => {
                 let t = self.tab();
                 let text = request::bulk(kind, &t.request, &t.query);
@@ -1215,6 +1232,10 @@ impl Work {
                 if copied {
                     self.notice("已复制")
                 }
+            }
+            A::Auto(automation::Action::ChooseClause(i, g, k)) => {
+                let menu = automation::clause_menu(self.p(), &self.auto, i, g, k)?;
+                return self.command(menu, anchor);
             }
             A::Auto(automation::Action::ChooseVariable(i)) => {
                 let menu = automation::variable_menu(self.p(), &self.auto, i)?;
@@ -1457,6 +1478,7 @@ impl Work {
                 self.notice("已复制 cURL · 私密字段已隐藏")
             }
             A::Confirm => self.confirm()?,
+            A::Dismiss if self.modal == Some(Modal::Schema) => crate::schema::dismiss(self),
             A::Dismiss if self.modal == Some(Modal::Resource) => crate::resources::dismiss(self)?,
             A::Dismiss => self.dismiss(),
             A::ToggleGlass => self.glass = !self.glass,

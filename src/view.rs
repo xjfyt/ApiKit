@@ -181,6 +181,7 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         u.clip = bounds;
     }
     u.mouse = mouse;
+    crate::completion::draw(&mut u, w);
     if let Some(menu) = w.popup.as_mut() {
         let progress = u.io.motion.show(Part::Popup);
         u.layer(bounds, 0.40 + 0.60 * progress, |popover| {
@@ -580,7 +581,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         let visible = r(x, base, b.w, split - base);
         u.layer(visible, reveal, |u| {
             let split = full;
-            let t = w.tab();
+            let t = &w.tabs[w.active];
             let a = r(x + 17., base + 15., b.w - 232., 40.);
             u.fill(a, Color::hex(0xf6f8fc), 12.);
             u.border(a, if u.hover(a) { ACCENT.alpha(0.4) } else { LINE }, 12.);
@@ -632,6 +633,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
                 A::Save,
             );
             let mut xx = x + 14.;
+            let paths = request::path::names(&t.request.url);
             if t.page < 8 {
                 let compact = b.w < 870.;
                 for (i, label) in [
@@ -648,7 +650,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
                 .enumerate()
                 {
                     let n = match i {
-                        0 => t.query.len(),
+                        0 => t.query.len() + paths.len(),
                         2 => t.request.headers.len(),
                         3 => t.request.cookies.len(),
                         5 => t.request.pre.len(),
@@ -695,10 +697,21 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             let shift = 6. * (1. - u.io.motion.show(Part::Request));
             a.y += shift;
             a.h -= shift;
-            let t = w.t();
+            let p = w.p();
+            let env = p.environments.iter().find(|e| e.id == p.active_env);
+            let mut scroll = t.scroll;
             u.layer(a, 1. - shift * 0.095, |ui| {
-                request::draw(ui, a, &t.request, &t.query, t.page, &mut t.scroll)
+                request::draw(
+                    ui,
+                    a,
+                    &t.request,
+                    &t.query,
+                    t.page,
+                    &mut scroll,
+                    (&paths, env),
+                )
             });
+            w.t().scroll = scroll;
             let grip = r(x, split - 3., b.w, 9.);
             u.fill(r(x, split, b.w, 5.), Color::hex(0xf1f3f8), 0.);
             u.line(x, split, b.w);

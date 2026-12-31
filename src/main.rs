@@ -2,6 +2,7 @@
 mod automation;
 mod client_icons;
 mod cloud;
+mod completion;
 mod demo;
 mod dialogs;
 mod editor;
@@ -17,6 +18,7 @@ mod protocol;
 mod realtime;
 mod resources;
 mod scheduler;
+mod schema;
 mod snippets;
 mod suites;
 mod theme;
@@ -127,6 +129,11 @@ impl App {
         }
     }
     fn dispatch(&mut self, a: A, anchor: Rect) {
+        if let A::Completion(action) = a {
+            completion::apply(self, action);
+            return;
+        }
+        self.io.completion.clear();
         if a == A::Dismiss && self.work.popup.is_some() {
             self.work.popup = None;
             return;
@@ -214,6 +221,17 @@ impl App {
             _ => {}
         }
         let focus = match &a {
+            A::BindPath(key)
+                if request::path::names(&self.work.tab().request.url).contains(&key.as_str()) =>
+            {
+                let req = &self.work.tab().request;
+                let i = request::path::position(req, key).unwrap_or(req.pre.len());
+                Some(F::Req(request::Field::Cell(
+                    request::Table::Pre,
+                    i,
+                    request::Column::Value,
+                )))
+            }
             A::New | A::Library(library::Action::NewRequest(_) | library::Action::Quick) => {
                 Some(F::Url)
             }
@@ -325,10 +343,16 @@ impl App {
         {
             return;
         }
+        if completion::key(self, &key, repeat) {
+            return;
+        }
         if key == Key::Named(NamedKey::Escape) {
             if modal || self.work.popup.is_some() {
                 self.act(A::Dismiss)
-            } else if self.work.tab_drag.cancel() || library::escape(&mut self.work) {
+            } else if self.work.tab_drag.cancel()
+                || self.work.auto.cancel_drag()
+                || library::escape(&mut self.work)
+            {
                 self.drag = None;
                 self.io.pressed = None;
             } else if self.work.special_pane() {
@@ -590,7 +614,8 @@ impl App {
                 }
             } else if !cmd && let Some(t) = text.filter(|s| !s.chars().any(char::is_control)) {
                 f.editor.type_text(t);
-                self.sync()
+                self.sync();
+                completion::typed(&mut self.io, &self.work);
             }
         }
     }
@@ -603,6 +628,7 @@ impl App {
         }
         self.work.tab_drag.cancel();
         self.work.library.cancel_drag();
+        self.work.auto.cancel_drag();
         self.io.pressed = None;
     }
     fn context_menu(&mut self) {
@@ -667,6 +693,7 @@ impl App {
         self.io.pressed = Some(h.clone());
         self.drag = Some(h.clone());
         library::press(&mut self.work, &h, x, y, self.modifiers);
+        automation::press(&mut self.work, &h, x, y);
         match h {
             A::Tab(i) => {
                 if let Some(tab) = self.work.tabs.get(i) {
@@ -711,6 +738,10 @@ impl App {
             self.dispatch(action, Rect::default());
             return None;
         }
+        if let Some(action) = automation::release(&mut self.work, x, y) {
+            self.dispatch(action, Rect::default());
+            return None;
+        }
         if let Some(action) = library::release(&mut self.work, x, y) {
             self.dispatch(action, self.io.hits.hit_rect_at(x, y).unwrap_or_default());
             return None;
@@ -745,12 +776,15 @@ impl App {
         self.io.cursor = (x, y);
         let target = self.io.hits.at(x, y);
         if let Some(window) = &self.window {
-            let icon = if let Some(edge) = native::resize_edge(window, x, y) {
+            let icon = if matches!(self.drag, Some(A::Auto(automation::Action::DragStep(_)))) {
+                CursorIcon::Grabbing
+            } else if let Some(edge) = native::resize_edge(window, x, y) {
                 edge.into()
             } else {
                 match target {
                     Some(A::ResizeSide | A::ResizeEvents) => CursorIcon::ColResize,
                     Some(A::ResizeResponse) => CursorIcon::RowResize,
+                    Some(A::Auto(automation::Action::DragStep(_))) => CursorIcon::Grab,
                     Some(A::Focus(_) | A::Resp(response::Action::Hover(_))) => CursorIcon::Text,
                     None | Some(A::Idle | A::Drag) => CursorIcon::Default,
                     _ => CursorIcon::Pointer,
@@ -758,7 +792,10 @@ impl App {
             };
             window.set_cursor(icon);
         }
-        if self.work.tab_drag.moved(x, y) || library::moved(&mut self.work, x, y) {
+        if self.work.tab_drag.moved(x, y)
+            || library::moved(&mut self.work, x, y)
+            || automation::moved(&mut self.work, x, y)
+        {
             return true;
         }
         match self.drag.as_ref() {
@@ -802,6 +839,9 @@ impl App {
         true
     }
     fn wheel(&mut self, dx: f32, dy: f32) {
+        if completion::wheel(&mut self.io, dy) {
+            return;
+        }
         let (x, y) = self.io.cursor;
         let w = &mut self.work;
         if let Some(p) = &mut w.popup {
@@ -818,6 +858,7 @@ impl App {
         }
         match w.modal {
             Some(Modal::Env) => w.env.offset += dy,
+            Some(Modal::Schema) => schema::scroll(w, dx, dy),
             Some(_) => w.dialog_y += dy,
             None if w.tree_area.contains(x, y) => w.tree_y += dy,
             None if w.tab_area.contains(x, y) => {
@@ -845,6 +886,12 @@ impl App {
         }
     }
     fn close(&mut self, el: &ActiveEventLoop) {
+        if self.work.modal == Some(Modal::Schema)
+            && (self.work.schema.dirty() || self.work.resources.dirty())
+        {
+            self.work.tell("请先应用或放弃字段修改".into());
+            return;
+        }
         if self.work.modal == Some(Modal::Resource) && self.work.resources.dirty() {
             self.work.tell("请先保存或放弃编辑中的资源".into());
             return;
@@ -992,6 +1039,7 @@ impl ApplicationHandler<Event> for App {
                 self.key(event.logical_key, event.text.as_deref(), event.repeat)
             }
             WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                self.io.completion.clear();
                 if let Some(f) = &mut self.io.focus {
                     f.editor.preedit = s
                 }
@@ -1000,7 +1048,8 @@ impl ApplicationHandler<Event> for App {
                 if let Some(f) = &mut self.io.focus {
                     f.editor.preedit.clear();
                     f.editor.insert(&s);
-                    self.sync()
+                    self.sync();
+                    completion::typed(&mut self.io, &self.work);
                 }
             }
             WindowEvent::RedrawRequested => {

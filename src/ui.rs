@@ -52,6 +52,7 @@ pub enum F {
     Env(environment::Field),
     Network(crate::network::Field),
     Resource(crate::resources::Field),
+    Schema(crate::schema::Field),
     Cloud(crate::cloud::Field),
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +65,7 @@ pub enum A {
     Window(u8),
     Focus(F),
     Req(request::Action),
+    BindPath(String),
     Auto(automation::Action),
     OpenRealtime(bool),
     Realtime(crate::realtime::Action),
@@ -76,6 +78,8 @@ pub enum A {
     Env(environment::Action),
     Network(crate::network::Action),
     Resource(crate::resources::Action),
+    Schema(crate::schema::Action),
+    Completion(crate::completion::Action),
     Cloud(crate::cloud::Action),
     Resp(response::Action),
     Library(crate::library::Action),
@@ -143,6 +147,7 @@ pub struct Focus {
 }
 #[derive(Default)]
 pub struct Interact {
+    pub completion: crate::completion::State,
     pub json_preview: Option<Box<Editor>>,
     pub hits: HitMap<A>,
     pub focus: Option<Focus>,
