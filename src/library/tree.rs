@@ -4,9 +4,59 @@ use apikit_core::Project;
 use indexmap::IndexMap;
 use std::{collections::HashSet, ops::Range};
 
-pub(super) const MODELS: &str = "\0apikit-models";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Interfaces,
+    Documents,
+    Models,
+    Quick,
+}
+impl Section {
+    pub const ALL: [Self; 4] = [Self::Interfaces, Self::Models, Self::Documents, Self::Quick];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Interfaces => "\0apikit-api",
+            Self::Models => "\0apikit-models",
+            Self::Documents => "\0apikit-docs",
+            Self::Quick => "\0apikit-quick",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Interfaces => "接口",
+            Self::Models => "数据模型",
+            Self::Documents => "文档",
+            Self::Quick => "快捷请求",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    All,
+    Section(Section),
+    Method(String),
+}
+impl Scope {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::All => "全部资源",
+            Self::Section(section) => section.name(),
+            Self::Method(method) => method.as_str(),
+        }
+    }
+    fn includes(&self, section: Section) -> bool {
+        match self {
+            Self::All => true,
+            Self::Section(current) => *current == section,
+            Self::Method(_) => matches!(section, Section::Interfaces | Section::Quick),
+        }
+    }
+}
 pub(super) const ROW: f32 = 34.;
-const GAP: f32 = 8.;
+const SECTION_GAP: f32 = 4.;
 
 #[derive(Default)]
 pub(super) struct Folder {
@@ -22,8 +72,9 @@ pub(super) struct Folder {
 pub(super) enum Kind {
     Folder(usize),
     Request(usize),
-    Models,
+    Section(Section),
     Model(usize),
+    Document(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +89,11 @@ pub(super) struct Tree {
     pub folders: IndexMap<String, Folder>,
     roots: Vec<usize>,
     pub models: Vec<String>,
+    pub docs: Vec<usize>,
+    quick: Vec<usize>,
+    api_count: usize,
+    module: String,
+    scope: Scope,
     pub rows: Vec<Row>,
     pub order: Vec<usize>,
     pub height: f32,
@@ -46,15 +102,16 @@ pub(super) struct Tree {
     pub query: String,
     pub filtered_closed: HashSet<String>,
     closed: HashSet<String>,
-    version: Option<(u64, usize, usize, usize)>,
+    version: Option<(u64, usize, usize, usize, usize)>,
 }
 
-fn stamp(p: &Project) -> (u64, usize, usize, usize) {
+fn stamp(p: &Project, module: &str) -> (u64, usize, usize, usize, usize) {
     (
         p.revision,
-        p.folders.len(),
+        super::folders(p, module).len(),
         p.requests.len(),
         p.models.len(),
+        p.documents.len(),
     )
 }
 
@@ -90,7 +147,7 @@ impl Tree {
                     Folder {
                         depth,
                         name_start: parent.map_or(0, |p| self.path(p).len() + 1),
-                        matched,
+                        matched: matched && !matches!(self.scope, Scope::Method(_)),
                         ..Default::default()
                     },
                 );
@@ -119,59 +176,129 @@ impl Tree {
         !self.closed.contains(key)
     }
 
-    pub fn update(&mut self, p: &Project, filter: &str, folded: &HashSet<String>) -> bool {
-        let changed = self.version != Some(stamp(p)) || self.query != filter;
+    pub fn filtered(&self) -> bool {
+        !self.query.is_empty() || self.scope != Scope::All
+    }
+
+    pub fn update(
+        &mut self,
+        p: &Project,
+        filter: &str,
+        folded: &HashSet<String>,
+        module: &str,
+        scope: &Scope,
+    ) -> bool {
+        let version = Some(stamp(p, module));
+        let same_view = self.query == filter && self.scope == *scope && self.module == module;
+        let changed = self.version != version || !same_view;
         if changed {
-            let filtered_closed = if filter == self.query {
+            let filtered_closed = if same_view {
                 std::mem::take(&mut self.filtered_closed)
             } else {
                 Default::default()
             };
             *self = Self {
-                version: Some(stamp(p)),
+                version,
+                module: module.to_owned(),
+                scope: scope.clone(),
                 query: filter.to_owned(),
                 filtered_closed,
                 ..Default::default()
             };
-            for path in &p.folders {
-                self.add(path);
-            }
-            for (i, req) in p.requests.iter().enumerate() {
-                let folder = self.add(&req.folder);
-                let entry = &mut self.folders[folder];
-                if entry.matched
-                    || [&req.name, &req.url, &req.method]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(filter))
-                {
-                    entry.requests.push(i);
-                }
-            }
-            if self.folders.is_empty() && filter.is_empty() {
-                self.add("");
-            }
-            self.models = p
-                .models
-                .keys()
-                .filter(|s| filter.is_empty() || s.to_lowercase().contains(filter))
-                .cloned()
-                .collect();
-            // Index matching descendants once, so ctrl-click and group selection
-            // never rescan all project requests per folder.
-            for root in &self.roots {
-                ranges(&mut self.folders, *root, &mut self.results);
-            }
+            self.index(p, module, scope, filter);
         }
-        let closed = if filter.is_empty() {
-            folded
-        } else {
+        let closed = if self.filtered() {
             &self.filtered_closed
+        } else {
+            folded
         };
         if changed || closed != &self.closed {
             self.closed.clone_from(closed);
             self.layout();
         }
         changed
+    }
+
+    fn index(&mut self, p: &Project, module: &str, scope: &Scope, filter: &str) {
+        for path in super::folders(p, module) {
+            self.add(path);
+        }
+        let found = |s: &str| filter.is_empty() || s.to_lowercase().contains(filter);
+        for (i, req) in p
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.module_id == module)
+        {
+            // Keep implicit folders available as move targets even while a
+            // method or the quick request section filters their contents out.
+            let folder = (!req.quick).then(|| self.add(&req.folder));
+            if matches!(scope,Scope::Method(method) if !req.method.eq_ignore_ascii_case(method)) {
+                continue;
+            }
+            let matches = || {
+                [&req.name, &req.url, &req.method]
+                    .into_iter()
+                    .any(|s| found(s))
+            };
+            if let Some(folder) = folder {
+                let entry = &mut self.folders[folder];
+                // Method scopes hide empty directories. Search must still match
+                // their path when one of their requests uses the chosen method.
+                if scope.includes(Section::Interfaces)
+                    && (entry.matched
+                        || matches()
+                        || matches!(scope, Scope::Method(_)) && found(&req.folder))
+                {
+                    entry.requests.push(i);
+                }
+            } else if scope.includes(Section::Quick) && matches() {
+                self.quick.push(i);
+            }
+        }
+        if self.folders.is_empty() && filter.is_empty() {
+            self.add("");
+        }
+        if scope.includes(Section::Models) {
+            self.models = p
+                .models
+                .keys()
+                .filter(|s| {
+                    p.model_modules
+                        .get(*s)
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        == module
+                        && found(s)
+                })
+                .cloned()
+                .collect();
+        }
+        if scope.includes(Section::Documents) {
+            self.docs = p
+                .documents
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.module_id == module && found(&d.name))
+                .map(|(i, _)| i)
+                .collect();
+        }
+        // Index matching descendants once, so ctrl-click and group selection
+        // never rescan all project requests per folder.
+        for root in &self.roots {
+            ranges(&mut self.folders, *root, &mut self.results);
+        }
+        self.api_count = self.results.len();
+        self.results.extend_from_slice(&self.quick);
+    }
+
+    pub fn count(&self, section: Section) -> usize {
+        match section {
+            Section::Interfaces => self.api_count,
+            Section::Documents => self.docs.len(),
+            Section::Models => self.models.len(),
+            Section::Quick => self.quick.len(),
+        }
     }
 
     fn row(&mut self, kind: Kind, depth: usize) {
@@ -187,34 +314,65 @@ impl Tree {
         self.height = 0.;
         self.order.clear();
         self.rows.clear();
+        for section in Section::ALL {
+            let count = self.count(section);
+            let show_empty = self.query.is_empty() && !matches!(self.scope, Scope::Method(_));
+            let folder_hit = section == Section::Interfaces
+                && self
+                    .roots
+                    .iter()
+                    .any(|&i| self.folders[i].matched && !self.path(i).is_empty());
+            if !self.scope.includes(section) || (count == 0 && !show_empty && !folder_hit) {
+                continue;
+            }
+            self.row(Kind::Section(section), 0);
+            if self.open(section.key()) {
+                match section {
+                    Section::Interfaces => self.branches(),
+                    Section::Models => {
+                        for i in 0..count {
+                            self.row(Kind::Model(i), 1);
+                        }
+                    }
+                    Section::Documents => {
+                        for i in 0..count {
+                            self.row(Kind::Document(self.docs[i]), 1);
+                        }
+                    }
+                    Section::Quick => {
+                        for i in 0..count {
+                            let index = self.quick[i];
+                            self.row(Kind::Request(index), 1);
+                            self.order.push(index);
+                        }
+                    }
+                }
+            }
+            self.height += SECTION_GAP;
+        }
+    }
+
+    fn branches(&mut self) {
         let mut stack: Vec<_> = self.roots.iter().rev().copied().collect();
         while let Some(i) = stack.pop() {
             let f = &self.folders[i];
             if !f.matched && f.range.is_empty() {
                 continue;
             }
-            let depth = f.depth;
-            self.row(Kind::Folder(i), depth);
-            if !self.open(self.path(i)) {
-                continue;
+            let root = self.path(i).is_empty();
+            let depth = f.depth + 1;
+            if !root {
+                self.row(Kind::Folder(i), depth);
+                if !self.open(self.path(i)) {
+                    continue;
+                }
             }
             for j in 0..self.folders[i].requests.len() {
                 let index = self.folders[i].requests[j];
-                self.row(Kind::Request(index), depth);
+                self.row(Kind::Request(index), depth + usize::from(!root));
                 self.order.push(index);
             }
-            if !self.folders[i].requests.is_empty() || self.folders[i].children.is_empty() {
-                self.height += GAP;
-            }
             stack.extend(self.folders[i].children.iter().rev());
-        }
-        if !self.models.is_empty() {
-            self.row(Kind::Models, 0);
-            if self.open(MODELS) {
-                for n in 0..self.models.len() {
-                    self.row(Kind::Model(n), 0);
-                }
-            }
         }
     }
 

@@ -1,7 +1,10 @@
 //! Request library. Each folder path remains a plain project string, so a nested
 //! collection round-trips without migration, including implicit parent nodes.
+mod catalog;
 mod operations;
 mod paint;
+mod sidebar;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -14,8 +17,13 @@ use std::collections::HashSet;
 use tree::{Kind, Tree};
 use winit::keyboard::ModifiersState;
 
-pub(crate) use paint::{draw, toggle_button};
-pub(crate) use tree::prefixes;
+pub use catalog::{Create, activate, reveal_doc, reveal_model, select_module};
+use catalog::{menu, targets};
+use paint::draw;
+pub use sidebar::{create_menu, sidebar};
+use storage::folders_mut;
+pub use storage::{create_folder, folders, new_request, save_request, validate_path};
+pub(crate) use tree::{Scope, Section, prefixes};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -35,6 +43,15 @@ pub enum Action {
     Transfer(Source, String, bool),
     NewChild(String),
     NewRequest(String),
+    Create,
+    Add(Create),
+    Quick,
+    Modules,
+    SelectModule(String),
+    MoveOptions(String),
+    ChangeModule(String, String),
+    Filters,
+    Filter(Scope),
 }
 
 fn act(action: Action) -> A {
@@ -53,6 +70,11 @@ struct Drag {
 
 #[derive(Default)]
 pub struct State {
+    pub module_id: String,
+    scope: Scope,
+    manual_tab: Option<String>,
+    saved_folds: std::collections::HashMap<String, HashSet<String>>,
+    menu_anchor: Rect,
     project: String,
     tree: Tree,
     batch: bool,
@@ -125,6 +147,7 @@ fn ensure(w: &mut Work) {
             project: w.p().id.clone(),
             ..Default::default()
         };
+        catalog::compact(w);
     }
 }
 
@@ -133,49 +156,11 @@ fn available(w: &Work) -> bool {
 }
 
 pub fn reveal_folder(w: &mut Work, path: &str) {
-    ensure(w);
-    w.hidden = false;
-    w.filter.clear();
+    catalog::reveal_section(w, Section::Interfaces);
     for p in prefixes(path) {
         w.folded.remove(p);
     }
     w.library.reveal = Some(path.to_owned());
-}
-
-pub fn validate_path(path: &str) -> Result<(), String> {
-    if path.split('/').any(|part| part.trim().is_empty()) {
-        return Err("请填写目录名，层级之间用 / 分隔".into());
-    }
-    if path.split('/').count() > prefixes(path).count() {
-        return Err("目录最多支持 32 层".into());
-    }
-    Ok(())
-}
-
-fn check_folder(p: &apikit_core::Project, path: &str) -> Result<(), String> {
-    validate_path(path)?;
-    if p.folders
-        .iter()
-        .chain(p.requests.iter().map(|q| &q.folder))
-        .any(|existing| existing.starts_with(path) && prefixes(existing).any(|p| p == path))
-    {
-        return Err("目录已存在".into());
-    }
-    Ok(())
-}
-
-pub fn create_folder(w: &mut Work, path: String) -> Result<(), String> {
-    check_folder(w.p(), &path)?;
-    let revision = w.p().revision;
-    w.projects[w.project].folders.push(path.clone());
-    if let Err(e) = w.save_project() {
-        let p = &mut w.projects[w.project];
-        p.folders.pop();
-        p.revision = revision;
-        return Err(e);
-    }
-    reveal_folder(w, &path);
-    Ok(())
 }
 
 pub fn escape(w: &mut Work) -> bool {
@@ -260,7 +245,13 @@ fn destination(w: &Work, x: f32, y: f32) -> Option<String> {
     }
     match w.library.at(x, y)? {
         Kind::Folder(i) => Some(w.library.tree.path(i).to_owned()),
-        Kind::Request(i) => Some(w.p().requests.get(i)?.folder.clone()),
+        Kind::Request(i) => w
+            .p()
+            .requests
+            .get(i)
+            .filter(|r| !r.quick)
+            .map(|r| r.folder.clone()),
+        Kind::Section(Section::Interfaces) => Some(String::new()),
         _ => None,
     }
 }
@@ -289,8 +280,13 @@ pub fn release(w: &mut Work, x: f32, y: f32) -> Option<A> {
 
 fn picked(w: &mut Work, i: usize, range: bool) -> Result<(), String> {
     let p = &w.projects[w.project];
-    let id = &p.requests.get(i).ok_or("接口不存在")?.id;
     let state = &mut w.library;
+    let id = &p
+        .requests
+        .get(i)
+        .filter(|r| r.module_id == state.module_id)
+        .ok_or("接口不存在或所属模块已改变")?
+        .id;
     state.batch = true;
     let order = &state.tree.order;
     if range
@@ -341,80 +337,6 @@ fn group(w: &mut Work, folder: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
-fn targets(w: &Work, src: &Source, copy: bool) -> Vec<(String, A)> {
-    let label = if copy { "复制到" } else { "移动到" };
-    let mut items = Vec::new();
-    let mut add = |path: &str| {
-        if let Source::Folder(name) = src
-            && path
-                .strip_prefix(name)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-        {
-            return;
-        }
-        let name = if path.is_empty() { "根目录" } else { path };
-        items.push((
-            format!("{label}   {name}"),
-            act(Action::Transfer(src.clone(), path.to_owned(), copy)),
-        ));
-    };
-    add("");
-    for path in w.library.tree.folders.keys().filter(|s| !s.is_empty()) {
-        add(path);
-    }
-    items
-}
-
-fn menu(w: &Work, src: Source) -> Vec<(String, A)> {
-    let mut items = Vec::new();
-    match &src {
-        Source::One(id) => {
-            let Some(i) = w.p().requests.iter().position(|r| r.id == *id) else {
-                return items;
-            };
-            items.push(("打开接口".to_owned(), A::Open(i)));
-            items.push(("加入多选".to_owned(), act(Action::Pick(i, false))));
-        }
-        Source::Folder(path) => {
-            items.push(("在此新建接口".into(), act(Action::NewRequest(path.clone()))));
-            if !path.is_empty() {
-                items.push(("新建子目录…".into(), act(Action::NewChild(path.clone()))));
-            }
-            if let Some(i) = w.library.tree.folders.get_index_of(path)
-                && !w.library.tree.folders[i].range.is_empty()
-            {
-                let range = &w.library.tree.folders[i].range;
-                let verb = if w.library.selected(range) == range.len() {
-                    "取消选择"
-                } else {
-                    "选择"
-                };
-                let scope = if w.library.tree.query.is_empty() {
-                    "目录内接口"
-                } else {
-                    "目录内匹配的接口"
-                };
-                items.push((format!("{verb}{scope}"), act(Action::Group(Some(i)))));
-            }
-            if path.is_empty() {
-                return items;
-            }
-        }
-        Source::Checked => {}
-    }
-    let name = match &src {
-        Source::Folder(_) => "整个目录".into(),
-        Source::One(_) => "接口".into(),
-        Source::Checked => format!("{} 个接口", w.library.checked.len()),
-    };
-    items.push((
-        format!("移动{name}到…"),
-        act(Action::Targets(src.clone(), false)),
-    ));
-    items.push((format!("复制{name}到…"), act(Action::Targets(src, true))));
-    items
-}
-
 fn transfer(w: &mut Work, src: Source, to: String, copy: bool) -> Result<(), String> {
     let (ids, folder) = match &src {
         Source::Checked => (w.library.checked.iter().cloned().collect::<Vec<_>>(), None),
@@ -445,6 +367,9 @@ fn transfer(w: &mut Work, src: Source, to: String, copy: bool) -> Result<(), Str
 
 pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
     ensure(w);
+    if w.modal == Some(Modal::Create) {
+        w.dismiss();
+    }
     match action {
         Action::Batch => w.library.batch(!w.library.batch),
         Action::Pick(i, range) => picked(w, i, range)?,
@@ -460,9 +385,29 @@ pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
         Action::Targets(src, copy) => w.command(A::Select(targets(w, &src, copy)), anchor)?,
         Action::NewRequest(path) => {
             w.command(A::New, anchor)?;
+            w.t().request.quick = false;
             w.t().request.folder = path;
         }
         Action::NewChild(path) => w.show(Modal::NewFolder, format!("{path}/"), ""),
+        Action::Quick => w.command(A::New, anchor)?,
+        Action::Create => {
+            w.library.menu_anchor = anchor;
+            w.show(Modal::Create, "", "");
+        }
+        Action::Add(item) => w.command(item.action(), anchor)?,
+        Action::Modules => w.command(A::Select(catalog::modules(w, None)), anchor)?,
+        Action::SelectModule(module) => select_module(w, &module),
+        Action::MoveOptions(id) => w.command(A::Select(catalog::modules(w, Some(&id))), anchor)?,
+        Action::ChangeModule(id, module) => {
+            operations::change_module(w, &id, &module)?;
+            select_module(w, &module);
+            w.notice("已移动到目标模块");
+        }
+        Action::Filters => w.command(A::Select(catalog::filters(w)), anchor)?,
+        Action::Filter(scope) => {
+            w.library.scope = scope;
+            w.tree_y = 0.;
+        }
     }
     Ok(())
 }

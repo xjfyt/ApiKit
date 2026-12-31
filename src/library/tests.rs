@@ -1,3 +1,5 @@
+mod catalog;
+use super::storage::check_folder;
 use super::*;
 use apikit_core::{Project, Request};
 
@@ -27,13 +29,18 @@ fn fixture() -> (tokio::runtime::Runtime, Work) {
     })
     .collect();
     p.models.clear();
+    p.modules.clear();
+    p.documents.clear();
+    p.model_modules.clear();
     w.tabs[w.active].request = p.requests[0].clone();
     w.reveal_tab = false;
     w.folded.clear();
     w.tree_area = r(0., 0., 250., 480.);
     ensure(&mut w);
     w.library.view = w.tree_area;
-    w.library.tree.update(&w.projects[w.project], "", &w.folded);
+    w.library
+        .tree
+        .update(&w.projects[w.project], "", &w.folded, "", &Scope::All);
     (rt, w)
 }
 
@@ -51,16 +58,16 @@ fn search_keeps_the_original_index_and_implicit_folders_in_first_seen_order() {
         ..Default::default()
     };
     let mut tree = Tree::default();
-    tree.update(&p, "", &HashSet::new());
+    tree.update(&p, "", &HashSet::new(), "", &Scope::All);
     assert_eq!(
         tree.folders.keys().map(String::as_str).collect::<Vec<_>>(),
         ["库存", "订单", "空", "新增 B", "新增 A"]
     );
     assert_eq!(tree.folders["订单"].range.len(), 1250);
-    tree.update(&p, "sku-4999", &HashSet::new());
+    tree.update(&p, "sku-4999", &HashSet::new(), "", &Scope::All);
     assert_eq!(tree.results, [4999]);
-    assert_eq!(tree.at(tree::ROW + 1.), Some(Kind::Request(4999)));
-    assert!(!tree.update(&p, "sku-4999", &HashSet::new()));
+    assert_eq!(tree.at(2. * tree::ROW + 1.), Some(Kind::Request(4999)));
+    assert!(!tree.update(&p, "sku-4999", &HashSet::new(), "", &Scope::All));
 }
 
 #[test]
@@ -73,25 +80,25 @@ fn nested_tree_respects_collapsed_parents_and_expands_search_results_temporarily
     assert_eq!(tree.folders["库存/现货/价格"].range, 2..3);
     w.folded.insert("库存".into());
     let p = &mut w.projects[w.project];
-    tree.update(p, "", &w.folded);
+    tree.update(p, "", &w.folded, "", &Scope::All);
     assert_eq!(tree.order, [1, 4]);
-    tree.update(p, "put", &w.folded);
+    tree.update(p, "put", &w.folded, "", &Scope::All);
     assert_eq!(tree.order, [2]);
-    assert_eq!(tree.rows.len(), 4);
+    assert_eq!(tree.rows.len(), 5);
     tree.filtered_closed.insert("库存/现货".into());
-    tree.update(p, "put", &w.folded);
-    assert_eq!(tree.rows.len(), 2);
+    tree.update(p, "put", &w.folded, "", &Scope::All);
+    assert_eq!(tree.rows.len(), 3);
     assert!(tree.order.is_empty());
-    tree.update(p, "现货", &w.folded);
+    tree.update(p, "现货", &w.folded, "", &Scope::All);
     assert_eq!(tree.order, [0, 2]);
-    tree.update(p, "2025", &w.folded);
+    tree.update(p, "2025", &w.folded, "", &Scope::All);
     assert!(tree.results.is_empty());
-    assert_eq!(tree.rows.len(), 2);
-    tree.update(p, "", &w.folded);
+    assert_eq!(tree.rows.len(), 3);
+    tree.update(p, "", &w.folded, "", &Scope::All);
     assert_eq!(tree.order, [1, 4]);
     p.requests[2].folder = "订单".into();
     p.revision += 1;
-    assert!(tree.update(p, "", &w.folded));
+    assert!(tree.update(p, "", &w.folded, "", &Scope::All));
     assert_eq!(tree.order, [1, 2, 4]);
 }
 
@@ -99,15 +106,15 @@ fn nested_tree_respects_collapsed_parents_and_expands_search_results_temporarily
 fn empty_projects_and_extreme_imported_paths_remain_addressable() {
     let mut p = Project::default();
     let mut tree = Tree::default();
-    tree.update(&p, "", &HashSet::new());
+    tree.update(&p, "", &HashSet::new(), "", &Scope::All);
     assert_eq!(tree.name(0), "根目录");
     let very_deep = format!("{}尾", "层/".repeat(3000));
     p.folders.push(very_deep.clone());
-    tree.update(&p, "", &HashSet::new());
+    tree.update(&p, "", &HashSet::new(), "", &Scope::All);
     assert_eq!(tree.folders.len(), 32);
     assert_eq!(tree.path(31), very_deep);
     assert!(tree.name(31).ends_with("/尾"));
-    assert!(check_folder(&p, &very_deep).is_err());
+    assert!(check_folder(&p, "", &very_deep).is_err());
 }
 
 #[test]
@@ -123,9 +130,9 @@ fn implicit_directories_reject_duplicates_bad_input_and_recursive_drops() {
         "a/  /b",
         "a//b",
     ] {
-        assert!(check_folder(w.p(), invalid).is_err(), "{invalid}");
+        assert!(check_folder(w.p(), "", invalid).is_err(), "{invalid}");
     }
-    assert!(check_folder(w.p(), "库存/现货/阶梯价").is_ok());
+    assert!(check_folder(w.p(), "", "库存/现货/阶梯价").is_ok());
     let choices = targets(&w, &Source::Folder("库存".into()), false);
     assert_eq!(
         choices.into_iter().map(|c| c.1).collect::<Vec<_>>(),
@@ -305,7 +312,9 @@ fn tree_renders_visible_rows_at_small_widths_preserves_filters_and_reveals_ances
 fn hovering_a_folded_target_expands_after_a_delay_during_drag() {
     let (_rt, mut w) = fixture();
     w.folded.insert("库存".into());
-    w.library.tree.update(&w.projects[w.project], "", &w.folded);
+    w.library
+        .tree
+        .update(&w.projects[w.project], "", &w.folded, "", &Scope::All);
     let (x, y) = point(&w, Kind::Request(1));
     let (dx, dy) = point(&w, Kind::Folder(0));
     press(&mut w, &A::Open(1), x, y, ModifiersState::empty());
