@@ -5,6 +5,7 @@
 > - `crates/apikit-core/src/mcp.rs` — stdio 传输、版本协商和取消
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具注册、参数、授权和结果摘要
 > - `crates/apikit-core/src/mcp/tests.rs` — 协议和本机联调测试
+> - `crates/apikit-core/src/runner/plan.rs` — 执行条件、重复次数和等待时间预检
 > - `skills/apikit/SKILL.md` — 外部客户端的操作说明
 >
 > **维护提示** — 协议版本、工具签名、权限、结果字段或运行限制变化时，同步核对对外接口导航和 Skill
@@ -60,10 +61,10 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `list_projects` | 列出项目 ID、名称、当前已保存环境、数量与 `revision`。 |
+| `list_projects` | 列出项目 ID、名称、当前已保存环境、请求数、场景数、套件数 `suites` 与 `revision`。 |
 | `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。 |
-| `list_scenarios` | 用 `project_id` 查看步骤中的请求 ID 和实际数据行数 `rows`。关联静态数据时以该数据集为准，缺失、重复或空表时返回 0 并禁止运行。无静态数据且无内嵌数据时按 1 行执行。 |
-| `list_reports` / `get_report` | 列出该项目本地已保存的报告。用 `project_id`、`report_id` 查阅前 500 个步骤的状态、耗时和失败断言序号。行号与序号从 1 开始。 |
+| `list_scenarios` | 用 `project_id` 取得场景、执行摘要和套件列表。每个套件包含 `id`、`name`、有序的 `scene_ids` 和 `stop_on_fail`。 |
+| `list_reports` / `get_report` | 列出本地报告。用 `project_id`、`report_id` 查阅前 500 条步骤结果的状态、耗时和失败断言序号。用 `scene_id` 定位场景，套件报告可按 `suite_id` 和 `run_id` 归组。早期报告可能缺少关联标识。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
 | `create_project` | 仅在允许写入、未限定单个项目时可用。用 `name` 新建空项目。 |
 | `import_curl` | 提供 `name`、`curl` 和可选 `folder`，在默认模块中新增未发送的请求。遇到解析警告、附件或识别出的凭据时拒绝保存，需在桌面端核对。 |
@@ -88,12 +89,27 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 从保存结果得到 `saved.id` 和新版本。若确实要发送，向 `run_request` 提交该项目 ID、新版本和请求 ID。版本不匹配时重新读取后核对编辑。桌面未保存修改不会同步到 MCP 进程。如果桌面仍显示旧版本，请在保留未保存内容后重新加载项目。
 
-## 四、边界与排障
+## 四、执行前核对场景
+
+先调用 `list_scenarios`。场景中的 `steps` 按顺序列出请求 ID，`execution` 按相同顺序给出每一步的设置。套件列表仅供查询，`run_scenario` 每次只运行指定场景，不会连带运行套件中的其他场景。
+
+| 字段 | 如何核对 |
+| --- | --- |
+| `rows` | 关联静态数据时采用该数据集的行数。绑定缺失、重复或空表时返回 0 并禁止运行。未绑定且无内嵌数据时按 1 行执行。 |
+| `execution` | 每步返回是否停用 `disabled`、是否有条件 `conditional`、每行执行次数 `repeat` 和每次执行前的等待 `delay_ms`。不返回条件变量名或比较值。 |
+| `planned_steps` | 全部数据行的最大请求次数，忽略停用步骤，按条件都满足计算重复次数。 |
+| `planned_wait_ms` | 全部数据行的配置等待时间上限，包含步骤延时和请求本身的前置等待，不包含网络耗时。 |
+
+例如，两行数据中每行第一步执行两次，第二步按条件执行一次，第三步停用。最多发送 6 次请求。如果第一步每次延时 250 毫秒且没有其他等待，`planned_wait_ms` 为 1,000。实际发送次数可能因条件、失败或取消而减少。`skip` 会占一条报告记录，报告总条数不等于请求次数。
+
+两个上限中任一个为 `null` 时，请在桌面端核对数据绑定、步骤配置和接口引用。MCP 要求数据行数乘以原始步骤数不超过 100，`planned_steps` 为 1 至 100，`planned_wait_ms` 小于 120,000。所有可能执行的请求均需符合来源和文件限制，包括有条件的步骤。实际发送前仍需核对项目版本和目标来源。
+
+## 五、边界与排障
 
 排障时先核对连接是否已初始化，再检查工具可见性与项目版本。
 
 - 标准输出仅写逐行 JSON-RPC。支持协商 `2025-11-25`、`2025-06-18`、`2025-03-26` 和 `2024-11-05`，客户端提出其他版本时服务端回复 `2025-11-25`。进程支持 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)、[初始化协商](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)、[工具发现与调用](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) 和 [取消通知](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)。输入单行上限 1 MiB，同时最多 4 个工具调用。
 - 工具成功时，`result.structuredContent` 中包含结构化结果，`result.content` 同时提供文本。工具错误检查 `result.isError`，协议错误检查顶层 `error`。
 - 外部客户端会收到项目名称、环境名称、接口名称、来源和结果摘要。不要在名称中写入隐私数据。原始路径、请求头值、正文、环境变量值、断言实际值和错误原文均不返回。客户端可能记录参数，请勿把真实凭据写入命令或工具参数。
-- 禁止使用二进制文件和表单附件。允许绝对地址、`/path` 和 `{{baseUrl}}/path`，运行前固定来源，路径和查询参数仍可使用变量。MCP 禁用自动跳转，不允许覆盖 `Host` 或使用动态请求头名称。每次场景最多 100 个步骤，按数据行合计。单个请求上限 60 秒，整次运行上限 120 秒。停止或超时无法撤销服务端已处理的操作。
+- 禁止使用二进制文件和表单附件。允许绝对地址、`/path` 和 `{{baseUrl}}/path`，运行前固定来源，路径和查询参数仍可使用变量。MCP 禁用自动跳转，不允许覆盖 `Host` 或使用动态请求头名称。单个请求网络超时上限 60 秒，整次运行上限 120 秒，包含配置的等待时间。停止或超时无法撤销服务端已处理的操作。
 - 若客户端缺少某项工具，先检查启动进程的环境变量和 `tools/list`，再对照[对外接口导航](../01-overview/02-public-api-catalog.md)。使用 `cargo test --locked -p apikit-core --lib mcp::` 可运行隔离数据库和本机回环服务测试。

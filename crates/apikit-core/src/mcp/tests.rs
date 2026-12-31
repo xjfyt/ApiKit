@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Project, Report, Request, Row, StepResult, Vars};
+use crate::{Project, Report, Request, Row, Scenario, StepOptions, StepResult, Suite, Vars};
 use std::time::Duration;
 
 fn packet(id: u64, method: &str, params: Value) -> Value {
@@ -241,7 +241,11 @@ fn guard_pins_origins_blocks_files_and_disables_redirects() {
 #[test]
 fn report_never_includes_values_or_error_text() {
     let run = Report {
+        scene_id: "scene".into(),
+        suite_id: "suite".into(),
+        run_id: "run".into(),
         steps: vec![StepResult {
+            iteration: 2,
             checks: vec![crate::Check {
                 actual: "hidden".into(),
                 expected: "hidden".into(),
@@ -255,7 +259,65 @@ fn report_never_includes_values_or_error_text() {
     };
     let result = tools::report(&run);
     assert!(!result.to_string().contains("hidden"));
+    assert_eq!(result["scene_id"], "scene");
+    assert_eq!(result["suite_id"], "suite");
+    assert_eq!(result["run_id"], "run");
+    assert_eq!(result["steps"][0]["iteration"], 3);
     assert_eq!(result["steps"][0]["failed_checks"], json!([1]));
+}
+
+#[test]
+fn scenario_preflight_counts_repeats_conditions_and_all_configured_waits() {
+    let mut project = Project {
+        requests: vec![Request {
+            id: "a".into(),
+            wait_ms: 200,
+            ..Request::new()
+        }],
+        ..Default::default()
+    };
+    let mut scene = Scenario {
+        steps: vec!["a".into()],
+        data: vec![Vars::new(); 2],
+        options: vec![StepOptions {
+            variable: "item".into(),
+            op: "exists".into(),
+            repeat: 50,
+            delay_ms: 999,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // A condition that happens to be false for both rows must still count.
+    assert!(tools::preflight(&project, &scene).is_ok());
+    scene.options[0].delay_ms = 1_000;
+    assert!(
+        tools::preflight(&project, &scene)
+            .unwrap_err()
+            .contains("120")
+    );
+    scene.options[0].delay_ms = 0;
+    scene.options[0].repeat = 51;
+    assert!(
+        tools::preflight(&project, &scene)
+            .unwrap_err()
+            .contains("100")
+    );
+    scene.options[0].repeat = 0;
+    project.requests[0].wait_ms = u64::MAX;
+    assert!(tools::preflight(&project, &scene).is_err());
+    project.requests[0].wait_ms = 0;
+    scene.options[0].op = "bad".into();
+    assert!(tools::preflight(&project, &scene).is_err());
+    scene.options[0] = StepOptions {
+        disabled: true,
+        ..Default::default()
+    };
+    assert!(tools::preflight(&project, &scene).is_err());
+    scene.steps.push("a".into());
+    assert!(tools::preflight(&project, &scene).is_ok());
+    scene.data.resize(51, Vars::new());
+    assert!(tools::preflight(&project, &scene).is_err());
 }
 
 // Test in a child process with an isolated database, without changing any
@@ -336,7 +398,9 @@ async fn roundtrip() {
             .is_err()
     );
     let service = tokio::spawn(async move {
-        for path in ["/sample", "/sample", "/first", "/second"] {
+        for path in [
+            "/sample", "/sample", "/first", "/first", "/second", "/second",
+        ] {
             let (mut conn, _) = host.accept().await.unwrap();
             let mut data = [0; 2048];
             let n = conn.read(&mut data).await.unwrap();
@@ -402,6 +466,39 @@ async fn roundtrip() {
     project.datasets[0].rows = ["first", "second"]
         .map(|value| Vars::from([("sku".into(), value.into())]))
         .to_vec();
+    project.requests.push(Request {
+        id: "disabled".into(),
+        url: "https://example.test/unused".into(),
+        ..Request::new()
+    });
+    project.scenarios[0]
+        .steps
+        .extend(["q".into(), "disabled".into()]);
+    project.scenarios[0].options = vec![
+        StepOptions {
+            repeat: 2,
+            delay_ms: 1,
+            ..Default::default()
+        },
+        StepOptions {
+            variable: "hidden-condition-key".into(),
+            op: "eq".into(),
+            expected: "hidden-condition-value".into(),
+            ..Default::default()
+        },
+        StepOptions {
+            disabled: true,
+            repeat: 100,
+            delay_ms: 60_000,
+            ..Default::default()
+        },
+    ];
+    project.suites.push(Suite {
+        id: "s".into(),
+        name: "Daily".into(),
+        scene_ids: vec![project.scenarios[0].id.clone()],
+        stop_on_fail: true,
+    });
     crate::store::save(&mut project).unwrap();
     let list = invoke("list_requests", json!({"project_id":p["id"]}))
         .await
@@ -412,11 +509,23 @@ async fn roundtrip() {
         .await
         .unwrap();
     assert_eq!(list["scenarios"][0]["rows"], 2);
+    assert_eq!(list["scenarios"][0]["planned_steps"], 6);
+    assert_eq!(list["scenarios"][0]["planned_wait_ms"], 4);
+    assert_eq!(list["scenarios"][0]["execution"][0]["repeat"], 2);
+    assert_eq!(list["scenarios"][0]["execution"][1]["conditional"], true);
+    assert_eq!(list["scenarios"][0]["execution"][2]["disabled"], true);
+    assert_eq!(list["suites"][0]["scene_ids"][0], scene["saved"]["id"]);
+    assert_eq!(list["suites"][0]["stop_on_fail"], true);
+    assert!(!list.to_string().contains("hidden-condition"));
     assert!(!list.to_string().contains("first"));
     args["revision"] = json!(project.revision);
     let run = invoke("run_scenario", args).await.unwrap();
     assert_eq!(run["passed"], true);
-    assert_eq!(run["total"], 2);
+    assert_eq!(run["total"], 8);
+    assert_eq!(run["steps"][1]["iteration"], 2);
+    assert_eq!(run["steps"][2]["state"], "skip");
+    assert_eq!(run["steps"][3]["state"], "skip");
+    assert!(!run.to_string().contains("hidden-condition"));
     req["revision"] = json!(project.revision);
     let host = service.await.unwrap();
     // Leave the next request open, cancel it through stdio and check that

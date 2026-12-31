@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, &'static str>;
+const RUN_TIMEOUT_MS: u64 = 120_000;
+const MAX_SCENARIO_STEPS: usize = 100;
 
 #[derive(Default, Clone)]
 pub(super) struct Access {
@@ -97,7 +99,7 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
     );
     register(
         "list_scenarios",
-        "List saved scenarios, ordered request IDs and data row counts.",
+        "List saved scenarios and suites, ordered request IDs, execution flags, rows, maximum requests and waits. Condition names and values are omitted.",
         p,
         &[],
         "read",
@@ -175,7 +177,7 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
         );
         register(
             "run_scenario",
-            "Run the entire saved scenario, including all data rows. Returns a transient report. Can change remote data.",
+            "Run a saved scenario with its rows, conditions and repeats. Check planned_steps and planned_wait_ms using list_scenarios first. Returns a transient report. Can change remote data.",
             &["project_id", "revision", "scenario_id"],
             &[],
             "run",
@@ -221,7 +223,59 @@ fn text<'a>(arg: &'a Value, key: &str) -> &'a str {
 
 fn project_info(p: &Project) -> Value {
     let env = p.environments.iter().find(|env| env.id == p.active_env);
-    json!({"id":p.id,"name":p.name,"revision":p.revision,"requests":p.requests.len(),"scenarios":p.scenarios.len(),"active_environment":env.map(|e|&e.name)})
+    json!({"id":p.id,"name":p.name,"revision":p.revision,"requests":p.requests.len(),"scenarios":p.scenarios.len(),"suites":p.suites.len(),"active_environment":env.map(|e|&e.name)})
+}
+
+fn scenario_info(
+    project: &Project,
+    scene: &Scenario,
+    requests: &std::collections::HashMap<&str, &Request>,
+) -> Value {
+    let rows = runner::scenario_data(project, scene).map_or(0, |data| data.len().max(1));
+    // Report effective settings in step order, never raw control objects. A
+    // condition may refer to a private field or contain a literal credential.
+    let defaults = crate::StepOptions::default();
+    let execution = (0..scene.steps.len())
+        .map(|index| {
+            let step = scene.options.get(index).unwrap_or(&defaults);
+            json!({
+                "disabled":step.disabled, "conditional":!step.op.is_empty(),
+                "repeat":step.repeat.max(1), "delay_ms":step.delay_ms
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "id":scene.id, "name":scene.name, "steps":scene.steps, "rows":rows,
+        "execution":execution, "stop_on_fail":scene.stop_on_fail,
+        "planned_steps":runner::planned_steps(project,scene).ok(),
+        "planned_wait_ms":runner::planned_wait_ms_with(project,scene,requests).ok()
+    })
+}
+
+pub(super) fn preflight(project: &Project, scene: &Scenario) -> Result<()> {
+    let rows = runner::scenario_data(project, scene)
+        .map_err(|_| "Scenario dataset is missing, ambiguous or empty.")?
+        .len()
+        .max(1);
+    // Keep the logical row/step limit even when most steps are disabled. The
+    // separate call bound counts all repeats, including conditional writes.
+    let total = runner::planned_steps(project, scene)
+        .map_err(|_| "Invalid scenario settings or excessive number of steps.")?;
+    if scene.steps.len().saturating_mul(rows) > MAX_SCENARIO_STEPS
+        || !(1..=MAX_SCENARIO_STEPS).contains(&total)
+    {
+        return Err(
+            "MCP requires 1 to 100 possible requests and at most 100 steps across all rows.",
+        );
+    }
+    let wait = runner::planned_wait_ms(project, scene)
+        .map_err(|_| "Invalid scenario wait settings or request reference.")?;
+    if wait >= RUN_TIMEOUT_MS {
+        return Err(
+            "Scenario waits including all rows and repeats must total less than 120 seconds.",
+        );
+    }
+    Ok(())
 }
 fn has_files(r: &Request) -> bool {
     r.body_kind.eq_ignore_ascii_case("binary") || r.form.iter().any(|f| f.file)
@@ -247,12 +301,14 @@ pub(super) fn report(r: &Report) -> Value {
         .map(|step| {
             json!({
                 "row":step.row.saturating_add(1),"step":step.step.saturating_add(1),"request_id":step.request_id,
+                "iteration":step.iteration.saturating_add(1),
                 "state":step.state,"status":step.status,"elapsed_ms":step.elapsed_ms,
                 "failed_checks":failed(&step.checks)
             })
         })
         .collect::<Vec<_>>();
-    json!({"id":r.id,"created":r.created,"passed":r.passed,"steps":steps,
+    json!({"id":r.id,"scene_id":r.scene_id,"suite_id":r.suite_id,"run_id":r.run_id,
+      "created":r.created,"passed":r.passed,"steps":steps,
       "total":r.steps.len(),"truncated":steps.len()!=r.steps.len()})
 }
 
@@ -344,14 +400,12 @@ async fn send(
         .iter()
         .find(|s| s.id == text(args, "scenario_id"))
         .ok_or("Unknown scenario ID.")?;
-    let rows = runner::scenario_data(project, scene)
-        .map_err(|_| "Scenario dataset is missing, ambiguous or empty.")?;
-    let total = scene.steps.len().saturating_mul(rows.len().max(1));
-    if !(1..=100).contains(&total) {
-        return Err("MCP scenarios require 1 to 100 total steps including data rows.");
-    }
+    preflight(project, scene)?;
     let mut run = Project::default();
-    for key in &scene.steps {
+    for (index, key) in scene.steps.iter().enumerate() {
+        if scene.options.get(index).is_some_and(|step| step.disabled) {
+            continue;
+        }
         if run.requests.iter().all(|r| &r.id != key) {
             run.requests.push(guarded(find(key)?, &vars, access)?);
         }
@@ -558,20 +612,21 @@ pub(super) async fn call(
             Ok(json!({"revision":rev,"requests":list}))
         }
         "list_scenarios" => {
+            let requests = runner::requests_by_id(&project);
             let list = project
                 .scenarios
                 .iter()
-                .map(|s| {
-                    let rows =
-                        runner::scenario_data(&project, s).map_or(0, |data| data.len().max(1));
-                    json!({"id":s.id,"name":s.name,"steps":s.steps,"rows":rows})
-                })
+                .map(|s| scenario_info(&project, s, &requests))
                 .collect::<Vec<_>>();
-            Ok(json!({"revision":rev,"scenarios":list}))
+            let suites = project.suites.iter().map(|s| json!({
+                "id":s.id,"name":s.name,"scene_ids":s.scene_ids,"stop_on_fail":s.stop_on_fail
+            })).collect::<Vec<_>>();
+            Ok(json!({"revision":rev,"scenarios":list,"suites":suites}))
         }
         "list_reports" => {
             let list=project.reports.iter().map(|r|json!({
-                "id":r.id,"name":r.name,"created":r.created,"passed":r.passed,"steps":r.steps.len()
+                "id":r.id,"name":r.name,"created":r.created,"passed":r.passed,"steps":r.steps.len(),
+                "scene_id":r.scene_id,"suite_id":r.suite_id,"run_id":r.run_id
             })).collect::<Vec<_>>();
             Ok(json!({"revision":rev,"reports":list}))
         }
@@ -584,7 +639,7 @@ pub(super) async fn call(
         "run_request" | "run_scenario" if !access.origins.is_empty() => {
             check_revision(&project, args)?;
             let result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
+                std::time::Duration::from_millis(RUN_TIMEOUT_MS),
                 send(&project, access, args, name, cancel),
             )
             .await;
