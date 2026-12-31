@@ -1,0 +1,157 @@
+/* Resource navigation */
+.lib, .lib-editor { display:flex; flex-direction:column; flex:1; min-height:0; min-width:0 }
+.lib-title { padding:13px 13px 10px 16px; gap:5px }
+.lib-title h2, .lib-dialog h2 { font-size:16px; font-weight:650; margin:0 }
+.lib .lib-new {
+  color:white; border:1px solid #ffffff65; border-radius:11px;
+  background:linear-gradient(150deg, #906aff, #6034df);
+  box-shadow:0 3px 8px #6130ca35, inset 0 1px 1px #ffffff55;
+}
+.lib .lib-new:enabled:hover { color:white; filter:brightness(1.1) }
+.lib-search { padding:0 11px 10px; gap:5px }
+.lib-search label { position:relative; color:var(--muted); min-width:0 }
+.lib-search label:first-child { display:flex; align-items:center; flex:1 }
+.lib-search label:first-child svg { position:absolute; left:9px; pointer-events:none }
+.lib-search label input {
+  width:100%; min-width:0; height:31px; padding:0 7px 0 29px; font-size:12px;
+  border-radius:10px; background:var(--hover);
+}
+.lib-search select { cursor:pointer; opacity:0; position:absolute; inset:0; width:100%; height:100% }
+.lib-search .icon-btn:focus-within { outline:2px solid var(--accent) }
+.lib-tree { min-height:0; flex:1; overflow:auto; overscroll-behavior:contain; padding:0 7px 12px }
+.lib-group, .lib-leaf {
+  width:100%; min-width:0; display:flex; align-items:center; border-radius:9px;
+  gap:6px; padding:0 4px 0 calc(6px + var(--depth) * 13px);
+  min-height:31px; font-size:13px; text-align:left; transition:background-color .13s ease;
+}
+.lib-group { color:var(--muted); gap:1px; margin-top:3px }
+.lib-module { margin-top:9px; font-weight:650; color:var(--text) }
+.lib-module:first-child { margin-top:0 }
+.lib-folder { color:var(--text); margin-top:1px; font-weight:500 }
+.lib-group [data-fold] {
+  font:inherit; color:inherit; min-width:0; flex:1; align-items:center;
+  padding:0; display:flex; gap:6px; min-height:31px; text-align:left;
+}
+.lib-group svg, .lib-leaf svg { flex-shrink:0; color:var(--muted) }
+.lib-module [data-fold] svg:nth-child(2) { color:var(--accent) }
+.lib-group [data-fold] svg:first-child { margin-right:-2px; transition:transform .15s ease }
+.lib-group [aria-expanded=true] svg:first-child { transform:rotate(90deg) }
+.lib-group small { font-size:11px; margin-left:auto; color:var(--subtle); font-weight:400; font-variant-numeric:tabular-nums }
+.lib-group .lib-inline-add { width:23px; height:23px; flex-shrink:0; opacity:0 }
+.lib-group:hover, .lib-leaf:hover { background:var(--hover) }
+.lib-group:hover .lib-inline-add, .lib-group:focus-within .lib-inline-add { opacity:1 }
+@media (hover:none) { .lib-group .lib-inline-add { opacity:1 } }
+.lib-leaf { padding-left:calc(20px + var(--depth) * 13px); margin:1px 0; gap:8px }
+.lib-leaf[aria-current=true] { color:var(--accent); background:var(--accent-soft); font-weight:600 }
+.lib-leaf[aria-current=true] svg { color:inherit }
+.lib-verb { flex:0 0 39px; min-width:0; overflow:hidden; font-size:10px; color:var(--accent); font-weight:650 }
+.lib-verb[data-method=GET] { color:var(--success) }
+.lib-verb[data-method=POST] { color:var(--warning) }
+.lib-verb[data-method=PUT] { color:#3988ef }
+.lib-verb[data-method=DELETE] { color:var(--danger) }
+.lib-none { padding:38px 10px; display:grid; justify-items:center; gap:10px; color:var(--muted) }
+.lib-foot { margin:0 11px; padding:7px 0 9px; border-top:1px solid var(--border) }
+.lib-foot .btn { width:100%; height:34px; border-radius:12px }
+
+/* Native dialogs keep focus and popovers above the clipped glass panels. */
+.lib-menu, .lib-dialog {
+  padding:0; max-height:calc(100dvh - 20px); overflow:auto; color:var(--text);
+  background:var(--surface); border:1px solid var(--border); border-radius:16px;
+  box-shadow:0 16px 48px #13183929, 0 3px 9px #13183913; backdrop-filter:blur(30px) saturate(1.25);
+}
+.lib-menu[open], .lib-dialog[open] { animation:lib-in .15s ease-out }
+@keyframes lib-in { from { opacity:.3; transform:translateY(-4px) scale(.985) } }
+.lib-menu { width:min(340px, calc(100vw - 18px)); position:fixed; inset:auto; margin:0 }
+.lib-menu::backdrop { background:transparent; backdrop-filter:none }
+.lib-menu > div { padding:10px }
+.lib-menu h3 { margin:2px 7px 7px; font-size:12px; color:var(--muted); font-weight:500 }
+.lib-menu-grid { display:grid; grid-template-columns:1fr 1fr; gap:3px 6px }
+.lib-menu-grid button {
+  display:flex; align-items:center; padding:7px; gap:9px; border-radius:9px;
+  font-size:13px; text-align:left; min-width:0;
+}
+.lib-menu-grid button span {
+  display:grid; place-items:center; width:23px; height:23px; border:1px solid var(--border);
+  border-radius:7px; color:var(--muted); background:var(--panel);
+}
+.lib-menu-grid button:hover, .lib-menu-grid button:focus-visible { background:var(--accent-soft); color:var(--accent) }
+.lib-menu-grid button[data-kind=request] span { background:#2e8aff; color:white }
+.lib-menu-grid button[data-kind=quick] span { background:#12ad77; color:white }
+.lib-menu-grid button[data-kind=model] span { color:var(--accent) }
+.lib-menu-grid button[data-kind=curl] { grid-column:1 / -1; margin-top:6px; background:var(--hover) }
+.lib-menu-grid button[data-kind=curl]:hover { background:var(--accent-soft) }
+.lib-menu-grid button[data-remove]:hover, .lib-editor button[data-remove-resource]:hover { color:var(--danger) }
+.lib-dialog { width:min(460px, calc(100vw - 24px)) }
+.lib-dialog::backdrop { background:#121b3233; backdrop-filter:blur(4px) }
+.lib-dialog form { padding:19px 21px; display:grid; grid-template-columns:minmax(0,1fr); gap:15px }
+.lib-dialog label { display:grid; gap:6px; font-weight:500 }
+.lib-dialog input, .lib-dialog select, .lib-dialog textarea { min-width:0; width:100%; font-weight:400 }
+.lib-dialog textarea { resize:vertical; min-height:75px }
+.lib-dialog p { margin:0; font-size:12px; overflow-wrap:anywhere }
+.lib-dialog [role=alert]:empty { display:none }
+.lib-dialog [role=alert], .lib-error { color:var(--danger) }
+
+/* Markdown and schema editors */
+.lib-toolbar { padding:14px 17px; border-bottom:1px solid var(--border); min-width:0; flex-wrap:wrap }
+.lib-toolbar > svg { color:var(--accent) }
+.lib-toolbar input { width:38%; min-width:115px; font-weight:600 }
+.lib-toolbar select { max-width:30% }
+.lib-view { padding:7px 16px }
+.lib-view strong { font-size:12px; font-weight:550; color:var(--muted) }
+.lib-modes { display:flex; padding:3px; background:var(--hover); border-radius:11px; gap:2px }
+.lib-modes button { font-size:12px; color:var(--muted); padding:4px 12px; border-radius:8px }
+.lib-modes button[aria-pressed=true] { color:var(--accent); background:var(--surface); box-shadow:0 1px 4px #28345f15 }
+.lib-split { display:flex; min-height:0; min-width:0; flex:1 }
+.lib-split textarea, .lib-preview {
+  width:0; min-width:0; min-height:0; flex:1; overflow:auto; padding:18px;
+  overflow-wrap:anywhere; font-size:13px; line-height:1.75;
+}
+.lib-split textarea {
+  resize:none; border:0; border-radius:0; outline:none; box-shadow:none; tab-size:2;
+  border-right:1px solid var(--border); background:color-mix(in srgb, var(--hover) 34%, transparent);
+}
+.lib-split textarea:focus { box-shadow:inset 0 0 0 1px var(--accent-soft); border-color:var(--border) }
+.lib-editor[data-mode=preview] textarea, .lib-editor[data-mode=edit] .lib-preview { display:none }
+.lib-editor[data-mode=preview] .lib-preview { padding:24px max(24px, calc((100% - 830px) / 2)) }
+.lib-schema { display:flex; gap:8px; align-items:baseline; margin-bottom:14px; color:var(--muted) }
+.lib-schema span { font:12px var(--mono); color:var(--accent); padding:4px 8px; border-radius:7px; background:var(--accent-soft) }
+.lib-preview table { border-spacing:0; width:100%; text-align:left; font-size:12px; table-layout:fixed }
+.lib-preview th, .lib-preview td { border-bottom:1px solid var(--border); padding:8px 10px; vertical-align:top }
+.lib-preview th { color:var(--muted); font-weight:500; background:var(--hover) }
+.lib-preview th:first-child { width:42% }
+.lib-preview td:nth-child(2) { color:var(--accent); font-family:var(--mono) }
+.lib-preview td em { display:inline-block; color:var(--warning); font-size:10px; font-style:normal }
+@media (max-width:960px) {
+  .lib-editor[data-mode=split] .lib-split { flex-direction:column }
+  .lib-split textarea, .lib-preview { width:auto; height:0; padding:12px }
+  .lib-split textarea { border-right:0; border-bottom:1px solid var(--border) }
+}
+
+/* The same four shortcuts and proportions as the desktop project landing. */
+.lib-landing {
+  flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; align-items:center;
+  padding:25px 30px; gap:28px; container-type:inline-size; animation:appear .2s ease-out;
+}
+.lib-landing > :first-child { margin-top:auto }
+.lib-landing > :last-child { margin-bottom:auto; flex-shrink:0 }
+.lib-landing > .btn { min-width:115px }
+.lib-tiles { width:min(100%, 699px); display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:13px }
+.lib-tile {
+  --tint:var(--accent); display:grid; grid-template-rows:106px 51px; place-items:center;
+  border-radius:17px; border:1px solid var(--border); font-size:13.5px; font-weight:550;
+  background:linear-gradient(135deg, color-mix(in srgb,var(--tint) 5%, transparent), color-mix(in srgb,var(--tint) 1.5%, transparent));
+}
+.lib-tile[data-type=request] { --tint:#3988ef }
+.lib-tile[data-type=document] { --tint:#3989bc }
+.lib-tile[data-type=quick] { --tint:var(--success) }
+.lib-tile svg { color:var(--tint); transition:transform .18s ease }
+.lib-tile span { width:calc(100% - 28px); height:100%; text-align:center; display:grid; place-items:center; border-top:1px solid var(--border) }
+button.lib-tile:is(:hover,:focus-visible) {
+  background-color:color-mix(in srgb,var(--tint) 5%, transparent);
+  border-color:color-mix(in srgb,var(--tint) 40%, transparent);
+}
+button.lib-tile:is(:hover,:focus-visible) svg { transform:translateY(-2px) }
+@container (max-width:580px) {
+  .lib-tiles { width:min(100%, 343px); grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .lib-tile { grid-template-rows:82px 43px; font-size:13px }
+}
