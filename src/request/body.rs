@@ -166,8 +166,20 @@ pub(super) fn format(req: &mut Request) -> Result<(), String> {
 fn toolbar(w: f32, active: &str, mut paint: impl FnMut(Rect, &'static str, &'static str)) -> f32 {
     let mut x = 0.;
     let mut y = 9.;
+    // Leave room for the JSON actions without sending Binary to a row
+    // of its own when a compact window still fits all seven formats.
+    let actions = if active == "json" { 163. } else { 0. };
+    let budget = w - actions;
+    let compact = budget < 554.;
     for (kind, label, width) in KINDS {
-        let reserve = if active == "json" && y == 9. { 89. } else { 0. };
+        let (label, width) = if kind == "form" && budget < 505. {
+            ("urlencoded", 91.)
+        } else if compact {
+            (label, width - 7.)
+        } else {
+            (label, width)
+        };
+        let reserve = if y == 9. { actions } else { 0. };
         if x + width > w - reserve && x > 0. {
             x = 0.;
             y += 34.;
@@ -228,6 +240,7 @@ fn json_editor(ui: &mut Ui<'_, '_>, area: Rect, value: &str) {
     let inner = area.inset(8., 7.);
     ui.f.within(ui.clip, |f| {
         if let Some(focus) = ui.io.focus.as_mut().filter(|v| v.field == field) {
+            focus.editor.completion_site(ui.io.completion.site());
             focus.caret = focus.editor.draw(f, inner, 13., true, false, ui.io.active);
         } else {
             let n = value.floor_char_boundary(value.len().min(16 * 1024));
@@ -255,6 +268,9 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
     let controls = toolbar(area.w, active, |mut rect, kind, label| {
         rect.x += area.x;
         rect.y += area.y;
+        if label == "urlencoded" && ui.hover(rect) {
+            ui.io.hint = "x-www-form-urlencoded".into();
+        }
         pill(
             ui,
             rect,
@@ -319,6 +335,24 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
         }
         _ => {
             if active == "json" {
+                let complete = r(area.right() - 159., area.y + 9., 70., 28.);
+                if ui.hover(complete) {
+                    ui.fill(complete, PALE, 7.);
+                    ui.io.hint = "显示补全建议  ·  Ctrl Space".into();
+                }
+                ui.icon(
+                    r(complete.x + 7., complete.y + 6., 16., 16.),
+                    "list",
+                    ACCENT,
+                );
+                ui.text(
+                    r(complete.x + 29., complete.y, 40., complete.h),
+                    "补全",
+                    13.,
+                    ACCENT,
+                    false,
+                );
+                ui.hit(complete, A::Completion(crate::completion::Action::Open));
                 let btn = r(area.right() - 84., area.y + 9., 84., 28.);
                 if ui.hover(btn) {
                     ui.fill(btn, PALE, 7.);
@@ -354,6 +388,18 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_toolbar_preserves_the_editor_height_at_compact_sizes() {
+        for w in [605., 666., 668., 674., 716., 717., 1030.] {
+            let mut count = 0;
+            let height = toolbar(w, "json", |rect, _, _| {
+                count += 1;
+                assert!(rect.right() <= w - 163.);
+            });
+            assert_eq!((height, count), (46., KINDS.len()));
+        }
+    }
 
     #[test]
     fn json_keyboard_edits_flow_to_the_draft_and_tab_stays_inside_body() {

@@ -12,6 +12,7 @@ use winit::keyboard::NamedKey;
 pub(super) struct Json {
     syntax: OnceCell<Syntax>,
     error_column: OnceCell<usize>,
+    completing: Option<Range<usize>>,
     // Sorted opener..closer row pairs. Only their interiors are hidden.
     folds: Vec<Range<usize>>,
     visible: Vec<usize>,
@@ -77,6 +78,27 @@ impl Editor {
         self.json.is_some()
     }
 
+    pub(crate) fn caret_byte(&self) -> usize {
+        self.selection.head
+    }
+
+    /// Don't flash an error for the incomplete token under the suggestions.
+    /// Dismissing the menu restores the diagnostic without reparsing the text.
+    pub(crate) fn completion_site(&mut self, site: Option<Range<usize>>) {
+        if let Some(json) = &mut self.json {
+            json.completing = site;
+        }
+    }
+
+    /// Replace a completion site and position the first editable slot. Keep
+    /// the whole replacement (and the caret move) in one undo/redo record.
+    pub(crate) fn complete(&mut self, range: Range<usize>, text: &str, slot: Range<usize>) {
+        let start = range.start;
+        self.coalesce = false;
+        self.replace(range, text);
+        self.finish_completion(start + slot.start, start + slot.end);
+    }
+
     pub(super) fn syntax(&self) -> &Syntax {
         self.json
             .as_ref()
@@ -89,7 +111,11 @@ impl Editor {
         if self.value.is_empty() || self.json.as_ref()?.partial {
             return None;
         }
-        self.syntax().error()
+        let site = &self.json.as_ref()?.completing;
+        self.syntax().error().filter(|(pos, _)| {
+            site.as_ref()
+                .is_none_or(|range| *pos < range.start || *pos > range.end)
+        })
     }
 
     pub(super) fn error_column(&self, pos: usize) -> usize {
@@ -113,6 +139,7 @@ impl Editor {
         };
         json.syntax.take();
         json.error_column.take();
+        json.completing = None;
         if json.folds.is_empty() {
             return;
         }

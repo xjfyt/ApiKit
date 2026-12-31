@@ -168,8 +168,12 @@ impl View {
 }
 
 impl Editor {
+    pub(crate) fn gutter_right(&self) -> f32 {
+        self.view.spec.rect.x
+    }
+
     pub fn gutter_hit(&self, x: f32) -> bool {
-        self.is_json() && x < self.view.spec.rect.x
+        self.is_json() && x < self.gutter_right()
     }
 
     pub fn click(&mut self, x: f32, y: f32, shift: bool) {
@@ -180,7 +184,7 @@ impl Editor {
             let rect = self.view.spec.rect;
             if !shift && self.is_json() {
                 if y >= rect.bottom()
-                    && let Some((pos, _)) = self.syntax().error()
+                    && let Some((pos, _)) = self.diagnostic()
                 {
                     self.set_head(snap_right(&self.value, pos), false);
                     return;

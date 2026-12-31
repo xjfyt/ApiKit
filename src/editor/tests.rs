@@ -317,6 +317,21 @@ fn json_folds_track_line_insertions_and_reset_when_quotes_change() {
 }
 
 #[test]
+fn suggestions_only_defer_the_current_token_diagnostic() {
+    let text = r#"{"sku":"{{}}"}"#;
+    let start = text.find("{{").unwrap();
+    let mut ed = Editor::json(text.into(), false, false);
+    let error = ed.diagnostic().unwrap();
+    assert_eq!(error.0, start);
+    ed.completion_site(Some(start..start + 4));
+    assert!(ed.diagnostic().is_none());
+    ed.completion_site(None);
+    assert_eq!(ed.diagnostic(), Some(error));
+    ed.completion_site(Some(0..1));
+    assert_eq!(ed.diagnostic(), Some(error));
+}
+
+#[test]
 fn json_passive_preview_never_reports_a_prefix_as_invalid() {
     let mut cache = None;
     let partial = Editor::json_preview(&mut cache, "[\"中文\", ", true);
