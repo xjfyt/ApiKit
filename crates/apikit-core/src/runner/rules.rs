@@ -80,7 +80,8 @@ fn compare_numbers(left: &str, right: &str, greater: bool) -> Result<bool, &'sta
     Ok(if greater { cmp.is_gt() } else { cmp.is_lt() })
 }
 
-pub(super) fn capture_name(rule: &Rule) -> &str {
+/// Variable produced by a capture rule, without exposing its current value.
+pub fn capture_name(rule: &Rule) -> &str {
     if rule.capture.is_empty() && rule.op == "capture" {
         rule.expected.trim()
     } else {

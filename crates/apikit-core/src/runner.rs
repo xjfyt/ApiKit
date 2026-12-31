@@ -1,16 +1,21 @@
 //! Scenario execution. Each invocation sees one immutable project snapshot.
 //! Each row starts with fresh variables and a fresh cookie jar.
 mod dataset;
+mod plan;
 mod rules;
 #[cfg(test)]
 mod tests;
 
 pub use dataset::dataset;
+pub(crate) use plan::planned_wait_ms_with;
+pub use plan::{planned_delay_ms, planned_steps, planned_wait_ms, validate_options, validate_step};
+pub use rules::capture_name;
 pub use rules::evaluate;
 
 use crate::{Check, Project, Report, Request, Scenario, StepResult, Vars, http, id, now, store};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Look up the effective rows by stable ID. A missing or emptied shared dataset
@@ -30,38 +35,83 @@ pub fn scenario_data<'a>(project: &'a Project, scene: &'a Scenario) -> Result<&'
     Ok(&dataset.rows)
 }
 
-/// The desktop confirmation lists origins only. Captures cannot be predicted
-/// before a run, so they shadow any stale environment values immediately.
+pub(crate) fn requests_by_id(project: &Project) -> HashMap<&str, &Request> {
+    project
+        .requests
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect()
+}
+
+/// Sentinel for previews which cannot establish an HTTP origin without a response.
+pub const UNRESOLVED_ORIGIN: &str = "动态或未解析地址";
+
+fn origin(req: &Request, vars: &Vars) -> String {
+    let prepared;
+    let vars = if req.pre.is_empty() {
+        vars
+    } else {
+        let Ok(local) = http::prepare(req, vars) else {
+            return UNRESOLVED_ORIGIN.into();
+        };
+        prepared = local;
+        &prepared
+    };
+    let raw = req.url.trim();
+    // A captured item ID in /items/{{id}} never changes the authority. Resolve
+    // only through the first literal path separator if the full URL is not
+    // known yet. Never replace missing host or port variables with a sentinel.
+    let url = http::resolve_url(raw, vars).or_else(|error| {
+        let prefix = if raw.starts_with('/') && !raw.starts_with("//") {
+            "/"
+        } else {
+            let start = raw
+                .split_once("://")
+                .map_or(0, |(scheme, _)| scheme.len() + 3);
+            let Some(end) = raw[start..].find(['/', '?', '#']) else {
+                return Err(error);
+            };
+            &raw[..start + end + 1]
+        };
+        http::resolve_url(prefix, vars)
+    });
+    url.map_or_else(
+        |_| UNRESOLVED_ORIGIN.into(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
+/// The desktop confirmation includes potential conditional destinations but
+/// excludes disabled steps. Captures are unknown until the request runs.
 pub fn destinations(project: &Project, scene: &Scenario) -> Result<BTreeSet<String>, String> {
-    let data = scenario_data(project, scene)?;
+    let plan = plan::preflight(project, scene)?;
+    if plan.count == 0 {
+        return Ok(BTreeSet::new());
+    }
+    let data = plan.data;
     let base = project.values();
-    let requests: HashMap<_, _> = project.requests.iter().map(|r| (&r.id, r)).collect();
+    let requests = requests_by_id(project);
     let mut hosts = BTreeSet::new();
-    let mut remaining = 10_000;
     for row in 0..data.len().max(1) {
         let mut vars = base.clone();
         if let Some(values) = data.get(row) {
             vars.extend(values.clone());
         }
-        for key in &scene.steps {
-            if remaining == 0 {
-                return Err("一次运行最多执行 10,000 个步骤".into());
+        for (_, key, options) in plan::steps(scene) {
+            if options.disabled {
+                continue;
             }
-            remaining -= 1;
-            let req = requests.get(key).ok_or("引用的接口已删除")?;
-            let source = if req.pre.is_empty() {
-                http::resolve_url(&req.url, &vars)
-            } else {
-                http::prepare(req, &vars).and_then(|v| http::resolve_url(&req.url, &v))
-            };
-            hosts.insert(source.map_or_else(
-                |_| "动态或未解析地址".into(),
-                |url| url.origin().ascii_serialization(),
-            ));
+            let req = requests.get(key.as_str()).ok_or("引用的接口已删除")?;
+            hosts.insert(origin(req, &vars));
+            let mut changed = false;
             for rule in &req.rules {
                 if rule.op == "capture" || !rule.capture.is_empty() {
-                    vars.remove(rules::capture_name(rule));
+                    changed |= vars.remove(capture_name(rule)).is_some();
                 }
+            }
+            // A step can change its own next target by capturing a variable.
+            if changed && options.iterations() > 1 {
+                hosts.insert(origin(req, &vars));
             }
         }
     }
@@ -81,9 +131,9 @@ pub trait Transport: Sync {
     ) -> impl Future<Output = crate::Response> + Send;
 }
 
-struct Desktop;
+struct Desktop<'a>(Option<&'a BTreeSet<String>>);
 
-impl Transport for Desktop {
+impl Transport for Desktop<'_> {
     async fn execute(
         &self,
         req: &Request,
@@ -91,6 +141,15 @@ impl Transport for Desktop {
         cancel: CancellationToken,
         jar: Arc<http::Jar>,
     ) -> crate::Response {
+        if let Some(allowed) = self.0
+            && !http::resolve_url(&req.url, vars)
+                .is_ok_and(|url| allowed.contains(&url.origin().ascii_serialization()))
+        {
+            return crate::Response {
+                error: "定时请求目标与确认内容不一致".into(),
+                ..Default::default()
+            };
+        }
         http::execute_prepared(req, vars, cancel, jar).await
     }
 }
@@ -104,7 +163,30 @@ pub async fn run(
     vars: &Vars,
     cancel: CancellationToken,
 ) -> Report {
-    run_with(project, scene, vars, cancel, &Desktop).await
+    run_with(project, scene, vars, cancel, &Desktop(None)).await
+}
+
+/// Execute a scheduled scene from its frozen confirmation snapshot. Recheck
+/// the effective origin after every capture and pre-request assignment.
+pub async fn run_scheduled(
+    project: &Project,
+    scene: &Scenario,
+    cancel: CancellationToken,
+) -> Report {
+    let allowed = destinations(project, scene).unwrap_or_default();
+    let allowed = if allowed.contains(UNRESOLVED_ORIGIN) {
+        BTreeSet::new()
+    } else {
+        allowed
+    };
+    run_with(
+        project,
+        scene,
+        &Vars::new(),
+        cancel,
+        &Desktop(Some(&allowed)),
+    )
+    .await
 }
 
 /// Execute one scenario with the caller's transport. The transport cannot
@@ -123,32 +205,19 @@ pub async fn run_with(
         created: now(),
         ..Report::default()
     };
-    let data = match scenario_data(project, scene) {
-        Ok(rows) => rows,
-        Err(error) => {
+    let data = match plan::preflight(project, scene) {
+        Ok(plan) if !scene.steps.is_empty() => plan.data,
+        result => {
             report.steps.push(StepResult {
                 state: "error".into(),
-                error,
+                error: result.err().unwrap_or_else(|| "请先添加测试步骤".into()),
                 ..Default::default()
             });
             return report;
         }
     };
     let rows = data.len().max(1);
-    if scene.steps.is_empty() || rows.saturating_mul(scene.steps.len()) > 10_000 {
-        report.steps.push(StepResult {
-            state: "error".into(),
-            error: if scene.steps.is_empty() {
-                "请先添加测试步骤"
-            } else {
-                "一次运行最多执行 10,000 个步骤"
-            }
-            .into(),
-            ..Default::default()
-        });
-        return report;
-    }
-    let requests: HashMap<_, _> = project.requests.iter().map(|r| (&r.id, r)).collect();
+    let requests = requests_by_id(project);
     let mut base = project.values();
     base.extend(vars.clone());
     let active_secrets: Vec<_> = project
@@ -172,67 +241,125 @@ pub async fn run_with(
                     .map(String::as_str),
             );
         }
-        let jar = Arc::new(http::Jar::default());
+        let mut current = ExecutionRow {
+            vars: context,
+            secret_names,
+            jar: Arc::new(http::Jar::default()),
+        };
         let mut failed = None;
-        for (step, key) in scene.steps.iter().enumerate() {
-            let req = requests.get(key).copied();
-            let mut result = StepResult {
+        for (step, key, options) in plan::steps(scene) {
+            let req = requests.get(key.as_str()).copied();
+            let entry = |iteration| StepResult {
                 row,
                 step,
+                iteration,
                 request_id: key.clone(),
                 name: req.map_or_else(|| "未找到接口".into(), |r| r.name.clone()),
                 ..StepResult::default()
             };
-            if cancel.is_cancelled() {
-                result.state = "cancelled".into();
+            // Test the condition once, before any iteration has changed the row.
+            // A bypassed step gets one report entry regardless of its repeat count.
+            let bypass = if cancel.is_cancelled() {
+                Some(("cancelled", String::new()))
             } else if let Some(idx) = failed {
-                result.state = "skip".into();
-                result.error = format!("第 {idx} 步未通过，本行已停止");
+                Some(("skip", format!("第 {idx} 步未通过，本行已停止")))
             } else if stopped {
-                result.state = "skip".into();
-                result.error = "前序数据行未通过，场景已停止".into();
-            } else if let Some(req) = req {
-                let execute = run_step(
-                    transport,
-                    req,
-                    &context,
-                    &secret_names,
-                    jar.clone(),
-                    cancel.clone(),
-                    &mut result,
-                );
-                let captures = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        result.state = "cancelled".into();
-                        Vars::new()
-                    }
-                    captures = execute => captures,
-                };
-                // A sensitive field may have a harmless-looking destination name.
-                for rule in &req.rules {
-                    let name = rules::capture_name(rule);
-                    if captures.contains_key(name)
-                        && store::sensitive(&rule.path)
-                        && !secret_names.contains(&name)
-                    {
-                        secret_names.push(name);
-                    }
-                }
-                context.extend(captures);
+                Some(("skip", "前序数据行未通过，场景已停止".into()))
+            } else if options.disabled {
+                Some(("skip", "步骤已停用".into()))
+            } else if !options.matches(&current.vars) {
+                Some(("skip", "未满足执行条件".into()))
             } else {
-                result.state = "error".into();
-                result.error = "引用的接口不存在，请重新选择".into();
+                None
+            };
+            if let Some((state, error)) = bypass {
+                report.steps.push(StepResult {
+                    state: state.into(),
+                    error,
+                    ..entry(0)
+                });
+                continue;
             }
-            if matches!(result.state.as_str(), "error" | "fail") {
-                failed = Some(step + 1);
-                stopped = scene.stop_on_fail;
+            for iteration in 0..options.iterations() {
+                let mut result = entry(iteration);
+                if let Some(req) = req {
+                    current
+                        .execute(transport, req, &cancel, options.delay_ms, &mut result)
+                        .await;
+                } else {
+                    result.state = "error".into();
+                    result.error = "引用的接口不存在，请重新选择".into();
+                }
+                let passed = result.state == "pass";
+                if matches!(result.state.as_str(), "error" | "fail") {
+                    failed = Some(step + 1);
+                    stopped = scene.stop_on_fail;
+                }
+                report.steps.push(result);
+                if !passed {
+                    break;
+                }
             }
-            report.steps.push(result);
         }
     }
-    report.passed = report.steps.iter().all(|s| s.state == "pass");
+    report.passed = report.steps.iter().any(|s| s.state == "pass")
+        && report
+            .steps
+            .iter()
+            .all(|s| matches!(s.state.as_str(), "pass" | "skip"));
     report
+}
+
+struct ExecutionRow<'a> {
+    vars: Vars,
+    secret_names: Vec<&'a str>,
+    jar: Arc<http::Jar>,
+}
+
+impl<'a> ExecutionRow<'a> {
+    async fn execute(
+        &mut self,
+        transport: &impl Transport,
+        req: &'a Request,
+        cancel: &CancellationToken,
+        delay_ms: u64,
+        result: &mut StepResult,
+    ) {
+        let execute = async {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            run_step(
+                transport,
+                req,
+                &self.vars,
+                &self.secret_names,
+                self.jar.clone(),
+                cancel.clone(),
+                result,
+            )
+            .await
+        };
+        let captures = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                result.state = "cancelled".into();
+                return;
+            }
+            captures = execute => captures,
+        };
+        // A sensitive field may have a harmless-looking destination name.
+        for rule in &req.rules {
+            let name = capture_name(rule);
+            if captures.contains_key(name)
+                && store::sensitive(&rule.path)
+                && !self.secret_names.contains(&name)
+            {
+                self.secret_names.push(name);
+            }
+        }
+        self.vars.extend(captures);
+    }
 }
 
 // Move assignments into the step context once so the request and assertions

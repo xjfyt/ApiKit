@@ -376,3 +376,6 @@ async fn successful_report_does_not_publish_private_captures_or_private_environm
 
 #[path = "linked_tests.rs"]
 mod linked;
+
+#[path = "flow_tests.rs"]
+mod flow;

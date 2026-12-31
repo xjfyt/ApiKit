@@ -97,3 +97,33 @@ fn confirmation_omits_paths_queries_and_marks_unresolved_hosts() {
         BTreeSet::from(["https://example.test".into(), "动态或未解析地址".into()])
     );
 }
+
+#[tokio::test]
+async fn scheduled_origins_allow_dynamic_paths_but_never_unreviewed_authorities() {
+    let vars = Vars::from([("baseUrl".into(), "https://service.example.test".into())]);
+    for path in [
+        "/items/{{id}}",
+        "{{baseUrl}}/items/{{id}}",
+        "https://service.example.test?q={{q}}",
+    ] {
+        assert_eq!(
+            origin(&request(path, vec![]), &vars),
+            "https://service.example.test"
+        );
+    }
+    for path in [
+        "https://{{host}}/i",
+        "{{missing}}/x",
+        "https://service.example.test:{{port}}/x",
+    ] {
+        assert_eq!(origin(&request(path, vec![]), &vars), UNRESOLVED_ORIGIN);
+    }
+    let allowed = BTreeSet::from(["https://service.example.test".into()]);
+    let transport = Desktop(Some(&allowed));
+    let req = request("https://{{host}}/items", vec![]);
+    let context = Vars::from([("host".into(), "changed.example.test".into())]);
+    let response = transport
+        .execute(&req, &context, CancellationToken::new(), Arc::default())
+        .await;
+    assert_eq!(response.error, "定时请求目标与确认内容不一致");
+}
