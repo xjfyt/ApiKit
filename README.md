@@ -32,11 +32,11 @@ cargo run --locked --release
 | 工作区 | 已支持 |
 | --- | --- |
 | 项目 | 主窗口、独立项目设置、全局外观与网络设置、全局搜索、标签排序、草稿与固定、可拖动分栏 |
-| 接口管理 | 模块、多级目录、快捷请求转接口、批量移动与复制、Markdown 文档、JSON Schema 模型与引用、项目文档 |
-| HTTP(S) | Query 与 URL 双向编辑、重复参数、Headers、Cookies、鉴权、JSON、文本、表单、文件、超时、取消及同源跳转 |
+| 接口管理 | 模块、多级目录、快捷请求转接口、批量移动与复制、Markdown 文档、[可视化字段树](./docs/assets/screenshots/schema-fields.png)、JSON Schema 模型与引用、项目文档 |
+| HTTP(S) | [路径参数](./docs/assets/screenshots/path-params.png)、Query 与 URL 双向编辑、[字段与变量补全](./docs/assets/screenshots/completion-fields.png)、重复参数、Headers、Cookies、鉴权、JSON、文本、表单、文件、超时、取消及同源跳转 |
 | 协议调试 | [WebSocket 与 Socket.IO 本机回显](./docs/assets/screenshots/realtime-echo.png)、消息与 Ping、GraphQL 编辑器、MCP HTTP 请求生成 |
 | 响应 | JSON 折叠、文本选区与字段菜单、原文、响应头、Cookie、实际请求、查找、复制、保存和从字段生成断言或提取规则 |
-| 自动化 | 单接口用例、场景目录、前置赋值、等待、断言与提取、[条件、重复和等待](./docs/assets/screenshots/automation-flow.png)、CSV / JSON 数据表、[测试套件](./docs/assets/screenshots/demo-suite.png)、桌面定时运行、停止及报告导出 |
+| 自动化 | 单接口用例、场景目录、前置赋值、等待、断言与提取、步骤拖动、[条件组](./docs/assets/screenshots/automation-groups.png)、重复和等待、CSV / JSON 数据表、[串行与并发套件](./docs/assets/screenshots/suite-parallel.png)、桌面定时运行、[报告趋势](./docs/assets/screenshots/report-trend.png)及导出 |
 | 云端协作 | 网页工作台、OIDC 登录、用户管理、五种项目角色、审计、资源差异与版本恢复、桌面配对、手动上传与增量拉取 |
 | 迁移 | [cURL 导入预览](./docs/assets/screenshots/curl.png)、脱敏 cURL 导出、OpenAPI 3.0 / 3.1 JSON、Postman Collection 2.1 JSON、ApiKit 项目 JSON 导入导出 |
 
