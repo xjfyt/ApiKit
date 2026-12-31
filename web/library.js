@@ -1,7 +1,9 @@
 import { esc, icon, uid, copy, markdown } from './ui.js'
+import { protocolTemplate } from './request.js'
 
 const actions = {
   request: ['HTTP 接口', 'api'], quick: ['快捷请求', 'bolt'],
+  graphql: ['GraphQL', 'graphql'], mcp: ['MCP HTTP', 'link'],
   model: ['数据模型', 'box'], document: ['Markdown 文档', 'file'],
   folder: ['接口目录', 'folder'], module: ['模块', 'layers'], curl: ['导入 cURL', 'terminal']
 }
@@ -381,21 +383,23 @@ export function mountLibrary(root, ctx) {
       if (data.fold) [...tree.querySelectorAll('[data-fold]')].find(b => b.dataset.fold === data.fold)?.focus({ preventScroll: true })
     } else if (data.create && !ctx.readonly) {
       const moduleId = data.module ?? ctx.tab?.draft.module_id ?? ''
-      if (data.create === 'menu' || data.create === 'manage') showMenu(ctx, button, moduleId, data.path)
+      if (data.create === 'menu' || data.create === 'manage') showCreateMenu(ctx, button, moduleId, data.path)
       else beginCreate(ctx, data.create, moduleId)
     }
   })
 }
 
-function showMenu(ctx, anchor, moduleId, folder = '') {
+export function showCreateMenu(ctx, anchor, moduleId = '', folder = '') {
+  if (ctx.readonly) return
   const menu = document.createElement('dialog')
   const rect = anchor.getBoundingClientRect()
   const group = modules(ctx.project).find(m => m.id === moduleId)
+  if (!group) return ctx.toast('当前模块已移除，请重新选择', 'error')
   const manage = anchor.dataset.create === 'manage'
   const operation = folder ? '目录' : '模块'
   menu.className = 'lib-menu'
   menu.setAttribute('aria-label', '新建资源')
-  const kinds = folder ? ['request', 'folder', 'curl'] : Object.keys(actions)
+  const kinds = folder ? ['request', 'folder', 'graphql', 'mcp', 'curl'] : Object.keys(actions)
   menu.innerHTML = `<div><h3 class="truncate">新建 · ${esc(group.name)}${folder ? ' / ' + esc(folder) : ''}</h3>
     <div class="lib-menu-grid">${kinds.map(kind => `<button data-kind="${kind}">
       <span>${icon(actions[kind][1], 15)}</span>${actions[kind][0]}</button>`).join('')}
@@ -404,6 +408,17 @@ function showMenu(ctx, anchor, moduleId, folder = '') {
     </div></div>`
   document.body.append(menu)
   menu.addEventListener('close', () => menu.remove(), { once: true })
+  menu.addEventListener('keydown', event => {
+    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    const entries = [...menu.querySelectorAll('button')]
+    const index = entries.indexOf(event.target)
+    const next = {
+      ArrowDown: Math.min(index + 2, entries.length - 1), ArrowUp: index - 2,
+      ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: entries.length - 1,
+    }
+    event.preventDefault()
+    entries[next[event.key]]?.focus()
+  })
   menu.addEventListener('click', event => {
     if (event.target === menu) menu.close()
     const button = event.target.closest('button')
@@ -512,7 +527,7 @@ const landingItems = [
   ['request', '新建 HTTP 接口'], ['model', '新建数据模型'], ['document', '新建 Markdown'], ['quick', '快捷请求']
 ]
 
-export function renderLanding({ readonly }) {
+export function renderLanding({ readonly, canRun }) {
   const cards = landingItems.map(([kind, label]) => {
     const contents = `${icon(actions[kind][1], 38)}<span>${readonly ? actions[kind][0] : label}</span>`
     return readonly ? `<div class="lib-tile" data-type="${kind}">${contents}</div>`
@@ -520,7 +535,7 @@ export function renderLanding({ readonly }) {
   }).join('')
   return `<section class="lib-landing" aria-label="接口管理">
     <div class="lib-tiles">${cards}</div>
-    ${readonly ? `<p class="muted">${icon('eye', 15)} 当前项目为只读。请从左侧选择资源查看。</p>`
+    ${readonly ? `<p class="muted">${icon('eye', 15)} ${canRun ? '从左侧选择已保存的接口进行线上调试。' : '当前项目为只读。请从左侧选择资源查看。'}</p>`
       : `<button class="btn" data-landing="curl">${icon('terminal')}导入 cURL</button>`}
   </section>`
 }
@@ -536,6 +551,9 @@ export function mountLanding(root, ctx) {
 function beginCreate(ctx, kind, moduleId = '', path = '') {
   if (ctx.readonly) return
   if (kind === 'curl') return importCurl(ctx, '', moduleId, path)
+  if (kind === 'graphql' || kind === 'mcp') {
+    return ctx.newRequest({ ...protocolTemplate(kind), module_id: moduleId, folder: path })
+  }
   if (kind === 'request' || kind === 'quick') {
     return ctx.newRequest({ module_id: moduleId, folder: path, quick: kind === 'quick' })
   }

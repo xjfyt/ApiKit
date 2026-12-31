@@ -77,6 +77,10 @@
 .lib-menu-grid button:hover, .lib-menu-grid button:focus-visible { background:var(--accent-soft); color:var(--accent) }
 .lib-menu-grid button[data-kind=request] span { background:#2e8aff; color:white }
 .lib-menu-grid button[data-kind=quick] span { background:#12ad77; color:white }
+.lib-menu-grid button[data-kind=graphql] span { background:#d4389e; color:white }
+.lib-menu-grid button[data-kind=mcp] span { background:#52627b; color:white }
+.lib-menu-grid button span { transition:transform .16s ease }
+.lib-menu-grid button:is(:hover,:focus-visible) span { transform:translateY(-1px) scale(1.05) }
 .lib-menu-grid button[data-kind=model] span { color:var(--accent) }
 .lib-menu-grid button[data-kind=curl] { grid-column:1 / -1; margin-top:6px; background:var(--hover) }
 .lib-menu-grid button[data-kind=curl]:hover { background:var(--accent-soft) }

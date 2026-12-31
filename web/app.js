@@ -1,15 +1,16 @@
 import { esc, icon, uid, copy } from './ui.js'
 import {
   client, roleName, emptyProject, draftRequest, findDraft, newTab, titleOf, withRequest,
-  unsaved, searchProject, updateSnapshot, persist, execute, catalogEntries,
+  unsaved, searchProject, updateSnapshot, persist, execute, catalogEntries, canWrite, canExecute,
+  moveTab, trimTabs,
 } from './state.js'
 import { renderRequest, mountRequest, requestPreview, requestMarkdown } from './request.js'
 import { renderResponse, mountResponse } from './response.js'
 import {
   renderLibrary, mountLibrary, renderResource, mountResource, updateResource, importCurl,
-  renderLanding, mountLanding, resourcePreview, beginCreate,
+  renderLanding, mountLanding, resourcePreview, beginCreate, showCreateMenu,
 } from './library.js'
-import { renderAutomation, mountAutomation } from './automation.js'
+import { renderAutomation, mountAutomation, openAutomation } from './automation.js'
 import { renderAccess, mountAccess } from './access.js'
 
 const $ = (selector, root = document) => root.querySelector(selector)
@@ -179,8 +180,8 @@ export function context(login, call, snapshot) {
     page: 'api', meta: null, project: null, tabs: [], active: null, history: [], replay: null,
     library: {}, automation: {}, access: {}, book: { module: '*', query: '' }, sideHidden: false, split: 49,
     get cloudId() { return c.meta?.id },
-    get readonly() { return !c.meta || c.meta.role === 'viewer' },
-    get canRun() { return !c.readonly },
+    get readonly() { return !canWrite(c.meta?.role) },
+    get canRun() { return canExecute(c.meta?.role) },
     get tab() { return c.page === 'history' ? c.replay : c.active },
     get request() { return c.tab?.kind === 'request' ? c.tab.draft : null },
     get sent() { return c.tab?.sent },
@@ -211,6 +212,13 @@ export function context(login, call, snapshot) {
       }
     },
     open(kind, id) {
+      if (['scene', 'data', 'suite'].includes(kind)) {
+        if (openAutomation(c, kind, id)) {
+          c.page = 'automation'
+          c.redraw()
+        }
+        return
+      }
       const existing = c.tabs.find(tab => tab.kind === kind && tab.id === id)
       if (existing) return selectTab(c, existing)
       const draft = findDraft(c.project, kind, id)
@@ -219,7 +227,9 @@ export function context(login, call, snapshot) {
     newRequest(partial = {}) {
       if (c.readonly) return
       const draft = draftRequest(partial)
-      selectTab(c, newTab('request', draft.id, draft, !!draft.url))
+      const tab = newTab('request', draft.id, draft, !!(draft.url || draft.body))
+      if (draft.body) tab.editor.tab = 'body'
+      selectTab(c, tab)
     },
     importCurl(text = '') { if (!c.readonly) importCurl(c, text, c.active?.draft.module_id) },
     closeResource(tab) { closeTab(c, tab, true) },
@@ -330,7 +340,7 @@ function projectChooser(c) {
     const button = event.target.closest('[data-index]')
     if (!button) return
     const project = projects[button.dataset.index]
-    if (project.id === c.cloudId && project.version === c.meta.version) return box.close()
+    if (project.id === c.cloudId && project.version === c.meta.version && project.role === c.meta.role) return box.close()
     run(() => switchProject(project.id))
   }
   run(async () => {
@@ -364,7 +374,7 @@ function createProject() {
 }
 
 function search(c) {
-  const box = modal('搜索项目资源', `<div class="col"><input type="search" autofocus placeholder="接口、路径、文档或模型" aria-label="搜索项目">
+  const box = modal('搜索项目资源', `<div class="col"><input type="search" autofocus placeholder="接口、路径、文档、模型或测试" aria-label="搜索项目">
     <div class="cloud-list"></div></div>`)
   const list = $('.cloud-list', box)
   const field = $('input', box)
@@ -380,7 +390,19 @@ function search(c) {
   field.onkeydown = event => {
     if (event.isComposing) return
     if (event.key === 'Enter') $('button', list)?.click()
-    if (event.key === 'ArrowDown') $('button', list)?.focus()
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      $('button', list)?.focus()
+    }
+  }
+  list.onkeydown = event => {
+    if (event.isComposing || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const row = event.target.closest('[data-index]')
+    if (event.key === 'ArrowUp') (row.previousElementSibling || field).focus()
+    if (event.key === 'ArrowDown') row.nextElementSibling?.focus()
+    if (event.key === 'Home') list.firstElementChild.focus()
+    if (event.key === 'End') list.lastElementChild.focus()
   }
   list.onclick = event => {
     const button = event.target.closest('[data-index]')
@@ -392,8 +414,8 @@ function search(c) {
   }
 }
 
-const projectPages = ['basic', 'members', 'versions']
-const globalPages = ['appearance', 'pairing', 'users']
+const projectPages = ['basic', 'members', 'versions', 'projectAudit']
+const globalPages = ['appearance', 'pairing', 'users', 'siteAudit']
 const nav = {
   api: ['api', '接口管理'], automation: ['test', '自动化测试'],
   docs: ['book', '项目文档'], history: ['history', '请求历史'],
@@ -436,13 +458,13 @@ function status(c) {
 function tabs(c) {
   return `<div class="tabs">
     <button class="icon-btn" data-act="sidebar" title="显示或隐藏侧栏" aria-label="显示或隐藏侧栏">${icon('menu', 16)}</button>
-    <div class="tabs-track">${c.tabs.map((tab, i) => `<div class="draft-tab ${c.active === tab ? 'selected' : ''}">
-      <button class="row" data-tab="${i}" title="${esc(titleOf(tab))}">
+    <div class="tabs-track">${c.tabs.map((tab, i) => `<div class="draft-tab ${c.active === tab ? 'selected' : ''}" data-position="${i}" draggable="true">
+      <button class="row" data-tab="${i}" title="${esc(titleOf(tab))}" aria-current="${tab === c.active}" aria-keyshortcuts="Shift+F10">
         ${tab.kind === 'request' ? `<b data-method="${esc(tab.draft.method)}">${esc(tab.draft.method)}</b>` : icon(tab.kind === 'model' ? 'box' : 'file', 14)}
         <span class="truncate">${esc(titleOf(tab))}</span>
         <i title="尚未保存" ${tab.dirty ? '' : 'hidden'}></i></button>
       <button class="icon-btn" data-close="${i}" aria-label="关闭标签">${icon('close', 12)}</button></div>`).join('')}</div>
-    ${!c.readonly ? `<button class="icon-btn" data-act="new" title="新建 HTTP 接口" aria-label="新建 HTTP 接口">${icon('plus', 17)}</button>` : ''}
+    ${!c.readonly ? `<button class="icon-btn" data-act="new" title="新建" aria-label="新建资源菜单" aria-haspopup="dialog">${icon('plus', 17)}</button>` : ''}
     <div class="spacer"></div>
     ${!c.readonly && c.request ? `<button class="icon-btn" data-act="more" aria-label="请求操作" title="请求操作">${icon('more')}</button>` : ''}
   </div>`
@@ -473,7 +495,7 @@ function historyView(c) {
       <small>${new Date(item.created).toLocaleTimeString()} · ${esc(item.response.status || '未完成')} · ${esc(item.response.elapsed_ms ?? '—')} ms</small></button>`).join('')}</div>
       <div class="spacer"></div>${c.history.length ? '<button class="btn" data-act="clear-history">清空历史</button>' : ''}</aside>`
   const detail = c.replay ? `<div class="tabs"><b>${esc(c.sent.method)}</b><span class="truncate spacer">${esc(c.sent.url)}</span>
-    <button class="btn small" data-act="repeat">${icon('edit', 14)}作为新请求打开</button></div>
+    ${c.readonly ? '' : `<button class="btn small" data-act="repeat">${icon('edit', 14)}作为新请求打开</button>`}</div>
     <div class="panel-root" id="response-pane">${renderResponse(c)}</div>` :
     blank('暂无请求历史', '发送请求后可在这里回看响应和耗时。', 'history', [['api', 'api', '返回接口管理']])
   return side + `<main class="main-pane">${detail}</main>`
@@ -486,8 +508,13 @@ function replay(c, item) {
 
 function preferences(c) {
   const local = projectPages.includes(c.page)
-  const routes = local ? [['basic', 'sliders', '基本设置'], ['members', 'users', '项目成员'], ['versions', 'history', '版本历史']] :
-    [['appearance', 'sun', '外观与账号'], ['pairing', 'monitor', '桌面配对'], ...(c.user.admin ? [['users', 'users', '用户管理']] : [])]
+  const routes = local ? [
+    ['basic', 'sliders', '基本设置'], ['members', 'users', '项目成员'], ['versions', 'history', '版本历史'],
+    ...(c.meta?.role === 'owner' ? [['projectAudit', 'shield', '项目审计']] : []),
+  ] : [
+    ['appearance', 'sun', '外观与账号'], ['pairing', 'monitor', '桌面配对'],
+    ...(c.user.admin ? [['users', 'users', '用户管理'], ['siteAudit', 'shield', '站点审计']] : []),
+  ]
   let detail
   if (c.page === 'basic') detail = `<div class="col pref-detail"><h2>基本设置</h2>
       <form class="col card pref-form"><h3>项目信息</h3>
@@ -542,9 +569,14 @@ export function layout(c) {
 function draw(c) {
   document.title = c.meta?.name || '接口工作台'
   root.innerHTML = layout(c)
+  if (c.page !== c.lastPage) $('.stage', root).classList.add('page-enter')
+  else if (c.page === 'api' && c.active !== c.lastTab) $('#split', root)?.classList.add('tab-enter')
+  c.lastPage = c.page
+  c.lastTab = c.active
   root.onclick = event => dispatch(event, c)
   if ($('#library', root)) {
     mountLibrary($('#library', root), c)
+    mountTabs(c, $('.tabs-track', root))
     $('.draft-tab.selected', root)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
   if ($('#landing', root)) mountLanding($('#landing', root), c)
@@ -554,7 +586,7 @@ function draw(c) {
   if ($('#response-pane', root)) mountResponse($('#response-pane', root), c)
   if ($('#split-handle', root)) mountSplitter(c)
   if (c.page === 'automation') mountAutomation($('.stage', root), c)
-  if (['members', 'versions', 'users'].includes(c.page)) mountAccess($('.setting-content', root), c, c.page)
+  if (['members', 'versions', 'users', 'projectAudit', 'siteAudit'].includes(c.page)) mountAccess($('.setting-content', root), c, c.page)
   const form = $('.pref-form', root)
   if (form) form.onsubmit = event => {
     event.preventDefault()
@@ -565,6 +597,100 @@ function draw(c) {
       c.redraw()
       c.toast('项目信息已更新', 'success')
     })
+  }
+}
+
+function mountTabs(c, track) {
+  let source, marker, boundary
+  const target = event => event.target.closest('[data-position]')
+  const reset = () => {
+    source?.classList.remove('tab-dragging')
+    marker?.removeAttribute('data-drop')
+    source = marker = boundary = null
+  }
+  const move = (tab, to) => {
+    if (moveTab(c, tab, to)) {
+      c.redraw()
+      $(`[data-tab="${c.tabs.indexOf(tab)}"]`, root)?.focus()
+    }
+  }
+  track.ondragstart = event => {
+    source = target(event)
+    if (!source) return
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-apikit-tab', source.dataset.position)
+    source.classList.add('tab-dragging')
+  }
+  track.ondragover = event => {
+    if (!source) return
+    event.preventDefault()
+    const strip = track.getBoundingClientRect()
+    if (event.clientX < strip.left + 22) track.scrollLeft -= 22
+    if (event.clientX > strip.right - 22) track.scrollLeft += 22
+    const node = target(event)
+    if (!node) return
+    const rect = node.getBoundingClientRect()
+    const after = event.clientX >= rect.left + rect.width / 2
+    marker?.removeAttribute('data-drop')
+    marker = node
+    boundary = Number(node.dataset.position) + Number(after)
+    if (marker !== source) marker.dataset.drop = after ? 'right' : 'left'
+  }
+  track.ondragend = reset
+  track.ondrop = event => {
+    if (!source) return
+    event.preventDefault()
+    const tab = c.tabs[source.dataset.position]
+    const to = boundary
+    reset()
+    if (to != null) move(tab, to)
+  }
+  const options = (event, keyboard) => {
+    const node = target(event)
+    if (!node) return
+    event.preventDefault()
+    const i = Number(node.dataset.position)
+    const tab = c.tabs[i]
+    const count = c.tabs.length
+    const items = [
+      ['left', 'chevron-left', '移到最左侧', i === 0],
+      ['right', 'chevron-right', '移到最右侧', i === count - 1],
+      ['close', 'close', '关闭标签'],
+      ['others', 'layers', '关闭其他标签', count < 2],
+      ['following', 'arrow-right', '关闭右侧标签', i === count - 1],
+    ]
+    const menu = document.createElement('dialog')
+    menu.className = 'tab-menu'
+    menu.setAttribute('aria-label', titleOf(tab) + ' · 标签操作')
+    menu.innerHTML = items.map(([id, glyph, label, disabled]) =>
+      `<button class="row" data-command="${id}" ${disabled ? 'disabled' : ''}>${icon(glyph, 15)}${label}</button>`).join('')
+    menu.onclose = () => menu.remove()
+    menu.onclick = event => {
+      const id = event.target.closest('button')?.dataset.command
+      menu.close()
+      if (!id || c !== ctx || !c.tabs.includes(tab)) return
+      if (id === 'close') return closeTab(c, tab)
+      if (id === 'left' || id === 'right') return move(tab, id === 'left' ? 0 : count)
+      const kept = trimTabs(c, tab, id === 'following')
+      c.redraw()
+      if (kept) c.toast(`已保留 ${kept} 个未保存或正在运行的标签`)
+    }
+    menu.onkeydown = event => {
+      if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return
+      event.preventDefault()
+      const buttons = [...menu.querySelectorAll('button:enabled')]
+      const current = buttons.indexOf(event.target)
+      buttons[(current + buttons.length + (event.key === 'ArrowUp' ? -1 : 1)) % buttons.length].focus()
+    }
+    document.body.append(menu)
+    const rect = node.getBoundingClientRect()
+    menu.showModal()
+    menu.style.left = Math.max(8, Math.min(keyboard ? rect.left : event.clientX, innerWidth - menu.offsetWidth - 8)) + 'px'
+    menu.style.top = Math.max(8, Math.min(keyboard ? rect.bottom : event.clientY, innerHeight - menu.offsetHeight - 8)) + 'px'
+  }
+  track.oncontextmenu = event => options(event, false)
+  track.onkeydown = event => {
+    if (event.shiftKey && event.key === 'F10') options(event, true)
   }
 }
 
@@ -660,7 +786,7 @@ function dispatch(event, c) {
       case 'projects': return projectChooser(c)
       case 'create': return createProject()
       case 'refresh': return c.conflict ? conflictDialog(c) : switchProject(c.cloudId)
-      case 'new': return c.newRequest({ module_id: c.active?.draft.module_id || '' })
+      case 'new': return showCreateMenu(c, button, c.active?.draft.module_id)
       case 'quick': return c.newRequest({ module_id: c.active?.draft.module_id || '', quick: true })
       case 'curl': return c.importCurl()
       case 'more': return requestActions(c)
@@ -697,7 +823,7 @@ function handleKeys(event) {
   } else if (key === 'i' && !event.shiftKey && !ctx.readonly) {
     event.preventDefault()
     ctx.importCurl()
-  } else if (!ctx.readonly && ['s', 'enter'].includes(key)) {
+  } else if ((key === 's' && !ctx.readonly) || (key === 'enter' && ctx.canRun)) {
     if (ctx.page === 'automation') {
       event.preventDefault()
       $(key === 's' ? '[data-au="save"]' : '[data-au="run"]', root)?.click()
@@ -776,8 +902,8 @@ function documentPane(c, selected) {
     <p class="row muted">${icon(glyph, 15)}<span class="truncate">${esc(moduleName)}　/　${title}</span></p>
     <h1>${esc(name)}</h1></div><div class="row">
     <button class="btn" data-book="copy">${icon('copy', 15)}复制 Markdown</button>
-    <button class="btn primary" data-book="edit">${icon(c.readonly ? 'eye' : kind === 'request' ? 'api' : 'edit', 15)}
-      ${c.readonly ? '查看定义' : edit}</button></div></header>
+    <button class="btn primary" data-book="edit">${icon(kind === 'request' && c.canRun ? 'api' : c.readonly ? 'eye' : 'edit', 15)}
+      ${c.readonly && !(kind === 'request' && c.canRun) ? '查看定义' : edit}</button></div></header>
     ${pending ? '<div class="book-note">正在预览已保存的版本，未保存的修改仍保留在编辑标签中。</div>' : ''}
     ${content}</article>`
 }

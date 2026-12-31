@@ -1,11 +1,18 @@
 import { uid } from './ui.js'
 
-export const roleName = { owner: '所有者', editor: '编辑者', viewer: '查看者' }
+export const roleName = {
+  owner: '所有者', maintainer: '维护者', editor: '编辑者', runner: '执行者', viewer: '查看者',
+}
+
+// No role (including an unknown role from a future server) implies write access.
+export const canWrite = role => ['owner', 'maintainer', 'editor'].includes(role)
+export const canExecute = role => role === 'runner' || canWrite(role)
 
 // Only send credentials to the embedded server. User-entered target URLs are JSON data.
 export function client(session, fetcher = fetch, onExpired = () => {}) {
   return async function api(path, { method = 'GET', body, signal } = {}) {
-    if (!/^\/api\/[a-zA-Z0-9_/-]+$/.test(path)) throw new Error('无效的服务路径')
+    const auditPage = method === 'GET' && /^\/api\/(?:projects\/[a-zA-Z0-9_-]+|admin)\/audit\?before=[1-9][0-9]*$/.test(path)
+    if (!auditPage && !/^\/api\/[a-zA-Z0-9_/-]+$/.test(path)) throw new Error('无效的服务路径')
     const headers = { Accept: 'application/json' }
     const options = { method, headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal }
     if (method !== 'GET') {
@@ -27,7 +34,7 @@ export function emptyProject(name, description = '') {
   if (!name.trim()) throw new Error('请填写项目名称')
   return {
     id: uid(), name: name.trim(), description: description.trim(), revision: 0,
-    requests: [], scenarios: [], datasets: [], modules: [], folders: [], documents: [],
+    requests: [], scenarios: [], suites: [], datasets: [], modules: [], folders: [], documents: [],
     models: {}, model_modules: {}, environments: [], active_env: '', history: [], reports: [],
   }
 }
@@ -61,6 +68,32 @@ export function titleOf(tab) {
   return name || (tab?.draft.quick ? '快捷请求' : '新建 HTTP 接口')
 }
 
+// The drop boundary is expressed in the original list. Move the tab itself so
+// its in-flight response, editor state and unsaved data stay attached to it.
+export function moveTab(ctx, tab, boundary) {
+  const from = ctx.tabs.indexOf(tab)
+  if (from < 0 || !Number.isInteger(boundary) || boundary < 0 || boundary > ctx.tabs.length) return false
+  const to = boundary > from ? boundary - 1 : boundary
+  if (from === to) return false
+  ctx.tabs.splice(from, 1)
+  ctx.tabs.splice(to, 0, tab)
+  return true
+}
+
+export function trimTabs(ctx, tab, rightOnly) {
+  const pivot = ctx.tabs.indexOf(tab)
+  if (pivot < 0) return 0
+  let kept = 0
+  ctx.tabs = ctx.tabs.filter((item, i) => {
+    if (item === tab || (rightOnly && i < pivot)) return true
+    if (!item.dirty && !item.controller) return false
+    kept++
+    return true
+  })
+  if (!ctx.tabs.includes(ctx.active)) ctx.active = tab
+  return kept
+}
+
 export function withRequest(project, request) {
   const draft = structuredClone(request)
   if (!draft.url.trim()) throw new Error('请填写请求地址')
@@ -91,18 +124,24 @@ export function searchProject(project, raw) {
   for (const req of project.requests) match('request', req.id, req.name, req.method, req.url.split(/[?#]/, 1)[0])
   for (const doc of project.documents) match('document', doc.id, doc.name, '文档')
   for (const model of Object.keys(project.models)) match('model', model, model, '数据模型')
+  for (const scene of project.scenarios ?? []) match('scene', scene.id, scene.name, '场景用例', scene.folder)
+  for (const data of project.datasets ?? []) match('data', data.id, data.name, '测试数据')
+  for (const suite of project.suites ?? []) match('suite', suite.id, suite.name, '测试套件')
   return list
 }
 
 export function updateSnapshot(ctx, data) {
   const { id, name, role, version, project } = data
   ctx.meta = { id, name, role, version }
-  ctx.project = project
+  // Old snapshots omit suites and individual step settings. Keep nonempty
+  // arrays in their original order because step settings are index-aligned.
+  ctx.project = { ...project, suites: project.suites ?? [],
+    scenarios: project.scenarios.map(scene => ({ ...scene, options: scene.options ?? [] })) }
 }
 
 // One in-flight write per project. Never silently retry with a newer version.
 export async function persist(ctx, project) {
-  if (ctx.readonly) throw new Error('当前账号仅可浏览项目')
+  if (ctx.readonly) throw new Error(ctx.canRun ? '执行者可以调试，不能保存项目' : '当前账号仅可浏览项目')
   if (ctx.saving) throw new Error('正在同步，请稍后保存')
   const { id, version } = ctx.meta
   ctx.saving = true
@@ -120,7 +159,9 @@ export async function persist(ctx, project) {
 
 export async function execute(ctx, tab) {
   if (!ctx.canRun || tab.controller) return
-  const request = structuredClone(tab.draft)
+  const source = ctx.readonly ? ctx.project.requests.find(r => r.id === tab.id) : tab.draft
+  if (!source) throw new Error('仅可执行已保存的接口')
+  const request = structuredClone(source)
   if (!request.url.trim()) throw new Error('请填写请求地址')
   const controller = new AbortController()
   tab.controller = controller
@@ -129,8 +170,9 @@ export async function execute(ctx, tab) {
   tab.preview = { version: ctx.meta.version }
   ctx.redraw()
   try {
+    const job = ctx.readonly ? { request_id: source.id } : { request }
     tab.response = await ctx.api('/api/projects/' + ctx.meta.id + '/execute', {
-      method: 'POST', body: { request, version: tab.preview.version }, signal: controller.signal,
+      method: 'POST', body: { ...job, version: tab.preview.version }, signal: controller.signal,
     })
   } catch (err) {
     tab.response = { status: 0, body: '', error: controller.signal.aborted ? '已取消等待' : err.message }

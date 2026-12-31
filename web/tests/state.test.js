@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { esc, markdown } from '../ui.js'
 import { loginPage, context, layout } from '../app.js'
+import { beginCreate } from '../library.js'
 import {
-  client, draftRequest, emptyProject, execute, findDraft, persist, searchProject, unsaved, withRequest,
+  client, draftRequest, emptyProject, execute, findDraft, persist, searchProject, unsaved, withRequest, moveTab, trimTabs,
 } from '../state.js'
 
 const login = { user: { username: '示例', admin: true }, allowed_origins: [] }
@@ -279,4 +280,144 @@ test('只读成员可查看数据模型的字段和原始 JSON，不能新建或
   assert.match(html, /JSON Schema/)
   assert.match(html, /复制 Markdown/)
   assert.doesNotMatch(html, /data-book="new"|编辑模型|data-act="write"/)
+})
+
+test('审计分页仅允许本站已知 GET 路径和单个正整数游标', async () => {
+  const urls = []
+  const api = client({}, async path => {
+    urls.push(path)
+    return new Response('{"events":[]}')
+  })
+  for (const path of ['/api/projects/a-b_4/audit?before=5', '/api/admin/audit?before=101']) {
+    await api(path)
+    await assert.rejects(api(path, { method: 'POST' }), /无效的服务路径/)
+  }
+  for (const path of [
+    '/api/users?before=1', '/api/projects/a-b/audit?before=0', '/api/projects/a-b/audit?before=12&other=x',
+    '/api/projects/a/b/audit?before=12', '/api/admin/audit?before=-1', '/api/admin/audit?after=3',
+  ]) await assert.rejects(api(path), /无效的服务路径/)
+  assert.deepEqual(urls, ['/api/projects/a-b_4/audit?before=5', '/api/admin/audit?before=101'])
+})
+
+test('审计授权分属站点与项目，执行和写入权限随成员角色变化', () => {
+  for (const [role, run, write] of [
+    ['owner', true, true], ['maintainer', true, true], ['editor', true, true],
+    ['runner', true, false], ['viewer', false, false], ['unknown', false, false],
+  ]) {
+    const c = context(login, null, snapshot(role))
+    assert.equal(c.canRun, run)
+    assert.equal(c.readonly, !write)
+    c.page = 'basic'
+    assert.equal(layout(c).includes('data-page="projectAudit"'), role === 'owner')
+    assert.equal(layout(c).includes('data-act="curl"'), write)
+    c.page = 'appearance'
+    assert.match(layout(c), /data-page="siteAudit"/)
+    c.page = 'siteAudit'
+    assert.match(layout(c), /<h2>站点审计<\/h2>/)
+  }
+  const c = context({ user: { username: '所有者', admin: false } }, null, snapshot())
+  c.page = 'projectAudit'
+  assert.match(layout(c), /<h2>项目审计<\/h2>/)
+  c.page = 'appearance'
+  assert.doesNotMatch(layout(c), /data-page="siteAudit"|data-page="users"/)
+  const noProject = context(login, null)
+  noProject.page = 'siteAudit'
+  assert.match(layout(noProject), /<h2>站点审计<\/h2>/)
+  assert.equal(noProject.canRun, false)
+})
+
+test('执行者发送已保存的请求标识和基准版本，不发送草稿或另存历史', async () => {
+  const calls = []
+  const data = snapshot('runner')
+  const req = draftRequest({ name: '目录', url: 'https://example.invalid/catalog' })
+  data.project.requests.push(req)
+  const c = context(login, async (path, options) => {
+    calls.push([path, options.body])
+    return { status: 200, body: 'ok' }
+  }, data)
+  c.newRequest()
+  assert.equal(c.tabs.length, 0)
+  c.open('request', req.id)
+  c.tab.draft.url = 'https://example.invalid/changed'
+  await execute(c, c.tab)
+  assert.deepEqual(calls, [['/api/projects/cloud-id/execute', { version: 5, request_id: req.id }]])
+  assert.equal(c.sent.url, req.url)
+  assert.match(layout(c), /请求代码/)
+  c.page = 'history'
+  c.replay = c.active
+  assert.doesNotMatch(layout(c), /作为新请求打开/)
+  await assert.rejects(persist(c, c.project), /不能保存/)
+  await assert.rejects(execute(c, { id: 'none', draft: req }), /仅可执行已保存/)
+  assert.equal(calls.length, 1)
+})
+
+test('旧快照补齐套件与控制项，新快照保存与冲突副本保留步骤顺序', async () => {
+  const data = snapshot()
+  delete data.project.suites
+  data.project.scenarios.push({ id: 's', name: '结算', steps: ['a', 'b'] })
+  const c = context(login, async () => { throw Object.assign(new Error('冲突'), { status: 409 }) }, data)
+  assert.deepEqual(c.project.suites, [])
+  assert.deepEqual(c.project.scenarios[0].options, [])
+  c.project.suites.push({ id: 'batch', name: '全量', scene_ids: ['s'] })
+  c.project.scenarios[0].options = [{ repeat: 2 }, { delay_ms: 1000 }]
+  const next = withRequest(c.project, draftRequest({ url: 'https://example.invalid/items' }))
+  await assert.rejects(persist(c, next), { status: 409 })
+  assert.deepEqual(c.conflict.project.suites, c.project.suites)
+  assert.deepEqual(c.conflict.project.scenarios, c.project.scenarios)
+})
+
+test('协议菜单只创建本地草稿，默认选中正文且不自动发送', () => {
+  const c = context(login, () => assert.fail('创建协议草稿不访问服务器'), snapshot())
+  for (const kind of ['mcp', 'graphql']) {
+    beginCreate(c, kind)
+    assert.equal(c.editor.tab, 'body')
+    assert.equal(c.tab.dirty, true)
+    assert.equal(c.sent, null)
+    assert.ok(layout(c).includes(`data-protocol="${kind}"`))
+  }
+  assert.equal(c.tabs.length, 2)
+  assert.deepEqual(c.project.requests, [])
+})
+
+test('全局搜索可打开场景、套件或静态数据，不搜索变量值，已有草稿保持独立', () => {
+  const data = snapshot()
+  data.project.scenarios.push({ id: 's', name: '库存用例', steps: [], data: [], folder: '门店', options: [] })
+  data.project.datasets.push({ id: 'd', name: '库存表', rows: [{ value: 'marker' }] })
+  data.project.suites.push({ id: 'all', name: '库存套件', scene_ids: ['s'] })
+  const c = context(login, null, data)
+  const results = searchProject(c.project, '库存')
+  assert.deepEqual(results.map(r => r.kind), ['scene', 'data', 'suite'])
+  assert.equal(searchProject(c.project, 'marker').length, 0)
+  for (const result of results) {
+    c.open(result.kind, result.id)
+    assert.equal(c.page, 'automation')
+    assert.equal(c.automation.id, result.id)
+    assert.match(layout(c), /class="au-body"/)
+  }
+  c.automation.tabs[0].draft.name = '修改中'
+  c.open('scene', 's')
+  assert.equal(c.automation.tabs.length, 3)
+  assert.equal(c.automation.tabs[0].draft.name, '修改中')
+  assert.equal(c.project.scenarios[0].name, '库存用例')
+})
+
+test('标签移动保持响应与编辑状态，批量关闭保留草稿和运行中的请求', () => {
+  const c = context(login, null, snapshot())
+  for (const name of ['一', '二', '三', '四', '五']) c.newRequest({ name })
+  const [one, two, three, four, five] = c.tabs
+  one.controller = new AbortController()
+  three.dirty = true
+  assert.equal(moveTab(c, two, 2), false)
+  assert.equal(moveTab(c, three, 0), true)
+  assert.equal(moveTab(c, one, c.tabs.length), true)
+  assert.deepEqual(c.tabs, [three, two, four, five, one])
+  assert.equal(c.active, five)
+  assert.equal(trimTabs(c, four, true), 1)
+  assert.deepEqual(c.tabs, [three, two, four, one])
+  assert.equal(c.active, four)
+  assert.equal(trimTabs(c, four, false), 2)
+  assert.deepEqual(c.tabs, [three, four, one])
+  assert.equal(one.controller.signal.aborted, false)
+  assert.equal(moveTab(c, five, 0), false)
+  assert.equal(trimTabs(c, five, false), 0)
 })

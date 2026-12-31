@@ -265,3 +265,23 @@ test('删除模型时保护局部 JSON 指针并清理模块映射，删除文�
   assert.deepEqual(removeResource(changed, { kind: 'document', id: 'doc' }).documents, []);
   assert.equal(changed.documents.length, 1);
 });
+
+test('GraphQL 与 MCP HTTP 创建未发送的 POST 草稿，沿用模块及所在目录', () => {
+  const ctx = workspace(), drafts = [];
+  ctx.newRequest = draft => drafts.push(draft);
+  for (const kind of ['graphql', 'mcp']) {
+    beginCreate(ctx, kind, 'mod1', '商品');
+    beginCreate({ ...ctx, readonly: true }, kind, 'mod1', '商品');
+  }
+  assert.equal(drafts.length, 2);
+  for (const draft of drafts) {
+    assert.equal(draft.method, 'POST');
+    assert.equal(draft.url, '');
+    assert.equal(draft.body_kind, 'json');
+    assert.equal(draft.module_id, 'mod1');
+    assert.equal(draft.folder, '商品');
+  }
+  assert.ok(JSON.parse(drafts[0].body).query);
+  assert.equal(JSON.parse(drafts[1].body).method, 'initialize');
+  assert.equal(ctx.project.requests.length, 2);
+});

@@ -49,6 +49,7 @@ const paths = {
   filter: 'M3 4h18v2l-7 8v5l-4 2v-7L3 6Z',
   menu: 'M3 6h18M3 12h18M3 18h18',
   api: 'M3 7h17l-4-4M21 17H4l4 4',
+  graphql: 'M12 2L21 7V17L12 22L3 17V7ZM12 2l9 15H3Zm0 20L3 7h18Z',
   bolt: 'M13 2L3 14h8l-1 8L21 9h-9Z',
   file: 'M6 2h8l5 5v13q0 2-2 2H6q-2 0-2-2V4q0-2 2-2ZM13 2v6h6M8 12h7M8 16h5',
   folder: 'M4 5h5l3 3h8q2 0 2 2v8q0 2-2 2H4q-2 0-2-2V7q0-2 2-2Z',
