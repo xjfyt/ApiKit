@@ -25,15 +25,92 @@ use tokio_util::sync::CancellationToken;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
 
+/// Add timing instrumentation only. The caller owns DNS, redirect, proxy and TLS policy.
+pub fn measured_client_builder() -> reqwest::ClientBuilder {
+    Client::builder().connector_layer(timing::ConnectLayer)
+}
+
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+    measured_client_builder()
         .dns_resolver(Arc::new(timing::SystemResolver))
-        .connector_layer(timing::ConnectLayer)
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(4)
+}
+
+/// Evaluate the same step-local assignments for callers with their own transport.
+pub fn step_variables(req: &Request, vars: &Vars) -> Result<Vars, String> {
+    prepare(req, vars)
+}
+
+/// Build a message for inspection without sending it, using a prepared variable
+/// scope. Only body types which are constructed entirely in memory are allowed.
+/// No desktop network configuration, file uploads or process credentials apply.
+pub async fn build_in_memory(
+    req: &Request,
+    vars: &Vars,
+    jar: &Jar,
+) -> Result<reqwest::Request, String> {
+    if !matches!(
+        req.body_kind.as_str(),
+        "" | "none" | "json" | "text" | "xml" | "form"
+    ) || req.form.iter().any(|r| r.file)
+    {
+        return Err("在线调试仅支持无正文、JSON、文本、XML 和普通表单，不支持文件".into());
+    }
+    let url = resolve_url(&req.url, vars)?;
+    let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|_| "请求方法无效")?;
+    // reqwest requires a client even for constructing a message. This one
+    // performs no I/O and never leaves this function.
+    static BUILDER: std::sync::LazyLock<Result<Client, reqwest::Error>> =
+        std::sync::LazyLock::new(|| {
+            Client::builder()
+                .no_proxy()
+                .tls_built_in_root_certs(false)
+                .build()
+        });
+    let builder = BUILDER.as_ref().map_err(|_| "无法初始化请求构造器")?;
+    request::build(builder, req, vars, jar, &method, &url, true).await
+}
+
+/// A display-only URL and header summary. Never include a resolved path or
+/// query from variables whose original secrecy flags may no longer be known.
+pub fn message_preview(req: &Request, msg: &reqwest::Request) -> (String, String) {
+    let url = msg.url();
+    let visible = if req.url.contains("{{") || req.url.trim_start().starts_with('/') {
+        format!("{}/••••••", url.origin().ascii_serialization())
+    } else {
+        request::visible_url(url, req)
+    };
+    let summary = request::summary(msg, req, false, &visible);
+    (visible, summary)
+}
+
+/// Receive one exchange on a caller-provided transport. The response byte
+/// limit is enforced before buffering, decoding SSE, or assembling model output.
+/// The caller sets its own deadline and decides which requests to send.
+pub async fn receive_bounded(
+    incoming: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    jar: &Jar,
+    url: &Url,
+    start: Instant,
+    byte_limit: usize,
+) -> Response {
+    let mut receiver = Receiver::new(None);
+    receiver.start = Some(start);
+    let result = timing::track(async {
+        let response = incoming.await.map_err(network_error);
+        timing::capture(&mut receiver.out.timing, response.is_ok());
+        let response = response?;
+        let head_ms = millis(start);
+        jar.update(url, response.headers());
+        read_response(&mut receiver, response, head_ms, byte_limit).await
+    })
+    .await;
+    receiver.finish(result.err())
 }
 
 /// Send a single isolated request without carrying cookies between invocations.
@@ -258,21 +335,30 @@ async fn send(
             out.timing.redirect_ms = millis(start);
             continue;
         }
-        out.status = status;
         timing::capture(&mut out.timing, true);
-        out.head_ms = head_ms;
-        out.headers = resp
-            .headers()
-            .iter()
-            .map(|(name, val)| {
-                let mut row = Row::new(name.as_str(), String::from_utf8_lossy(val.as_bytes()));
-                row.secret = store::sensitive(name.as_str());
-                row
-            })
-            .collect();
-        return receiver.read(resp).await;
+        return read_response(receiver, resp, head_ms, MAX_BYTES).await;
     }
     Err("重定向循环".into())
+}
+
+async fn read_response(
+    receiver: &mut Receiver<'_>,
+    resp: reqwest::Response,
+    head_ms: u64,
+    byte_limit: usize,
+) -> Result<(), String> {
+    receiver.out.status = resp.status().as_u16();
+    receiver.out.head_ms = head_ms;
+    receiver.out.headers = resp
+        .headers()
+        .iter()
+        .map(|(name, val)| {
+            let mut row = Row::new(name.as_str(), String::from_utf8_lossy(val.as_bytes()));
+            row.secret = store::sensitive(name.as_str());
+            row
+        })
+        .collect();
+    receiver.read(resp, byte_limit).await
 }
 
 fn decode(out: &mut Response, ct: &str) {

@@ -31,7 +31,12 @@ impl<'a> Receiver<'a> {
         }
     }
 
-    pub async fn read(&mut self, mut response: reqwest::Response) -> Result<(), String> {
+    pub async fn read(
+        &mut self,
+        mut response: reqwest::Response,
+        byte_limit: usize,
+    ) -> Result<(), String> {
+        let byte_limit = byte_limit.min(MAX_BYTES);
         self.content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -72,7 +77,7 @@ impl<'a> Receiver<'a> {
             }
             let elapsed = self.start.map_or(0, millis);
             self.out.timing.first_byte_ms.get_or_insert(elapsed);
-            let remaining = MAX_BYTES - self.out.bytes.len();
+            let remaining = byte_limit.saturating_sub(self.out.bytes.len());
             let bytes = &chunk[..chunk.len().min(remaining)];
             self.out.bytes.extend_from_slice(bytes);
             self.out.size = self.out.bytes.len();
@@ -207,7 +212,7 @@ mod tests {
             receiver.start = Some(Instant::now());
             let response = client.get(url).send().await.unwrap();
             receiver.out.status = response.status().as_u16();
-            receiver.read(response).await.unwrap();
+            receiver.read(response, MAX_BYTES).await.unwrap();
             let done = receiver.finish(None);
             server.await.unwrap();
             let live = preview.into_inner().unwrap().unwrap();
