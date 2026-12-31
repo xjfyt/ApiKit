@@ -20,6 +20,7 @@ pub enum Event {
     Progress(String, String, Arc<Mutex<Option<Received>>>),
     Response(String, String, String, Box<(Request, Vars)>, Box<Received>),
     Report(String, Report),
+    SuiteDone(String, Vec<Report>, bool),
 }
 pub struct Tab {
     pub uid: String,
@@ -162,6 +163,11 @@ pub struct Work {
     pub landing: bool,
     pub nav: usize,
     pub auto: Automation,
+    pub suites: crate::suites::Suites,
+    pub schedule: Option<crate::scheduler::Schedule>,
+    pub pending_suite: Option<crate::scheduler::Plan>,
+    pub realtime: crate::realtime::Realtime,
+    pub protocol: crate::protocol::Composer,
     pub folded: HashSet<String>,
     pub filter: String,
     pub tree_y: f32,
@@ -244,6 +250,11 @@ impl Work {
             landing: false,
             nav: 0,
             auto: Automation::default(),
+            suites: Default::default(),
+            schedule: None,
+            pending_suite: None,
+            realtime: crate::realtime::Realtime::new(rt.clone()),
+            protocol: Default::default(),
             folded: HashSet::new(),
             filter: String::new(),
             tree_y: 0.,
@@ -325,6 +336,11 @@ impl Work {
         }
     }
     pub(crate) fn restore(&mut self) {
+        self.suites = Default::default();
+        self.schedule = None;
+        self.pending_suite = None;
+        self.protocol = Default::default();
+        self.realtime.close();
         self.resources = Default::default();
         self.library = Default::default();
         self.tab_drag = Default::default();
@@ -425,6 +441,7 @@ impl Work {
     }
     pub fn show(&mut self, m: Modal, entry: impl Into<String>, extra: impl Into<String>) {
         self.dialog_y = 0.;
+        self.pending_suite = None;
         self.modal = Some(m);
         self.entry = entry.into();
         self.extra = extra.into();
@@ -434,12 +451,31 @@ impl Work {
     pub fn save_project(&mut self) -> Result<(), String> {
         if self.scene_dirty {
             automation::validate_save(&self.auto, self.p())?;
+            crate::suites::validate_save(self.p())?;
         }
+        self.check_schedule();
         store::save(&mut self.projects[self.project])?;
         self.scene_dirty = false;
         Ok(())
     }
+    pub fn special_pane(&self) -> bool {
+        self.nav == 0 && (self.protocol.open || self.realtime.open)
+    }
+    pub fn close_pane(&self) -> A {
+        if self.realtime.open {
+            A::Realtime(crate::realtime::Action::Close)
+        } else {
+            A::Protocol(crate::protocol::Action::Close)
+        }
+    }
+    fn leave_protocol(&mut self) {
+        self.protocol.open = false;
+        if self.realtime.open {
+            self.realtime.close();
+        }
+    }
     fn select_tab(&mut self, i: usize) {
+        self.leave_protocol();
         self.landing = false;
         if let Some(old) = self.tabs.get_mut(self.active) {
             old.view.pause_replay();
@@ -555,9 +591,13 @@ impl Work {
             F::Resource(k) => crate::resources::change(self, k, s),
             F::Cloud(k) => crate::cloud::change(self, k, s),
             F::Network(k) => self.network.change(*k, s),
+            F::Protocol(k) => self.protocol.edit(k, s),
+            F::Realtime(k) => self.realtime.edit(k, s),
+            F::Suites(k) => crate::suites::change(self, k, s),
             F::Auto(k) => {
                 automation::change(k, s, &mut self.auto, &mut self.projects[self.project]);
                 self.scene_dirty = true;
+                self.check_schedule();
             }
         }
     }
@@ -685,12 +725,16 @@ impl Work {
                 history.truncate(1000);
                 self.save_project()?;
             }
+            Event::SuiteDone(pid, reports, cancelled) => {
+                self.finish_suite(pid, reports, cancelled)?;
+            }
             Event::Report(pid, report) => {
-                self.running = None;
                 if pid != self.p().id {
                     return Ok(());
                 }
-                let follow = self.auto.page <= 1
+                self.running = None;
+                let follow = !self.suites.open
+                    && self.auto.page <= 1
                     && !self.scene_dirty
                     && self
                         .p()
@@ -715,17 +759,7 @@ impl Work {
         let Some(proxy) = self.proxy.clone() else {
             return Err("当前未连接桌面窗口".into());
         };
-        // The runner does not need to clone the user's potentially large history.
-        let current = self.p();
-        let project = Project {
-            id: current.id.clone(),
-            active_env: current.active_env.clone(),
-            environments: current.environments.clone(),
-            requests: current.requests.clone(),
-            scenarios: current.scenarios.clone(),
-            datasets: current.datasets.clone(),
-            ..Project::default()
-        };
+        let project = crate::scheduler::snapshot(self.p());
         let scene = project
             .scenarios
             .get(self.auto.scene)
@@ -923,12 +957,14 @@ impl Work {
                 self.jars.clear();
                 self.notice("已从本机重新载入项目")
             }
+            Modal::Run if self.pending_suite.is_some() => self.confirm_suite()?,
             Modal::Run => self.start_run()?,
         }
         self.dismiss();
         Ok(())
     }
     pub fn dismiss(&mut self) {
+        self.pending_suite = None;
         if self.modal == Some(Modal::Palette) {
             self.palette = Default::default();
         }
@@ -969,11 +1005,62 @@ impl Work {
         if matches!(action, A::PickEnv(_))
             || (matches!(action, A::Confirm) && self.modal == Some(Modal::Env))
         {
+            self.protocol.clear_session();
             for tab in &mut self.tabs {
                 tab.invalidate_preview();
             }
         }
+        if matches!(
+            action,
+            A::Scene(_) | A::Report(_) | A::NewScene | A::Auto(_)
+        ) {
+            self.suites.open = false;
+        }
         match action {
+            A::OpenProtocol(mcp) => {
+                self.dismiss();
+                self.command(A::Nav(0), anchor)?;
+                self.protocol.start(mcp);
+            }
+            A::OpenRealtime(socket_io) => {
+                self.dismiss();
+                if self.realtime.open {
+                    self.realtime
+                        .apply(crate::realtime::Action::Protocol(socket_io))?;
+                } else {
+                    self.command(A::Nav(0), anchor)?;
+                    self.realtime.start(socket_io);
+                }
+            }
+            A::Protocol(a) => crate::protocol::apply(self, a)?,
+            A::Realtime(a) => self.realtime.apply(a)?,
+            A::Send if self.special_pane() && self.realtime.open => {
+                self.realtime.apply(self.realtime.submit())?
+            }
+            A::Save if self.special_pane() && self.realtime.open => {
+                self.notice("实时调试仅在本次会话中保留")
+            }
+            A::Send | A::Save if self.special_pane() => {
+                crate::protocol::apply(self, crate::protocol::Action::Build)?
+            }
+            A::OpenSuites => {
+                if self.nav != 1 {
+                    self.command(A::Nav(1), anchor)?;
+                }
+                crate::suites::open(self);
+                if let Some(timer) = &self.schedule
+                    && let Some(index) = self.p().suites.iter().position(|s| s.id == timer.suite_id)
+                {
+                    self.suites.selected = index;
+                }
+            }
+            A::Suites(a) => crate::suites::apply(self, a)?,
+            A::RunSuite(i) => self.review_suite(i, None)?,
+            A::ScheduleSuite(_, 0) => {
+                self.schedule = None;
+                self.notice("已关闭本机定时任务");
+            }
+            A::ScheduleSuite(i, minutes) => self.review_suite(i, Some(minutes))?,
             A::Cloud(a) => crate::cloud::apply(self, a)?,
             A::Resource(crate::resources::Action::SchemaMenu) => {
                 crate::resources::schema_menu(self, anchor)?
@@ -1012,6 +1099,7 @@ impl Work {
                 if self.nav == 1 && self.scene_dirty {
                     self.save_project()?
                 }
+                self.leave_protocol();
                 self.nav = n;
                 if n == 3 {
                     self.settings_page = 0;
@@ -1128,6 +1216,10 @@ impl Work {
                     self.notice("已复制")
                 }
             }
+            A::Auto(automation::Action::ChooseVariable(i)) => {
+                let menu = automation::variable_menu(self.p(), &self.auto, i)?;
+                return self.command(menu, anchor);
+            }
             A::Auto(automation::Action::Choose(single)) => {
                 let menu = automation::request_menu(self.p(), single);
                 return self.command(menu, anchor);
@@ -1144,6 +1236,9 @@ impl Work {
                 let modified = automation::modifies(&a);
                 automation::apply(a, &mut self.auto, &mut self.projects[self.project])?;
                 self.scene_dirty |= modified;
+                if modified {
+                    self.check_schedule();
+                }
                 if reveal {
                     automation::reveal(self)
                 }
@@ -1152,12 +1247,21 @@ impl Work {
                 self.banner.clear();
                 environment::apply(a, &mut self.env, &mut self.temp)?;
             }
-            A::Network(a) => crate::network::apply(self, a)?,
+            A::Network(a) => {
+                crate::network::apply(self, a)?;
+                self.check_schedule();
+            }
             A::Run => {
                 if let Some(token) = &self.running {
                     token.cancel();
                     self.notice("已请求停止");
                     return Ok(());
+                }
+                if self.nav == 1 && self.suites.open {
+                    if !self.suites.can_run() {
+                        return Ok(());
+                    }
+                    return self.review_suite(self.suites.selected, None);
                 }
                 automation::validate(&self.auto, self.p())?;
                 if self.scene_dirty {
@@ -1169,8 +1273,10 @@ impl Work {
                     return Err("请先添加步骤".into());
                 }
                 let hosts = automation::destinations(p, scene)?;
+                let calls = runner::planned_steps(p, scene)?;
+                let wait = runner::planned_wait_ms(p, scene)?;
                 let label = format!(
-                    "{}   ·   {} 个步骤 × {} 行数据",
+                    "{}   ·   {} 个步骤 × {} 行数据   ·   最多 {calls} 次请求",
                     scene.name,
                     scene.steps.len(),
                     runner::scenario_data(p, scene)?.len().max(1)
@@ -1178,7 +1284,11 @@ impl Work {
                 self.show(
                     Modal::Run,
                     label,
-                    hosts.into_iter().collect::<Vec<_>>().join("，"),
+                    format!(
+                        "{}\n\n预设等待共 {} ms，条件不满足时跳过对应步骤。",
+                        hosts.into_iter().collect::<Vec<_>>().join("，"),
+                        wait
+                    ),
                 )
             }
             A::Scene(i) => {

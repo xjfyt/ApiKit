@@ -403,6 +403,14 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
         Modal::Bulk(_) => (630., 472., "批量编辑", "list", "应用"),
         Modal::Model => (700., 558., "数据模型", "braces", "完成"),
         Modal::Import => (618., 500., "导入项目", "download", "确认导入"),
+        Modal::Run
+            if w.pending_suite
+                .as_ref()
+                .is_some_and(|p| p.minutes.is_some()) =>
+        {
+            (582., 412., "开启本机定时任务", "clock", "开启定时")
+        }
+        Modal::Run if w.pending_suite.is_some() => (582., 412., "运行测试套件", "play", "开始运行"),
         Modal::Run => (555., 375., "运行场景用例", "play", "开始运行"),
         Modal::Reload => (456., 240., "重新载入项目", "refresh", "重新载入"),
         Modal::Close(_) => (456., 240., "放弃未保存的修改？", "alert", "放弃修改"),
@@ -562,6 +570,13 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     } else {
         let note = match modal {
             Modal::Curl => "只解析命令文本，不执行终端命令。",
+            Modal::Run
+                if w.pending_suite
+                    .as_ref()
+                    .is_some_and(|p| p.minutes.is_some()) =>
+            {
+                "定时任务会重复发送真实请求，请核对写入操作。"
+            }
             Modal::Run => "请核对目标，写入操作会影响实际数据。",
             Modal::Import => "私密值和本地附件需要重新绑定。",
             Modal::Project => "项目保存在本机。",

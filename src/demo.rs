@@ -102,7 +102,11 @@ const SHOP_GUIDE: &str = r"# 商店接入指南
 | A17 | 2 | 3980 |
 | B12 | 3 | 7770 |
 
-切换到「测试数据」可绑定「商品报价样本」，一次运行两组数据。";
+切换到「测试数据」可绑定「商品报价样本」，一次运行两组数据。
+
+## 测试套件
+
+打开「自动化测试 → 测试套件 → 商店回归」，按顺序运行报价校验和单价复查。单价复查会遍历两种商品，只有数量为 3 的一行才重复查询单价。报告中可核对条件跳过和每次请求。";
 
 /// Initial data only. On subsequent launches, update the existing baseUrl in
 /// the bundled environment rather than rebuilding the user's project.
@@ -209,6 +213,27 @@ pub fn project(base: &str) -> Project {
         ])],
         ..Default::default()
     };
+    let recheck = Scenario {
+        id: id(),
+        name: "单价复查".into(),
+        steps: vec![list.id.clone(), price.id.clone()],
+        options: vec![
+            apikit_core::StepOptions::default(),
+            apikit_core::StepOptions {
+                op: "eq".into(),
+                variable: "qty".into(),
+                expected: "3".into(),
+                repeat: 2,
+                delay_ms: 100,
+                ..Default::default()
+            },
+        ],
+        data: vec![
+            Vars::from([("sku".into(), "A17".into()), ("qty".into(), "2".into())]),
+            Vars::from([("sku".into(), "B12".into()), ("qty".into(), "3".into())]),
+        ],
+        ..Default::default()
+    };
     let env = Environment {
         id: DEMO_ENV_ID.into(),
         name: "本地测试".into(),
@@ -262,7 +287,13 @@ pub fn project(base: &str) -> Project {
         requests: vec![detail, list, inventory, create, order, delete, price, quote],
         active_env: env.id.clone(),
         environments: vec![env],
-        scenarios: vec![scenario],
+        suites: vec![apikit_core::Suite {
+            id: id(),
+            name: "商店回归".into(),
+            scene_ids: vec![scenario.id.clone(), recheck.id.clone()],
+            stop_on_fail: true,
+        }],
+        scenarios: vec![scenario, recheck],
         ..Project::default()
     };
     add_model_examples(&mut project);
