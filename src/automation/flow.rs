@@ -1,7 +1,7 @@
 //! A rule belongs to a step occurrence, not to the underlying request. An
 //! interface may appear more than once in a scenario with different rules.
 use super::*;
-use apikit_core::StepOptions;
+use apikit_core::{StepCondition, StepOptions};
 use std::collections::BTreeMap;
 
 pub(super) const OPERATORS: [(&str, &str); 6] = [
@@ -17,8 +17,103 @@ pub(super) const OPERATORS: [(&str, &str); 6] = [
 pub enum StepField {
     Variable,
     Expected,
+    ClauseVariable(usize, usize),
+    ClauseExpected(usize, usize),
     Repeat,
     Delay,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GroupAction {
+    Start,
+    Flatten,
+    AddGroup,
+    AddClause(usize),
+    Remove(usize, usize),
+    Operator(usize, usize, &'static str),
+    Pick(usize, usize, String),
+}
+
+fn blank() -> StepCondition {
+    StepCondition {
+        op: "eq".into(),
+        ..Default::default()
+    }
+}
+
+const STALE: &str = "条件已发生变化，请重新选择";
+
+fn clause(opt: &mut StepOptions, group: usize, row: usize) -> Option<&mut StepCondition> {
+    if opt.op != "groups" {
+        return None;
+    }
+    opt.groups.get_mut(group)?.get_mut(row)
+}
+
+/// Converting a simple condition keeps both sides and the operator intact.
+/// No multi-clause expression can silently become a single comparison.
+fn edit_groups(opt: &mut StepOptions, action: GroupAction) -> Result<(), String> {
+    use GroupAction::*;
+    if action == Start && opt.op != "groups" {
+        let first = if opt.op.is_empty() {
+            opt.variable.clear();
+            opt.expected.clear();
+            blank()
+        } else {
+            StepCondition {
+                op: std::mem::take(&mut opt.op),
+                variable: std::mem::take(&mut opt.variable),
+                expected: std::mem::take(&mut opt.expected),
+            }
+        };
+        opt.op = "groups".into();
+        opt.groups = vec![vec![first]];
+        return Ok(());
+    }
+    if opt.op != "groups" {
+        return Err(STALE.into());
+    }
+    match action {
+        Flatten if opt.groups.len() == 1 && opt.groups[0].len() == 1 => {
+            let first = opt.groups.pop().unwrap().pop().unwrap();
+            opt.op = first.op;
+            opt.variable = first.variable;
+            opt.expected = first.expected;
+        }
+        AddGroup => {
+            if opt.groups.len() >= 8 {
+                return Err("每步最多 8 组条件".into());
+            }
+            opt.groups.push(vec![blank()]);
+        }
+        AddClause(g) => {
+            let group = opt.groups.get_mut(g).ok_or(STALE)?;
+            if group.len() >= 8 {
+                return Err("每组最多 8 条条件".into());
+            }
+            group.push(blank());
+        }
+        Remove(g, k) => {
+            clause(opt, g, k).ok_or(STALE)?;
+            opt.groups[g].remove(k);
+            if opt.groups[g].is_empty() {
+                opt.groups.remove(g);
+            }
+            if opt.groups.is_empty() {
+                opt.op.clear();
+            }
+        }
+        Operator(g, k, op) if !op.is_empty() && OPERATORS.iter().any(|(key, _)| *key == op) => {
+            let item = clause(opt, g, k).ok_or(STALE)?;
+            item.op = op.into();
+            if !compare(op) {
+                item.expected.clear();
+            }
+        }
+        Pick(g, k, key) => clause(opt, g, k).ok_or(STALE)?.variable = key,
+        _ => return Err(STALE.into()),
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -26,6 +121,7 @@ pub(super) struct Editor {
     pub opened: Option<usize>,
     pub folding: Option<usize>,
     pub reveal: bool,
+    pub reveal_clause: Option<(usize, usize)>,
     // A half-entered value never replaces the last valid number. Unlike input
     // focus, invalid drafts survive a page or scenario change until repaired.
     errors: HashMap<String, BTreeMap<usize, Invalid>>,
@@ -63,6 +159,35 @@ fn write(scene: &mut Scenario, i: usize) -> &mut StepOptions {
 /// Build suggestions only when the picker opens. Never copy values into the
 /// menu or its actions. The most local source wins when a key appears twice.
 pub fn variable_menu(p: &Project, auto: &Automation, index: usize) -> Result<A, String> {
+    pick_menu(p, auto, index, |key| Action::PickVariable(index, key))
+}
+
+pub fn clause_menu(
+    p: &Project,
+    auto: &Automation,
+    index: usize,
+    group: usize,
+    row: usize,
+) -> Result<A, String> {
+    let step = p
+        .scenarios
+        .get(auto.scene)
+        .and_then(|s| s.options.get(index))
+        .ok_or(STALE)?;
+    if step.op != "groups" || step.groups.get(group).and_then(|v| v.get(row)).is_none() {
+        return Err(STALE.into());
+    }
+    pick_menu(p, auto, index, |key| {
+        Action::Group(index, GroupAction::Pick(group, row, key))
+    })
+}
+
+fn pick_menu(
+    p: &Project,
+    auto: &Automation,
+    index: usize,
+    choose: impl Fn(String) -> Action,
+) -> Result<A, String> {
     let scene = p.scenarios.get(auto.scene).ok_or("请选择场景")?;
     if auto.page != 0
         || auto.flow.opened != Some(index)
@@ -85,7 +210,7 @@ pub fn variable_menu(p: &Project, auto: &Automation, index: usize) -> Result<A, 
             names.insert(key.to_owned());
             choices.push((
                 format!("{key}    ·    {source}"),
-                view(Action::PickVariable(index, key.to_owned())),
+                view(choose(key.to_owned())),
             ));
         }
     };
@@ -124,6 +249,7 @@ impl Editor {
         self.opened = None;
         self.folding = None;
         self.reveal = false;
+        self.reveal_clause = None;
     }
 
     pub fn invalid(&self, scene: &Scenario, i: usize) -> Option<&Invalid> {
@@ -135,7 +261,7 @@ impl Editor {
             return Some(error.into());
         }
         let opt = scene.options.get(i)?;
-        if !opt.disabled && compare(&opt.op) && opt.expected.contains(apikit_core::store::PRIVATE) {
+        if !opt.disabled && opt.needs_private_value() {
             return Some("条件值已脱敏，请重新填写".into());
         }
         runner::validate_step(opt).err()
@@ -167,9 +293,21 @@ impl Editor {
         let id = scene.id.clone();
         let opt = write(scene, i);
         match field {
-            StepField::Variable if !opt.op.is_empty() => opt.variable = value,
+            StepField::Variable if !opt.op.is_empty() && opt.op != "groups" => opt.variable = value,
             StepField::Expected if compare(&opt.op) => opt.expected = value,
             StepField::Variable | StepField::Expected => {}
+            StepField::ClauseVariable(g, k) => {
+                if let Some(item) = clause(opt, g, k) {
+                    item.variable = value;
+                }
+            }
+            StepField::ClauseExpected(g, k) => {
+                if let Some(item) = clause(opt, g, k)
+                    && compare(&item.op)
+                {
+                    item.expected = value;
+                }
+            }
             StepField::Repeat | StepField::Delay => {
                 let steps = self.errors.entry(id).or_default();
                 let invalid = steps.entry(i).or_default();
@@ -202,6 +340,7 @@ impl Editor {
         self.opened = self.opened.and_then(&next);
         self.folding = None;
         self.reveal = self.opened.is_some();
+        self.reveal_clause = None;
         if let Some(entries) = self.errors.get_mut(&scene.id) {
             *entries = std::mem::take(entries)
                 .into_iter()
@@ -210,18 +349,22 @@ impl Editor {
         }
     }
 
-    fn swap(&mut self, scene: &mut Scenario, from: usize, to: usize) {
-        scene.steps.swap(from, to);
+    fn reorder(&mut self, scene: &mut Scenario, from: usize, to: usize) {
+        let step = scene.steps.remove(from);
+        scene.steps.insert(to, step);
         // Older projects and the default rule at the tail omit options.
         if from.min(to) < scene.options.len() {
             write(scene, from.max(to));
-            scene.options.swap(from, to);
+            let options = scene.options.remove(from);
+            scene.options.insert(to, options);
         }
         self.remap(scene, |i| {
             Some(if i == from {
                 to
-            } else if i == to {
-                from
+            } else if from < i && i <= to {
+                i - 1
+            } else if to <= i && i < from {
+                i + 1
             } else {
                 i
             })
@@ -233,6 +376,7 @@ impl Editor {
         let n = scene.steps.len();
         match action {
             EditStep(i) if i < n => {
+                self.reveal_clause = None;
                 self.folding = self.opened.filter(|k| *k == i);
                 self.opened = (self.opened != Some(i)).then_some(i);
                 self.reveal = self.opened.is_some();
@@ -246,12 +390,29 @@ impl Editor {
                     return Err("不支持的执行条件".into());
                 }
                 let opt = write(scene, i);
+                if opt.op == "groups" {
+                    return Err(STALE.into());
+                }
                 opt.op = op.into();
                 if op.is_empty() {
                     opt.variable.clear();
                 }
                 if !compare(op) {
                     opt.expected.clear();
+                }
+            }
+            Group(i, edit) if i < n && self.opened == Some(i) => {
+                let opt = write(scene, i);
+                let next = match &edit {
+                    GroupAction::AddClause(g) => Some((*g, opt.groups.get(*g).ok_or(STALE)?.len())),
+                    GroupAction::AddGroup => Some((opt.groups.len(), 0)),
+                    _ => None,
+                };
+                let reveal = edit == GroupAction::Start || next.is_some();
+                edit_groups(opt, edit)?;
+                if reveal {
+                    self.reveal = true;
+                    self.reveal_clause = next;
                 }
             }
             PickVariable(i, key) if i < n && self.opened == Some(i) => {
@@ -276,8 +437,9 @@ impl Editor {
                     (k != i).then_some(k.saturating_sub(usize::from(k > i)))
                 });
             }
-            Up(i) if i > 0 && i < n => self.swap(scene, i, i - 1),
-            Down(i) if i < n.saturating_sub(1) => self.swap(scene, i, i + 1),
+            Up(i) if i > 0 && i < n => self.reorder(scene, i, i - 1),
+            Down(i) if i < n.saturating_sub(1) => self.reorder(scene, i, i + 1),
+            MoveStep(from, to) if from < n && to < n => self.reorder(scene, from, to),
             _ => return Err("步骤已发生变化，请重新选择".into()),
         }
         Ok(())

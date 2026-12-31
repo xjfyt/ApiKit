@@ -2,9 +2,13 @@
 use super::*;
 use apikit_core::StepOptions;
 
-pub(super) const HEIGHT: f32 = 126.;
+pub(super) const BASE: f32 = 126.;
 
-fn input(ui: &mut Ui, b: Rect, field: Field, value: &str, hint: &str, invalid: bool) {
+pub(super) fn height(opt: Option<&StepOptions>) -> f32 {
+    BASE + opt.map_or(0., groups::height)
+}
+
+pub(super) fn input(ui: &mut Ui, b: Rect, field: Field, value: &str, hint: &str, invalid: bool) {
     ui.fill(b, WHITE.alpha(0.9), 8.);
     ui.border(b, if invalid { RED.alpha(0.75) } else { LINE }, 8.);
     ui.input(b, F::Auto(field), value, hint, false, false);
@@ -12,6 +16,13 @@ fn input(ui: &mut Ui, b: Rect, field: Field, value: &str, hint: &str, invalid: b
 
 fn condition(ui: &mut Ui, b: Rect, i: usize, opt: &StepOptions) {
     ui.text(r(b.x, b.y, 60., b.h), "执行条件", 12.8, MUTED, false);
+    if opt.op == "groups" {
+        groups::draw(ui, b, i, opt);
+        return;
+    }
+    let more = r(b.right() - 87., b.y, 87., b.h);
+    groups::mode(ui, more, "条件组", i, GroupAction::Start);
+    let b = r(b.x, b.y, b.w - 96., b.h);
     let menu = r(b.x + 72., b.y, 110., b.h);
     ui.fill(menu, if ui.hover(menu) { PALE } else { WHITE }, 8.);
     ui.border(menu, LINE, 8.);
@@ -96,7 +107,7 @@ pub(super) fn panel(
     let w = b.w - 32.;
     ui.line(x, b.y, w);
     condition(ui, r(x, y, w, 32.), i, opt);
-    let second = y + 42.;
+    let second = y + 42. + groups::height(opt);
     let repeat = invalid.and_then(|v| v.repeat.as_deref());
     let delay = invalid.and_then(|v| v.delay.as_deref());
     ui.text(r(x, second, 60., 32.), "执行次数", 12.8, MUTED, false);
@@ -145,7 +156,15 @@ pub(super) fn panel(
         ui.io.hint = "清除执行条件和等待时间，恢复为执行一次".into();
     }
     ui.center(reset, "恢复默认", 12.7, ACCENT, true);
-    ui.hit(reset, view(Action::ResetStep(i)));
+    let reset_action = view(Action::ResetStep(i));
+    if opt.op == "groups" {
+        ui.hit(
+            reset,
+            A::Select(vec![("移除全部条件并恢复默认".into(), reset_action)]),
+        );
+    } else {
+        ui.hit(reset, reset_action);
+    }
     let (note, color) = if let Some(msg) = error {
         (msg, RED)
     } else if opt.disabled {
@@ -171,7 +190,9 @@ pub(super) fn disclosure(
     error: Option<&str>,
 ) -> Rect {
     let mut parts = Vec::new();
-    if !opt.op.is_empty() {
+    if opt.op == "groups" {
+        parts.push(format!("{} 组", opt.groups.len()));
+    } else if !opt.op.is_empty() {
         parts.push("条件".to_owned());
     }
     if opt.repeat > 1 {

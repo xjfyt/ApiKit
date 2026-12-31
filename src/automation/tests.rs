@@ -476,4 +476,202 @@ fn variable_picker_only_lists_names_available_before_the_current_step() {
     assert_eq!(p.scenarios[0].options[1].variable, "itemId");
     apply(Action::ToggleStep(0), &mut a, &mut p).unwrap();
     assert!(!format!("{:?}", variable_menu(&p, &a, 1).unwrap()).contains("itemId"));
+    apply(Action::Group(1, GroupAction::Start), &mut a, &mut p).unwrap();
+    let text = format!("{:?}", clause_menu(&p, &a, 1, 0, 0).unwrap());
+    assert!(text.contains("sku") && text.contains("base"));
+    assert!(!text.contains("PRIVATE") && !text.contains("itemId") && !text.contains("notYet"));
+}
+
+#[test]
+fn grouped_rules_keep_original_comparison_and_follow_the_step_occurrence() {
+    use GroupAction::*;
+    let (mut a, mut p) = fixture();
+    let edit = |action| Action::Group(0, action);
+    for action in [
+        Action::Append(1),
+        Action::Append(0),
+        Action::EditStep(0),
+        Action::StepCondition(0, "contains"),
+    ] {
+        apply(action, &mut a, &mut p).unwrap();
+    }
+    for (field, text) in [
+        (StepField::Variable, "sku"),
+        (StepField::Expected, "A17"),
+        (StepField::Delay, "125"),
+    ] {
+        change(&Field::Step(0, field), text.into(), &mut a, &mut p);
+    }
+    let original = p.scenarios[0].options[0].clone();
+    apply(edit(Start), &mut a, &mut p).unwrap();
+    let rule = &p.scenarios[0].options[0];
+    assert!(rule.variable.is_empty() && rule.expected.is_empty());
+    assert_eq!(rule.groups[0][0].expected, "A17");
+    apply(edit(AddClause(0)), &mut a, &mut p).unwrap();
+    assert!(validate_save(&a, &p).is_err());
+    assert!(apply(edit(Flatten), &mut a, &mut p).is_err());
+    assert!(apply(Action::StepCondition(0, ""), &mut a, &mut p).is_err());
+    for action in [
+        Operator(0, 1, "exists"),
+        Pick(0, 1, "itemId".into()),
+        AddGroup,
+        Pick(1, 0, "qty".into()),
+    ] {
+        apply(edit(action), &mut a, &mut p).unwrap();
+    }
+    change(
+        &Field::Step(0, StepField::ClauseExpected(0, 1)),
+        "ignored".into(),
+        &mut a,
+        &mut p,
+    );
+    change(
+        &Field::Step(0, StepField::ClauseExpected(1, 0)),
+        "3".into(),
+        &mut a,
+        &mut p,
+    );
+    assert!(validate_save(&a, &p).is_ok());
+    change(
+        &Field::Step(0, StepField::Repeat),
+        "12x".into(),
+        &mut a,
+        &mut p,
+    );
+    apply(Action::MoveStep(0, 2), &mut a, &mut p).unwrap();
+    assert_eq!(a.flow.opened, Some(2));
+    let moved = &p.scenarios[0].options[2];
+    assert!(moved.groups[0][1].expected.is_empty());
+    assert_eq!(moved.groups[1][0].expected, "3");
+    assert_eq!(
+        a.flow
+            .invalid(&p.scenarios[0], 2)
+            .unwrap()
+            .repeat
+            .as_deref(),
+        Some("12x")
+    );
+    assert!(validate_save(&a, &p).is_err());
+    apply(Action::MoveStep(2, 0), &mut a, &mut p).unwrap();
+    change(
+        &Field::Step(0, StepField::Repeat),
+        "1".into(),
+        &mut a,
+        &mut p,
+    );
+    for action in [Remove(0, 1), Remove(1, 0), Flatten] {
+        apply(edit(action), &mut a, &mut p).unwrap();
+    }
+    assert_eq!(p.scenarios[0].options[0].variable, original.variable);
+    assert_eq!(p.scenarios[0].options[0].expected, original.expected);
+    assert_eq!(p.scenarios[0].options[0].op, original.op);
+    assert_eq!(p.scenarios[0].options[0].delay_ms, 125);
+    assert!(p.scenarios[0].options[0].groups.is_empty());
+    assert!(validate_save(&a, &p).is_ok());
+}
+
+#[test]
+fn group_editor_guards_bounds_and_stale_edits() {
+    use GroupAction::*;
+    let (mut a, mut p) = fixture();
+    apply(Action::EditStep(0), &mut a, &mut p).unwrap();
+    let mut edit = |action| apply(Action::Group(0, action), &mut a, &mut p);
+    assert!(edit(AddGroup).is_err());
+    edit(Start).unwrap();
+    edit(Remove(0, 0)).unwrap();
+    assert!(edit(Remove(0, 0)).is_err());
+    edit(Start).unwrap();
+    for _ in 1..8 {
+        edit(AddGroup).unwrap();
+        edit(AddClause(0)).unwrap();
+    }
+    for bad in [
+        AddGroup,
+        AddClause(0),
+        AddClause(8),
+        Remove(0, 8),
+        Operator(0, 0, ""),
+        Operator(0, 0, "groups"),
+        Flatten,
+        Start,
+    ] {
+        assert!(edit(bad).is_err());
+    }
+    assert_eq!(p.scenarios[0].options[0].groups.len(), 8);
+    assert_eq!(p.scenarios[0].options[0].groups[0].len(), 8);
+    assert!(clause_menu(&p, &a, 0, 0, 8).is_err());
+    apply(Action::ResetStep(0), &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[0].options[0], Default::default());
+}
+
+#[test]
+fn grouped_rule_inputs_and_variable_picker_remain_reachable_at_minimum_size() {
+    use crate::tests::{fixture as desktop, snap};
+    use GroupAction::*;
+    use folio_render::Renderer;
+    let (_rt, mut app) = desktop();
+    app.work.motion = false;
+    app.act(A::Nav(1));
+    app.act(A::Scene(0));
+    app.act(view(Action::EditStep(1)));
+    let edit = |action| view(Action::Group(1, action));
+    for action in [
+        Start,
+        AddClause(0),
+        Operator(0, 1, "exists"),
+        Pick(0, 1, "itemId".into()),
+        AddGroup,
+        Pick(1, 0, "qty".into()),
+    ] {
+        app.act(edit(action));
+    }
+    let field = |kind| F::Auto(Field::Step(1, kind));
+    for (kind, text) in [
+        (StepField::ClauseVariable(0, 0), "sku"),
+        (StepField::ClauseExpected(0, 0), "A17"),
+        (StepField::ClauseExpected(1, 0), "3"),
+    ] {
+        app.work.change(&field(kind), text.into());
+    }
+    let mut renderer = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    app.act(A::Theme(crate::theme::Mode::Light));
+    snap(&mut renderer, &mut app, "automation-groups");
+    let picker = view(Action::ChooseClause(1, 1, 0));
+    let anchor = app.io.hits.rect_of(&picker).unwrap();
+    let pos = |kind| app.io.hits.rect_of(&A::Focus(field(kind))).unwrap();
+    let key = pos(StepField::ClauseVariable(1, 0));
+    let value = pos(StepField::ClauseExpected(1, 0));
+    assert!(key.right() < anchor.x && anchor.right() < value.x);
+    assert!(pos(StepField::ClauseVariable(0, 1)).bottom() < key.y);
+    assert_eq!(pos(StepField::ClauseVariable(0, 1)).w, key.w);
+    app.dispatch(picker, anchor);
+    snap(&mut renderer, &mut app, "automation-group-keys");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&edit(Pick(1, 0, "itemId".into())))
+            .is_some()
+    );
+    app.act(A::Dismiss);
+    let mut narrow = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.act(A::Theme(crate::theme::Mode::Dark));
+    app.act(edit(AddClause(1)));
+    snap(&mut narrow, &mut app, "automation-groups-dark");
+    let last = A::Focus(field(StepField::ClauseVariable(1, 1)));
+    assert!(app.io.hits.rect_of(&last).unwrap().h >= 30.);
+    for _ in 2..8 {
+        app.act(edit(AddGroup));
+    }
+    snap(&mut narrow, &mut app, "automation-groups-reveal");
+    let end = A::Focus(field(StepField::ClauseVariable(7, 0)));
+    assert!(app.io.hits.rect_of(&end).unwrap().h >= 30.);
+    app.work.auto.offset = f32::MAX;
+    snap(&mut narrow, &mut app, "automation-groups-bottom");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Focus(field(StepField::Delay)))
+            .is_some()
+    );
+    assert!(app.io.hits.rect_of(&last).is_none());
 }

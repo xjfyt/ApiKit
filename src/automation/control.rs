@@ -321,6 +321,9 @@ pub fn apply(action: Action, auto: &mut Automation, p: &mut Project) -> Result<(
             }
         }
         Inspect(i) => auto.selected = (auto.selected != Some(i)).then_some(i),
+        TrendFailures => auto.trend_failures = !auto.trend_failures,
+        TrendReport(id) => report::select_related(auto, p, &id)?,
+        DragStep(_) => {}
         OnlyFailed => {
             auto.only_failed = !auto.only_failed;
             auto.selected = None;

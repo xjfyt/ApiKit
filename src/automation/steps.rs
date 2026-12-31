@@ -4,9 +4,10 @@ use super::*;
 use apikit_core::Request;
 
 mod card;
+mod groups;
 mod rules;
 
-const ROW: f32 = 82.;
+pub(super) const ROW: f32 = 82.;
 
 pub(super) fn selector(p: &Project, single: bool) -> A {
     let modules: HashMap<_, _> = p.modules.iter().map(|m| (&m.id, &m.name)).collect();
@@ -254,7 +255,7 @@ pub(super) fn draw(
     }
     let editor = &mut auto.flow;
     let open = editor.opened.filter(|&i| i < n);
-    let target = if open.is_some() { rules::HEIGHT } else { 0. };
+    let target = open.map_or(0., |i| rules::height(scene.options.get(i)));
     let slide = ui.slide("step-panel", r(0., 0., 0., target)).h;
     if slide == 0. {
         editor.folding = None;
@@ -265,14 +266,37 @@ pub(super) fn draw(
         && let Some(i) = open
     {
         let top = i as f32 * ROW;
-        let lower = (top + ROW + extra - area.h).max(0.).min(top);
-        auto.offset = auto.offset.clamp(lower, top);
+        let focus = editor.reveal_clause.and_then(|(g, k)| {
+            let opt = scene.options.get(i)?;
+            let header = groups::bottom(opt, g, k)?;
+            Some(top + ROW + extra.min(header))
+        });
+        let lower = if let Some(bottom) = focus {
+            (bottom + 8. - area.h).max(0.)
+        } else {
+            (top + ROW + extra - area.h).max(0.).min(top)
+        };
+        auto.offset = auto.offset.clamp(lower, top.max(lower));
         editor.reveal = extra < target;
+        if !editor.reveal {
+            editor.reveal_clause = None;
+        }
     }
     let h = n as f32 * ROW + extra + 44.;
     auto.offset = auto.offset.clamp(0., (h - area.h).max(0.));
     let prev = ui.clip;
     ui.clip = prev.intersect(area);
+    auto.drag.layout(
+        ui,
+        drag::Layout {
+            area: ui.clip,
+            count: n,
+            expanded,
+            extra,
+            max_offset: (h - area.h).max(0.),
+        },
+        &mut auto.offset,
+    );
     let start = ((auto.offset - extra).max(0.) / ROW).floor() as usize;
     let end = (((auto.offset + area.h) / ROW).ceil() as usize).min(n);
     for i in start..end {
@@ -286,16 +310,29 @@ pub(super) fn draw(
             .iter()
             .enumerate()
             .find(|(_, r)| r.id == scene.steps[i]);
-        card::draw(ui, r(x, top, area.w - 9., height), i, scene, editor, req);
+        card::draw(
+            ui,
+            r(x, top, area.w - 9., height),
+            i,
+            scene,
+            editor,
+            req,
+            !running && n > 1,
+        );
     }
     let hint_y = area.y + n as f32 * ROW + extra - auto.offset + 8.;
     ui.text(
         r(x + 46., hint_y, area.w - 55., 27.),
-        "点击接口名称编辑原接口。执行规则仅对当前步骤生效。",
+        if !running && n > 1 {
+            "拖动序号调整步骤顺序，点击接口名称编辑原接口。"
+        } else {
+            "点击接口名称编辑原接口。执行规则仅对当前步骤生效。"
+        },
         12.2,
         SOFT,
         false,
     );
+    auto.drag.paint(ui, auto.offset);
     ui.clip = prev;
     ui.scrollbar(r(area.x, area.y, area.w + 6., area.h), h, auto.offset);
 }

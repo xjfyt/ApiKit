@@ -1,7 +1,15 @@
 use super::*;
 use apikit_core::StepOptions;
 
-fn sequence(ui: &mut Ui, b: Rect, i: usize, count: usize, color: Color, opened: bool) {
+fn sequence(
+    ui: &mut Ui,
+    b: Rect,
+    i: usize,
+    count: usize,
+    color: Color,
+    opened: bool,
+    draggable: bool,
+) {
     let x = b.x + 17.;
     let mid = b.y + ROW * 0.5;
     if i > 0 {
@@ -24,6 +32,24 @@ fn sequence(ui: &mut Ui, b: Rect, i: usize, count: usize, color: Color, opened: 
         );
     }
     let node = r(x - 14., mid - 14., 28., 28.);
+    if draggable {
+        let grip = node.inset(-3., -6.);
+        ui.hit(grip, view(Action::DragStep(i)));
+        if ui.hover(grip) {
+            ui.io.hint = "拖动调整步骤顺序".into();
+            ui.fill(node.inset(-1., -1.), ACCENT, 15.);
+            for dx in [-3., 3.] {
+                for dy in [-5., 0., 5.] {
+                    ui.fill(
+                        r(x + dx - 1.5, mid + dy - 1.5, 3., 3.),
+                        Color::hex(0xfefeff),
+                        1.5,
+                    );
+                }
+            }
+            return;
+        }
+    }
     ui.fill(node, if opened { color } else { color.alpha(0.10) }, 14.);
     ui.border(node, color.alpha(0.15), 14.);
     ui.center(
@@ -106,6 +132,7 @@ pub(super) fn draw(
     scene: &Scenario,
     editor: &flow::Editor,
     req: Option<(usize, &Request)>,
+    draggable: bool,
 ) {
     let default = StepOptions::default();
     let opt = scene.options.get(i).unwrap_or(&default);
@@ -118,7 +145,7 @@ pub(super) fn draw(
     } else {
         ACCENT
     };
-    sequence(ui, b, i, scene.steps.len(), c, opened);
+    sequence(ui, b, i, scene.steps.len(), c, opened, draggable);
     let height = if opened { b.h } else { ROW };
     let card = r(b.x + 45., b.y + 5., b.w - 47., height - 10.);
     let hover = ui.hover(card);
@@ -197,7 +224,7 @@ pub(super) fn draw(
         let panel = r(card.x, card.y + ROW - 10., card.w, b.h - ROW);
         let clip = panel.intersect(ui.clip);
         if clip.h > 0. {
-            ui.layer(clip, panel.h / rules::HEIGHT, |ui| {
+            ui.layer(clip, (panel.h / rules::BASE).min(1.), |ui| {
                 rules::panel(
                     ui,
                     panel,

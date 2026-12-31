@@ -2,6 +2,7 @@
 //! that these controls edit. Invalid drafts never replace a valid data table.
 mod control;
 mod data;
+mod drag;
 mod flow;
 mod grid;
 mod report;
@@ -12,7 +13,8 @@ use crate::ui::*;
 use apikit_core::{Dataset, Project, Scenario, Vars, runner};
 use control::associated_scene;
 pub use control::{apply, change, validate, validate_save};
-pub use flow::{StepField, variable_menu};
+pub use drag::{moved, press, release};
+pub use flow::{GroupAction, StepField, clause_menu, variable_menu};
 pub use runner::destinations;
 use std::collections::{HashMap, HashSet};
 pub use tree::{reveal, sidebar};
@@ -31,10 +33,12 @@ pub struct Automation {
     // Keep the literal CSV or JSON while editing. The persisted form is the
     // parsed table, so a half-typed quote cannot corrupt a saved scenario.
     drafts: HashMap<Source, Draft>,
+    drag: drag::Drag,
     flow: flow::Editor,
     report_id: String,
     selected: Option<usize>,
     only_failed: bool,
+    trend_failures: bool,
     delete_target: Option<Source>,
     table: bool,
     column: usize,
@@ -50,6 +54,8 @@ enum Source {
 
 impl Automation {
     fn page(&mut self, p: usize) {
+        self.cancel_drag();
+        self.trend_failures = false;
         self.page = p;
         self.offset = 0.;
         self.column = 0;
@@ -108,6 +114,8 @@ pub enum Action {
     Column(usize),
     NewRow,
     Append(usize),
+    DragStep(usize),
+    MoveStep(usize, usize),
     Up(usize),
     Down(usize),
     Remove(usize),
@@ -115,6 +123,8 @@ pub enum Action {
     ToggleStep(usize),
     StepCondition(usize, &'static str),
     ChooseVariable(usize),
+    ChooseClause(usize, usize, usize),
+    Group(usize, GroupAction),
     PickVariable(usize, String),
     ResetStep(usize),
     StopOnFail,
@@ -123,6 +133,8 @@ pub enum Action {
     FormatJson,
     Inspect(usize),
     OnlyFailed,
+    TrendFailures,
+    TrendReport(String),
     Export,
     Duplicate,
     AskDelete,
@@ -140,6 +152,8 @@ pub fn modifies(action: &Action) -> bool {
             | Action::Bind(_)
             | Action::UseInScene(_)
             | Action::Promote
+            | Action::MoveStep(_, _)
+            | Action::Group(_, _)
             | Action::Up(_)
             | Action::Down(_)
             | Action::Remove(_)
