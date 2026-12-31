@@ -167,6 +167,13 @@ pub(super) const COMMANDS: &[Command] = &[
         "切换项目 home switch projects",
     ),
     cmd(
+        "本地 Mock",
+        A::Nav(crate::mock::PAGE),
+        "server",
+        "按接口示例预览本机模拟服务",
+        "mock server 模拟 响应 示例",
+    ),
+    cmd(
         "项目文档",
         A::Nav(4),
         "book",

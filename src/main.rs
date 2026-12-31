@@ -9,6 +9,7 @@ mod editor;
 mod environment;
 mod icons;
 mod library;
+mod mock;
 mod motion;
 mod native;
 mod network;
@@ -173,6 +174,12 @@ impl App {
             self.work.toast.as_ref().map(|t| t.1),
         );
         match a {
+            A::Mock(
+                mock::Action::Select(_)
+                | mock::Action::Activity(_)
+                | mock::Action::Start
+                | mock::Action::Stop,
+            ) => self.io.motion.start(Part::Page),
             A::Page(_)
             | A::Tab(_)
             | A::Open(_)
@@ -592,6 +599,7 @@ impl App {
                     self.work.expanded = false;
                     self.io.pending = Some((F::Url, None))
                 }
+                "f" if self.work.nav == mock::PAGE => self.io.pending = Some((F::Filter, None)),
                 "f" if self.work.nav == 0 && !self.work.landing => {
                     self.work.t().draft = None;
                     if !self.work.tab().view.search {
@@ -862,6 +870,7 @@ impl App {
             Some(Modal::Env) => w.env.offset += dy,
             Some(Modal::Schema) => schema::scroll(w, dx, dy),
             Some(_) => w.dialog_y += dy,
+            None if w.nav == mock::PAGE => w.mock.scroll(x, y, dx, dy),
             None if w.tree_area.contains(x, y) => w.tree_y += dy,
             None if w.tab_area.contains(x, y) => {
                 w.tab_x += if dx.abs() > dy.abs() { dx } else { dy }
@@ -955,6 +964,9 @@ impl ApplicationHandler<Event> for App {
         }
     }
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        if matches!(&event, Event::MockHit) && self.work.nav != mock::PAGE {
+            return;
+        }
         let part = match &event {
             Event::Response(_, uid, _, _, _)
                 if *uid == self.work.tab().uid

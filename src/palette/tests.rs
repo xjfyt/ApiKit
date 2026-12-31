@@ -125,7 +125,7 @@ fn navigate_project_structure_without_executing_a_request_or_scenario() {
             | A::NewScene
             | A::Curl
             | A::Environments
-            | A::Nav(1..=5)
+            | A::Nav(1..=6)
             | A::SettingsPage(3)
             | A::NewFolder
             | A::Panel

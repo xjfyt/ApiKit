@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
 
 pub enum Event {
+    MockHit,
     Cloud(Box<crate::cloud::Reply>),
     Progress(String, String, Arc<Mutex<Option<Received>>>),
     Response(
@@ -190,6 +191,7 @@ pub struct Work {
     pub schedule: Option<crate::scheduler::Schedule>,
     pub pending_suite: Option<crate::scheduler::Plan>,
     pub realtime: crate::realtime::Realtime,
+    pub mock: crate::mock::State,
     pub protocol: crate::protocol::Composer,
     pub folded: HashSet<String>,
     pub filter: String,
@@ -278,6 +280,7 @@ impl Work {
             schedule: None,
             pending_suite: None,
             realtime: crate::realtime::Realtime::new(rt.clone()),
+            mock: Default::default(),
             protocol: Default::default(),
             folded: HashSet::new(),
             filter: String::new(),
@@ -360,6 +363,7 @@ impl Work {
         }
     }
     pub(crate) fn restore(&mut self) {
+        self.mock = Default::default();
         self.suites = Default::default();
         self.schedule = None;
         self.pending_suite = None;
@@ -646,7 +650,13 @@ impl Work {
         } else {
             Default::default()
         };
-        let jar = self.jars.entry(self.jar_key()).or_default().clone();
+        // A loopback Mock endpoint must not inherit cookies from a different
+        // development server on the same host.
+        let jar = if self.mock.serves(&req.url) {
+            Arc::default()
+        } else {
+            self.jars.entry(self.jar_key()).or_default().clone()
+        };
         let pid = self.p().id.clone();
         let uid = self.tab().uid.clone();
         let ticket = id();
@@ -723,6 +733,7 @@ impl Work {
     }
     pub fn event(&mut self, event: Event) -> Result<(), String> {
         match event {
+            Event::MockHit => {}
             Event::Cloud(reply) => crate::cloud::receive(self, *reply)?,
             Event::Progress(uid, ticket, slot) => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| {
@@ -1059,6 +1070,7 @@ impl Work {
             self.suites.open = false;
         }
         match action {
+            A::Mock(a) => crate::mock::apply(self, a, anchor)?,
             A::OpenProtocol(mcp) => {
                 self.dismiss();
                 self.command(A::Nav(0), anchor)?;
@@ -1148,6 +1160,9 @@ impl Work {
                 }
                 self.leave_protocol();
                 self.nav = n;
+                if n == crate::mock::PAGE {
+                    crate::mock::enter(self);
+                }
                 if n == 3 {
                     self.settings_page = 0;
                 }

@@ -166,6 +166,7 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         ),
         4 => crate::resources::workspace(&mut u, body, w),
         5 => crate::projects::draw(&mut u, body, w),
+        crate::mock::PAGE => crate::mock::draw(&mut u, body, w),
         _ => sidepages::draw(&mut u, body, w),
     }
     u.clip = bounds;
@@ -388,13 +389,20 @@ fn rail(u: &mut Ui, w: &Work, area: Rect) {
         ("automation", "自动化测试", A::Nav(1), w.nav == 1),
         ("book", "项目文档", A::Nav(4), w.nav == 4),
         ("history", "请求历史", A::Nav(2), w.nav == 2),
+        (
+            "server",
+            "本地 Mock",
+            A::Nav(crate::mock::PAGE),
+            w.nav == crate::mock::PAGE,
+        ),
         ("sliders", "项目设置", A::Nav(3), w.nav == 3 && !global),
         ("settings", "全局设置", A::SettingsPage(3), global),
     ];
+    let last = slots.len() - 1;
     let slot_at = |i: usize| {
         r(
             b.x + 3.,
-            if i == 5 {
+            if i == last {
                 b.bottom() - 69.
             } else {
                 b.y + 7. + i as f32 * 70.
@@ -434,6 +442,9 @@ fn rail(u: &mut Ui, w: &Work, area: Rect) {
             color,
             on,
         );
+        if action == A::Nav(crate::mock::PAGE) && w.mock.active() {
+            u.fill(r(slot.right() - 14., slot.y + 8., 7., 7.), GREEN, 4.);
+        }
         u.hit(slot, action);
     }
 }
@@ -482,6 +493,15 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         ("删除接口…".into(), A::DeleteRequest),
         ("释放后台响应…".into(), A::ReleaseResponses),
     ];
+    if !w.tab().request.quick {
+        menu.insert(
+            1,
+            (
+                "在本地 Mock 中预览".into(),
+                A::Mock(crate::mock::Action::FromTab),
+            ),
+        );
+    }
     if total > clip.w {
         for (i, t) in w.tabs.iter().enumerate() {
             menu.push((format!("转到  {}", t.name()), A::Tab(i)))
@@ -854,6 +874,7 @@ fn popup(u: &mut Ui, p: &mut Popup) {
             A::Reorder(_, _) => "right",
             A::CopyCurl => "terminal",
             A::CodeDraft | A::CodeSent => "code",
+            A::Mock(crate::mock::Action::FromTab) => "server",
             A::Duplicate | A::Copy(_) | A::Library(L::Targets(_, true)) => "copy",
             A::SaveAs | A::Resource(R::EditDoc(_) | R::EditModel(_) | R::EditModule(_)) => "edit",
             A::Library(L::Read(_)) => "book",

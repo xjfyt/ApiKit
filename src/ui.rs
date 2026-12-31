@@ -67,6 +67,7 @@ pub enum A {
     Req(request::Action),
     BindPath(String),
     Auto(automation::Action),
+    Mock(crate::mock::Action),
     OpenRealtime(bool),
     Realtime(crate::realtime::Action),
     OpenProtocol(bool),
