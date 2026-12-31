@@ -17,10 +17,11 @@
 | `src/projects.rs`、`src/sidepages.rs`、`src/resources.rs` | 本机项目列表、项目与全局偏好、模块、文档和模型编辑 |
 | `src/library.rs`、`src/tabs.rs`、`src/palette.rs` | 组织项目内目录、工作标签和搜索命令 |
 | `src/request.rs`、`src/response.rs`、`src/snippets.rs` | 编辑请求、查看返回数据和生成客户端代码 |
-| `src/automation.rs`、`src/demo.rs` | 配置本机场景，提供不依赖外部服务的调试示例 |
+| `src/protocol.rs`、`src/realtime.rs` | 组装 GraphQL 和 MCP HTTP 草稿，管理 WebSocket 和 Socket.IO 的独立会话 |
+| `src/automation.rs`、`src/suites.rs`、`src/scheduler.rs`、`src/demo.rs` | 编辑步骤规则和测试套件，调度内存中的执行计划，提供本机示例 |
 | `crates/apikit-core/src/` | 解析、发送和验证请求，执行场景，保存项目并提供 stdio 工具 |
-| `src/cloud.rs`、`crates/apikit-core/src/cloud.rs` | 独立的同步连接、可共享快照、资源 ID 映射、版本检查和本机合并 |
-| `crates/apikit-server/`、`web/` | Axum、独立 SQLite、用户和项目授权、受限在线执行与内嵌网页 |
+| `src/cloud.rs`、`crates/apikit-core/src/cloud.rs` | 独立的同步连接、可共享快照、资源 ID 映射、增量版本检查和本机合并 |
+| `crates/apikit-server/`、`web/` | Axum、独立 SQLite、用户和项目授权、审计记录、受限在线执行与内嵌网页 |
 
 桌面界面依赖本仓[四个 CPUI 相关库](../04-modules/01-cpui.md)和本地资源。外部客户端从[公共接口导航](./02-public-api-catalog.md)进入。服务端在编译时嵌入网页资源。网页使用原生 JavaScript 模块，桌面和服务运行无需 Node.js，仓库校验与网页单测使用 Node.js。
 
@@ -35,4 +36,4 @@
 1. 桌面工作台启动时只读取本机项目和设置。模块、文档、模型和测试数据归项目所有，原有未分模块的资源保留在默认模块。快捷请求保存后保留独立类型，可以转为正式接口。
 2. 手动推送时，共享层从已保存项目生成脱敏快照。云端 ID 与本机数据库键、版本号分别维护。配对会话保留在内存，帐号权限在服务端逐个项目核对。
 3. 网站和桌面各自提交所基于的云端版本。旧版本写入返回冲突。应用云端更新前桌面端检查本地修改、私密数据、活动任务和未保存的草稿，具体条件见[同步说明](../03-config/02-cloud.md)。
-4. 桌面发送使用本机网络设置。网页通过同源服务转发请求，项目权限与公网来源均需符合要求。自动化复用同一个场景执行器，发送请求的实现由各端分别提供。
+4. 桌面 HTTP 调试使用本机网络设置，实时调试使用独立直连。网页通过同源服务转发请求，项目权限与公网来源均需符合要求。自动化复用同一个场景执行器，发送请求的实现由各端分别提供。

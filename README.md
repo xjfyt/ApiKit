@@ -34,9 +34,10 @@ cargo run --locked --release
 | 项目 | 主窗口、独立项目设置、全局外观与网络设置、全局搜索、标签排序、草稿与固定、可拖动分栏 |
 | 接口管理 | 模块、多级目录、快捷请求转接口、批量移动与复制、Markdown 文档、JSON Schema 模型与引用、项目文档 |
 | HTTP(S) | Query 与 URL 双向编辑、重复参数、Headers、Cookies、鉴权、JSON、文本、表单、文件、超时、取消及同源跳转 |
+| 协议调试 | [WebSocket 与 Socket.IO 本机回显](./docs/assets/screenshots/realtime-echo.png)、消息与 Ping、GraphQL 编辑器、MCP HTTP 请求生成 |
 | 响应 | JSON 折叠、文本选区与字段菜单、原文、响应头、Cookie、实际请求、查找、复制、保存和从字段生成断言或提取规则 |
-| 自动化 | 单接口用例、场景目录、前置赋值、等待、断言与提取、串行步骤、CSV / JSON 与共享静态数据集、表格编辑、停止及报告导出 |
-| 云端协作 | 网页工作台、OIDC 登录、用户管理、项目角色、版本记录和恢复、桌面配对与双向手动同步 |
+| 自动化 | 单接口用例、场景目录、前置赋值、等待、断言与提取、[条件、重复和等待](./docs/assets/screenshots/automation-flow.png)、CSV / JSON 数据表、[测试套件](./docs/assets/screenshots/demo-suite.png)、桌面定时运行、停止及报告导出 |
+| 云端协作 | 网页工作台、OIDC 登录、用户管理、五种项目角色、审计、资源差异与版本恢复、桌面配对、手动上传与增量拉取 |
 | 迁移 | [cURL 导入预览](./docs/assets/screenshots/curl.png)、脱敏 cURL 导出、OpenAPI 3.0 / 3.1 JSON、Postman Collection 2.1 JSON、ApiKit 项目 JSON 导入导出 |
 
 ### 1、请求代码
@@ -55,7 +56,7 @@ cargo run --locked --release
 
 通过 `APIKIT_HOME` 指定[独立数据目录](./docs/03-config/01-local-data.md)。使用 [MCP 与 Skill](./docs/04-modules/04-mcp.md) 连接外部客户端。`apikit --mcp` 使用 stdio，默认仅开放 6 个只读工具。写入与联网分别授权。
 
-当前聚焦 HTTP(S)，默认直连。暂不支持 WebSocket、gRPC、任意脚本、OpenAPI YAML 和 PowerShell / CMD 版 cURL。JSON 字段路径支持对象键和数组下标。响应最多保留 64 MiB，文本解码预览上限为 8 MiB。每次自动化执行最多 10,000 步。重跑使用当前已保存的接口定义和当前环境。
+实时调试采用桌面直连。Socket.IO 目前支持 Engine.IO 4 的 WebSocket 传输和默认命名空间。GraphQL 与 MCP 使用可检查的 HTTP 草稿。暂不支持 gRPC、任意脚本、OpenAPI YAML 和 PowerShell / CMD 版 cURL。JSON 字段路径支持对象键和数组下标。响应最多保留 64 MiB，文本解码预览上限为 8 MiB。桌面端单次场景或套件最多 10,000 个步骤位置和 10,000 次预计请求。重跑使用当前已保存的接口定义和当前环境。
 
 macOS 与 Windows 桌面端共用布局、颜色、图标和控件。macOS 使用原生窗口材质，Windows 使用 CPUI 绘制玻璃层与系统窗口阴影。窗口按钮、系统字体及原生背景效果随平台变化。
 
