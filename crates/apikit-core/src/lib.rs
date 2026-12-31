@@ -88,9 +88,18 @@ record!(Response{
     checks: Vec<Check>,
     error: String
 });
-record!(Scenario{id:String,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool,dataset_id:String,folder:String});
-record!(StepResult{row:usize,step:usize,name:String,request_id:String,state:String,status:u16,elapsed_ms:u64,checks:Vec<Check>,error:String});
-record!(Report{id:String,scene_id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
+record!(StepOptions {
+    disabled: bool,
+    variable: String,
+    op: String,
+    expected: String,
+    repeat: usize,
+    delay_ms: u64
+});
+record!(Suite{id:String,name:String,scene_ids:Vec<String>,stop_on_fail:bool});
+record!(Scenario{id:String,#[serde(skip_serializing_if = "Vec::is_empty")] options:Vec<StepOptions>,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool,dataset_id:String,folder:String});
+record!(StepResult{iteration:usize,row:usize,step:usize,name:String,request_id:String,state:String,status:u16,elapsed_ms:u64,checks:Vec<Check>,error:String});
+record!(Report{id:String,suite_id:String,run_id:String,scene_id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
 record!(Environment{id:String,name:String,vars:Vec<Row>});
 impl Environment {
     pub fn values(&self) -> Vars {
@@ -118,7 +127,7 @@ record!(ProjectDoc {
     body: String
 });
 record!(Dataset {id:String,name:String,rows:Vec<Vars>});
-record!(Project{id:String,name:String,requests:Vec<Request>,scenarios:Vec<Scenario>,environments:Vec<Environment>,active_env:String,folders:Vec<String>,history:Vec<History>,reports:Vec<Report>,revision:u64,models:BTreeMap<String,serde_json::Value>,description:String,modules:Vec<Module>,documents:Vec<ProjectDoc>,model_modules:BTreeMap<String,String>,datasets:Vec<Dataset>});
+record!(Project{id:String,name:String,requests:Vec<Request>,scenarios:Vec<Scenario>,environments:Vec<Environment>,active_env:String,folders:Vec<String>,history:Vec<History>,reports:Vec<Report>,revision:u64,models:BTreeMap<String,serde_json::Value>,description:String,modules:Vec<Module>,documents:Vec<ProjectDoc>,model_modules:BTreeMap<String,String>,datasets:Vec<Dataset>,#[serde(skip_serializing_if = "Vec::is_empty")] suites:Vec<Suite>});
 impl Project {
     pub fn values(&self) -> Vars {
         self.environments

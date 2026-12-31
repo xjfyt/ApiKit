@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+sha2 = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = {version="1",features=["preserve_order"]}
 tower = "0.5"
