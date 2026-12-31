@@ -1,6 +1,7 @@
 //! ApiKit native workbench. The GUI and stdio server are separate invocation modes.
 mod automation;
 mod client_icons;
+mod cloud;
 mod demo;
 mod dialogs;
 mod editor;
@@ -11,6 +12,8 @@ mod motion;
 mod native;
 mod network;
 mod palette;
+mod projects;
+mod resources;
 mod snippets;
 mod theme;
 use motion::Part;
@@ -183,14 +186,21 @@ impl App {
             | A::CodeSent
             | A::Expand => self.io.motion.start(Part::Response),
             A::SettingsPage(_)
-            | A::Auto(automation::Action::Page(_))
+            | A::Auto(
+                automation::Action::Page(_)
+                | automation::Action::NewDataset
+                | automation::Action::Dataset(_)
+                | automation::Action::Library,
+            )
             | A::Report(_)
             | A::Scene(_) => self.io.motion.start(Part::Page),
             A::Snippet(snippets::Action::Select(_)) => self.io.motion.start(Part::Code),
             _ => {}
         }
         let focus = match &a {
-            A::New => Some(F::Url),
+            A::New | A::Library(library::Action::NewRequest(_) | library::Action::Quick) => {
+                Some(F::Url)
+            }
             A::Resp(response::Action::Search) if !self.work.tab().view.search => Some(F::Find),
             _ => None,
         };
@@ -220,7 +230,9 @@ impl App {
         if initial != self.work.modal && self.work.modal.is_some() {
             self.io.motion.start(Part::Sheet);
         }
-        if self.work.modal == Some(Modal::Palette)
+        if initial != self.work.modal && self.work.modal == Some(Modal::Resource) {
+            self.io.pending = Some((F::Resource(resources::Field::Name), None))
+        } else if self.work.modal == Some(Modal::Palette)
             || initial != self.work.modal
                 && matches!(
                     self.work.modal,
@@ -408,6 +420,16 @@ impl App {
                 self.act(A::Confirm);
                 return;
             }
+            if !modal
+                && self
+                    .io
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.field == F::Cloud(cloud::Field::Code))
+            {
+                self.act(A::Cloud(cloud::Action::Pair));
+                return;
+            }
             if !modal && cmd {
                 match self.work.nav {
                     0 => self.act(A::Send),
@@ -455,31 +477,35 @@ impl App {
                         }
                     }
                 }
+                "s" if !repeat && self.work.modal == Some(Modal::Resource) => self.act(A::Confirm),
                 _ if modal || repeat => {}
                 "i" => self.act(A::Curl),
                 "k" => self.act(A::Palette(palette::Action::Open)),
-                "g" if shift && self.work.nav == 0 => self.act(if self.work.tab().sent.is_some() {
-                    A::CodeSent
-                } else {
-                    A::CodeDraft
-                }),
+                "g" if shift && self.work.nav == 0 && !self.work.landing => {
+                    self.act(if self.work.tab().sent.is_some() {
+                        A::CodeSent
+                    } else {
+                        A::CodeDraft
+                    })
+                }
                 "o" => self.act(A::Import),
                 "s" => self.act(A::Save),
                 "t" | "n" => self.act(A::New),
                 "b" => self.act(A::Panel),
                 "w" if self.work.nav == 0 => self.act(A::Close(self.work.active)),
                 "l" if self.work.nav == 0 => {
+                    self.work.landing = false;
                     self.work.expanded = false;
                     self.io.pending = Some((F::Url, None))
                 }
-                "f" if self.work.nav == 0 => {
+                "f" if self.work.nav == 0 && !self.work.landing => {
                     self.work.t().draft = None;
                     if !self.work.tab().view.search {
                         self.act(A::Resp(response::Action::Search));
                     }
                     self.io.pending = Some((F::Find, None))
                 }
-                "," => self.act(A::Nav(3)),
+                "," => self.act(A::SettingsPage(3)),
                 _ => {}
             }
             return;
@@ -747,6 +773,10 @@ impl App {
         }
     }
     fn close(&mut self, el: &ActiveEventLoop) {
+        if self.work.modal == Some(Modal::Resource) && self.work.resources.dirty() {
+            self.work.tell("请先保存或放弃编辑中的资源".into());
+            return;
+        }
         if self.work.scene_dirty
             && let Err(e) = self.work.save_project()
         {

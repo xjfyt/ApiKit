@@ -39,6 +39,8 @@ pub enum F {
     Auto(automation::Field),
     Env(environment::Field),
     Network(crate::network::Field),
+    Resource(crate::resources::Field),
+    Cloud(crate::cloud::Field),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum A {
@@ -53,6 +55,8 @@ pub enum A {
     Auto(automation::Action),
     Env(environment::Action),
     Network(crate::network::Action),
+    Resource(crate::resources::Action),
+    Cloud(crate::cloud::Action),
     Resp(response::Action),
     Library(crate::library::Action),
     Palette(crate::palette::Action),
@@ -269,7 +273,10 @@ impl Ui<'_, '_> {
                 if big { 16. } else { 5. },
                 if big { 4. } else { 1.8 },
                 shadow.alpha(if big { 0.08 } else { 0.075 }),
-                Some(f.covered(b, rad)),
+                // A translucent panel also shows its shadow through the
+                // material. Skipping an opaque inner cross leaves square
+                // seams at the four corners, especially in the lower tint.
+                None,
             )
         });
         self.gradient(

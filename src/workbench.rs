@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
 
 pub enum Event {
+    Cloud(Box<crate::cloud::Reply>),
     Progress(String, String, Arc<Mutex<Option<Received>>>),
     Response(String, String, String, Box<(Request, Vars)>, Box<Received>),
     Report(String, Report),
@@ -88,7 +89,11 @@ impl Tab {
     }
     pub fn name(&self) -> &str {
         if self.request.name.is_empty() {
-            "快捷请求"
+            if self.request.quick {
+                "快捷请求"
+            } else {
+                "新建 HTTP 接口"
+            }
         } else {
             &self.request.name
         }
@@ -97,6 +102,7 @@ impl Tab {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Session {
+    cloud: crate::cloud::Saved,
     project: String,
     side: f32,
     split: f32,
@@ -116,6 +122,8 @@ struct SavedTab {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Modal {
+    Create,
+    Resource,
     Palette,
     ReleaseResponses,
     Save,
@@ -141,6 +149,8 @@ pub struct Popup {
     pub offset: f32,
 }
 pub struct Work {
+    pub cloud: crate::cloud::State,
+    pub resources: crate::resources::State,
     pub library: crate::library::State,
     pub palette: crate::palette::State,
     pub tab_drag: crate::tabs::Drag,
@@ -148,6 +158,8 @@ pub struct Work {
     pub project: usize,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    // Keep a backing tab for keyboard focus while the creation choices are visible.
+    pub landing: bool,
     pub nav: usize,
     pub auto: Automation,
     pub folded: HashSet<String>,
@@ -223,10 +235,13 @@ impl Work {
             projects,
             project,
             tabs: vec![],
+            cloud: crate::cloud::State::new(session.cloud.clone()),
+            resources: Default::default(),
             library: Default::default(),
             palette: Default::default(),
             tab_drag: Default::default(),
             active: 0,
+            landing: false,
             nav: 0,
             auto: Automation::default(),
             folded: HashSet::new(),
@@ -309,7 +324,8 @@ impl Work {
             }
         }
     }
-    fn restore(&mut self) {
+    pub(crate) fn restore(&mut self) {
+        self.resources = Default::default();
         self.library = Default::default();
         self.tab_drag = Default::default();
         self.tabs.clear();
@@ -330,13 +346,14 @@ impl Work {
             }
             self.active = idx.min(self.tabs.len().saturating_sub(1))
         }
+        self.landing = self.tabs.is_empty() && self.p().requests.is_empty();
         if self.tabs.is_empty() {
             self.tabs.push(Tab::new(
                 self.p()
                     .requests
                     .first()
                     .cloned()
-                    .unwrap_or_else(Request::new),
+                    .unwrap_or_else(|| crate::library::new_request(self)),
             ))
         }
         self.reveal_tab = true;
@@ -350,6 +367,7 @@ impl Work {
         self.session.glass = self.glass;
         self.session.theme = self.theme;
         self.session.motion = Some(self.motion);
+        self.session.cloud = self.cloud.saved().clone();
         self.session.network = self.network.saved().clone();
         let items = self
             .tabs
@@ -422,19 +440,24 @@ impl Work {
         Ok(())
     }
     fn select_tab(&mut self, i: usize) {
+        self.landing = false;
         if let Some(old) = self.tabs.get_mut(self.active) {
             old.view.pause_replay();
         }
         self.active = i;
+        crate::library::activate(self);
         response::budget::trim(&mut self.tabs, self.active);
         self.nav = 0;
         self.expanded = false;
         self.reveal_tab = true
     }
-    fn push(&mut self, req: Request, dirty: bool) {
+    pub(crate) fn push(&mut self, req: Request, dirty: bool) {
         if let Some(i) = self.tabs.iter().position(|t| t.request.id == req.id) {
             self.select_tab(i);
             return;
+        }
+        if self.landing {
+            self.tabs.clear();
         }
         let mut t = Tab::new(req);
         t.dirty = dirty;
@@ -454,16 +477,18 @@ impl Work {
         if let Some((_, token)) = t.running {
             token.cancel()
         }
-        if self.tabs.is_empty() {
-            self.tabs.push(Tab::new(Request::new()))
+        let last = self.tabs.is_empty();
+        if last {
+            self.tabs.push(Tab::new(crate::library::new_request(self)))
         }
         self.select_tab(if self.active > i {
             self.active - 1
         } else {
             self.active.min(self.tabs.len() - 1)
         });
+        self.landing = last;
     }
-    fn switch(&mut self, i: usize) -> Result<(), String> {
+    pub(crate) fn switch(&mut self, i: usize) -> Result<(), String> {
         if self.running.is_some() || self.tabs.iter().any(|t| t.running.is_some()) {
             return Err("请先停止运行中的请求或测试".into());
         }
@@ -527,6 +552,8 @@ impl Work {
                 }
             }
             F::Env(k) => environment::change(k, s, &mut self.env, &mut self.temp),
+            F::Resource(k) => crate::resources::change(self, k, s),
+            F::Cloud(k) => crate::cloud::change(self, k, s),
             F::Network(k) => self.network.change(*k, s),
             F::Auto(k) => {
                 automation::change(k, s, &mut self.auto, &mut self.projects[self.project]);
@@ -618,6 +645,7 @@ impl Work {
     }
     pub fn event(&mut self, event: Event) -> Result<(), String> {
         match event {
+            Event::Cloud(reply) => crate::cloud::receive(self, *reply)?,
             Event::Progress(uid, ticket, slot) => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| {
                     t.uid == uid
@@ -662,12 +690,21 @@ impl Work {
                 if pid != self.p().id {
                     return Ok(());
                 }
+                let follow = self.auto.page <= 1
+                    && !self.scene_dirty
+                    && self
+                        .p()
+                        .scenarios
+                        .get(self.auto.scene)
+                        .is_some_and(|s| s.id == report.scene_id);
                 let reports = &mut self.projects[self.project].reports;
                 reports.insert(0, report);
                 reports.truncate(100);
-                self.auto.page = 2;
-                self.auto.report = 0;
-                self.auto.offset = 0.;
+                if follow {
+                    self.auto.open_report(0);
+                } else if self.auto.page == 2 {
+                    self.auto.report = (self.auto.report + 1).min(reports.len() - 1);
+                }
                 self.notice("已生成本地测试报告");
                 self.save_project()?;
             }
@@ -686,6 +723,7 @@ impl Work {
             environments: current.environments.clone(),
             requests: current.requests.clone(),
             scenarios: current.scenarios.clone(),
+            datasets: current.datasets.clone(),
             ..Project::default()
         };
         let scene = project
@@ -705,17 +743,7 @@ impl Work {
         Ok(())
     }
     fn save_request(&mut self) -> Result<(), String> {
-        let req = self.tab().request.clone();
-        let project = &mut self.projects[self.project];
-        if !req.folder.is_empty() && !project.folders.contains(&req.folder) {
-            project.folders.push(req.folder.clone())
-        }
-        if let Some(prev) = project.requests.iter_mut().find(|v| v.id == req.id) {
-            *prev = req
-        } else {
-            project.requests.push(req)
-        }
-        let private = store::save_with_feedback(&mut self.projects[self.project])?;
+        let private = crate::library::save_request(self)?;
         self.t().dirty = false;
         self.t().media_link = false;
         self.reveal_tab = true;
@@ -726,7 +754,13 @@ impl Work {
         });
         Ok(())
     }
-    fn new_project(&mut self, mut project: Project) -> Result<(), String> {
+    pub(crate) fn new_project(&mut self, mut project: Project) -> Result<(), String> {
+        if self.running.is_some() || self.tabs.iter().any(|t| t.running.is_some()) {
+            return Err("请先停止运行中的请求或测试".into());
+        }
+        if self.scene_dirty {
+            self.save_project()?;
+        }
         store::save(&mut project)?;
         self.projects.push(project);
         self.switch(self.projects.len() - 1)
@@ -748,6 +782,8 @@ impl Work {
             return Err("请填写名称".into());
         }
         match m {
+            Modal::Create => return Ok(()),
+            Modal::Resource => return crate::resources::confirm(self),
             Modal::Palette => return crate::palette::apply(self, crate::palette::Action::Accept),
             Modal::ReleaseResponses => {
                 let n = response::budget::clear(&mut self.tabs, self.active);
@@ -760,6 +796,9 @@ impl Work {
                 }
                 let t = self.t();
                 t.request.name = name;
+                if !folder.is_empty() {
+                    t.request.quick = false;
+                }
                 t.request.folder = folder;
                 t.dirty = true;
                 self.save_request()?
@@ -780,24 +819,35 @@ impl Work {
                 })?
             }
             Modal::Rename => {
-                self.projects[self.project].name = name;
-                self.save_project()?
+                let p = &mut self.projects[self.project];
+                let previous = (
+                    std::mem::replace(&mut p.name, name),
+                    std::mem::replace(&mut p.description, self.extra.trim().to_owned()),
+                );
+                if let Err(err) = self.save_project() {
+                    let p = &mut self.projects[self.project];
+                    (p.name, p.description) = previous;
+                    return Err(err);
+                }
             }
             Modal::Scene => {
+                automation::validate_save(&self.auto, self.p())?;
                 let p = &mut self.projects[self.project];
                 p.scenarios.push(Scenario {
                     id: id(),
                     name,
                     ..Default::default()
                 });
-                self.auto = Default::default();
-                self.auto.scene = p.scenarios.len() - 1;
+                self.auto.open_scene(p.scenarios.len() - 1);
+                automation::reveal(self);
                 self.nav = 1;
                 self.save_project()?
             }
             Modal::Curl => {
                 let (mut q, warnings) = curl::parse_with_warnings(&self.entry)?;
                 q.id = id();
+                q.quick = true;
+                q.module_id = self.library.module_id.clone();
                 self.push(q, true);
                 if self.tab().request.body_kind != "none" {
                     self.t().page = 1
@@ -924,6 +974,11 @@ impl Work {
             }
         }
         match action {
+            A::Cloud(a) => crate::cloud::apply(self, a)?,
+            A::Resource(crate::resources::Action::SchemaMenu) => {
+                crate::resources::schema_menu(self, anchor)?
+            }
+            A::Resource(a) => crate::resources::apply(self, a)?,
             A::Library(a) => crate::library::apply(self, a, anchor)?,
             A::Palette(a) => crate::palette::apply(self, a)?,
             A::ReleaseResponses => {
@@ -958,6 +1013,9 @@ impl Work {
                     self.save_project()?
                 }
                 self.nav = n;
+                if n == 3 {
+                    self.settings_page = 0;
+                }
                 self.reveal_tab = true;
                 self.settings_y = 0.;
                 self.filter.clear();
@@ -965,6 +1023,9 @@ impl Work {
                 self.expanded = false;
             }
             A::SettingsPage(i) => {
+                if self.nav != 3 {
+                    self.command(A::Nav(3), anchor)?;
+                }
                 self.settings_page = i;
                 self.settings_y = 0.;
             }
@@ -976,7 +1037,12 @@ impl Work {
                 let req = self.p().requests.get(i).ok_or("接口不存在")?.clone();
                 self.push(req, false)
             }
-            A::New => self.push(Request::new(), false),
+            A::New => {
+                if self.scene_dirty {
+                    self.save_project()?
+                }
+                self.push(crate::library::new_request(self), false);
+            }
             A::TogglePin(i) => self.tabs[i].pinned = !self.tabs[i].pinned,
             A::Close(i) => {
                 if self.tabs[i].dirty {
@@ -986,10 +1052,11 @@ impl Work {
                 }
             }
             A::SaveAs => self.save_as(),
+            A::Save if self.nav != 1 && (self.landing || self.nav != 0) => {}
             A::Save => {
                 if self.nav == 1 {
                     self.save_project()?;
-                    self.notice("场景已保存")
+                    self.notice("自动化测试已保存")
                 } else if self.tab().request.name.is_empty()
                     || !self
                         .p()
@@ -1002,6 +1069,7 @@ impl Work {
                     self.save_request()?
                 }
             }
+            A::Send if self.landing => return self.command(A::New, anchor),
             A::Send => self.send()?,
             A::Method(s) => {
                 let t = self.t();
@@ -1029,7 +1097,7 @@ impl Work {
             }
             A::Resp(response::Action::OpenUrl(link)) => {
                 let url = response::media::remote(&link).ok_or("不支持此媒体地址")?;
-                let mut draft = Request::new();
+                let mut draft = crate::library::new_request(self);
                 draft.name = "媒体请求".into();
                 draft.url = url.into();
                 self.push(draft, false);
@@ -1060,10 +1128,25 @@ impl Work {
                     self.notice("已复制")
                 }
             }
+            A::Auto(automation::Action::Choose(single)) => {
+                let menu = automation::request_menu(self.p(), single);
+                return self.command(menu, anchor);
+            }
             A::Auto(a) => {
+                let reveal = matches!(
+                    a,
+                    automation::Action::NewDataset
+                        | automation::Action::Single(_)
+                        | automation::Action::UseInScene(_)
+                        | automation::Action::Promote
+                        | automation::Action::Duplicate
+                );
                 let modified = automation::modifies(&a);
                 automation::apply(a, &mut self.auto, &mut self.projects[self.project])?;
                 self.scene_dirty |= modified;
+                if reveal {
+                    automation::reveal(self)
+                }
             }
             A::Env(a) => {
                 self.banner.clear();
@@ -1085,30 +1168,12 @@ impl Work {
                 if scene.steps.is_empty() {
                     return Err("请先添加步骤".into());
                 }
-                let vars = p.values();
-                let mut hosts = std::collections::BTreeSet::new();
-                for step in &scene.steps {
-                    if let Some(req) = p.requests.iter().find(|q| &q.id == step) {
-                        let url = http::resolve(&req.url, &vars).unwrap_or_else(|_| {
-                            req.url.replace(
-                                "{{baseUrl}}",
-                                vars.get("baseUrl").map(String::as_str).unwrap_or(""),
-                            )
-                        });
-                        hosts.insert(
-                            url::Url::parse(&url)
-                                .ok()
-                                .filter(|u| u.has_host())
-                                .map(|u| u.origin().ascii_serialization())
-                                .unwrap_or_else(|| "动态地址".into()),
-                        );
-                    }
-                }
+                let hosts = automation::destinations(p, scene)?;
                 let label = format!(
                     "{}   ·   {} 个步骤 × {} 行数据",
                     scene.name,
                     scene.steps.len(),
-                    scene.data.len().max(1)
+                    runner::scenario_data(p, scene)?.len().max(1)
                 );
                 self.show(
                     Modal::Run,
@@ -1117,16 +1182,13 @@ impl Work {
                 )
             }
             A::Scene(i) => {
-                if self.scene_dirty {
+                if self.scene_dirty && automation::validate_save(&self.auto, self.p()).is_ok() {
                     self.save_project()?
                 }
-                self.auto = Default::default();
-                self.auto.scene = i;
+                self.auto.open_scene(i);
             }
             A::Report(i) => {
-                self.auto.page = 2;
-                self.auto.report = i;
-                self.auto.offset = 0.;
+                self.auto.open_report(i);
             }
             A::NewScene => self.show(Modal::Scene, "", ""),
             A::ClearReports => self.show(Modal::ClearReports, "", ""),
@@ -1137,11 +1199,17 @@ impl Work {
             }
             A::NewFolder => self.show(Modal::NewFolder, "", ""),
             A::NewProject => self.show(Modal::Project, "", ""),
-            A::RenameProject => self.show(Modal::Rename, self.p().name.clone(), ""),
+            A::RenameProject => self.show(
+                Modal::Rename,
+                self.p().name.clone(),
+                self.p().description.clone(),
+            ),
             A::Reload => self.show(Modal::Reload, "", ""),
             A::ChooseProject(i) => {
                 if i != self.project {
                     self.switch(i)?
+                } else if self.nav != 0 {
+                    self.command(A::Nav(0), anchor)?
                 }
             }
             A::PickEnv(id) => {
@@ -1279,6 +1347,7 @@ impl Work {
                 self.notice("已复制 cURL · 私密字段已隐藏")
             }
             A::Confirm => self.confirm()?,
+            A::Dismiss if self.modal == Some(Modal::Resource) => crate::resources::dismiss(self)?,
             A::Dismiss => self.dismiss(),
             A::ToggleGlass => self.glass = !self.glass,
             A::ResetLayout => {

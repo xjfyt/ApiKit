@@ -75,7 +75,7 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         .x;
     let side = if w.nav == 3 {
         (ww * 0.20).clamp(220., 254.).round()
-    } else if w.nav < 2 {
+    } else if matches!(w.nav, 0 | 1 | 4) {
         (width * reveal).round()
     } else {
         0.
@@ -161,6 +161,8 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
             &w.projects[w.project],
             w.running.is_some(),
         ),
+        4 => crate::resources::workspace(&mut u, body, w),
+        5 => crate::projects::draw(&mut u, body, w),
         _ => sidepages::draw(&mut u, body, w),
     }
     u.clip = bounds;
@@ -222,15 +224,35 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
 fn top(u: &mut Ui, w: &Work, width: f32) {
     u.hit(r(0., 0., width, TITLE_HEIGHT), A::Drag);
     let x = if cfg!(target_os = "macos") { 86. } else { 14. };
-    let (data, pw, ph) = logo();
-    u.f.pixels_scaled(r(x, 7., 28., 28.), *pw, *ph, data, u.clip);
-    u.text(r(x + 34., 0., 61., TITLE_HEIGHT), "ApiKit", 16.5, INK, true);
-    u.fill(r(x + 98., 13., 1., 16.), MUTED.alpha(0.24), 0.);
-    let pw = (u.width(&w.p().name, 14.) + 57.).min(224.);
-    let p = r(x + 109., 6., pw, 30.);
-    if u.hover(p) {
-        u.fill(p, WHITE.alpha(0.55), 13.)
+    let home = r(x, 6., 88., 30.);
+    if w.nav == 5 || u.hover(home) {
+        u.fill(home, WHITE.alpha(0.65), 12.);
     }
+    let color = if w.nav == 5 { ACCENT } else { MUTED };
+    u.icon(r(x + 7., 12.5, 17., 17.), "home", color);
+    u.text(
+        r(x + 30., 0., 56., TITLE_HEIGHT),
+        "主窗口",
+        13.6,
+        color,
+        w.nav == 5,
+    );
+    u.hit(home, A::Nav(5));
+    u.fill(r(x + 94., 13., 1., 16.), MUTED.alpha(0.24), 0.);
+    let pw = (u.width(&w.p().name, 14.) + 62.).clamp(112., 224.);
+    let p = r(x + 103., 6., pw, 30.);
+    u.fill(
+        p,
+        WHITE.alpha(if u.hover(p) {
+            0.88
+        } else if w.nav == 5 {
+            0.28
+        } else {
+            0.67
+        }),
+        12.,
+    );
+    u.border(p, WHITE.alpha(0.65), 12.);
     u.icon(r(p.x + 7., 13., 16., 16.), "box", ACCENT);
     u.text(
         r(p.x + 30., p.y, p.w - 54., p.h),
@@ -354,273 +376,74 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
     }
 }
 fn rail(u: &mut Ui, w: &Work, area: Rect) {
-    let b = area.inset(9., 0.);
-    u.glass(b, 25.);
-    let slot_at = |i| {
+    let b = area.inset(7., 0.);
+    u.glass(b, 24.);
+    let global = w.nav == 3 && crate::sidepages::app_settings(w.settings_page);
+    let slots = [
+        ("api", "接口管理", A::Nav(0), w.nav == 0),
+        ("automation", "自动化测试", A::Nav(1), w.nav == 1),
+        ("book", "项目文档", A::Nav(4), w.nav == 4),
+        ("history", "请求历史", A::Nav(2), w.nav == 2),
+        ("sliders", "项目设置", A::Nav(3), w.nav == 3 && !global),
+        ("settings", "全局设置", A::SettingsPage(3), global),
+    ];
+    let slot_at = |i: usize| {
         r(
-            b.x + 5.,
-            if i == 3 {
-                b.bottom() - 70.
+            b.x + 3.,
+            if i == 5 {
+                b.bottom() - 69.
             } else {
                 b.y + 7. + i as f32 * 70.
             },
-            b.w - 10.,
-            60.,
+            b.w - 6.,
+            61.,
         )
     };
-    let active = u.slide("rail", slot_at(w.nav));
-    u.gradient(
-        active,
-        20.,
-        Color::hex(0xece6ff),
-        Color::hex(0xded8ff),
-        162.,
-    );
-    u.border(active.inset(0.5, 0.5), WHITE.alpha(0.8), 20.);
-    for (i, (icon, name)) in [
-        ("api", "接口"),
-        ("automation", "测试"),
-        ("history", "历史"),
-        ("settings", "设置"),
-    ]
-    .iter()
-    .enumerate()
-    {
+    if let Some(i) = slots.iter().position(|s| s.3) {
+        let active = u.slide("rail", slot_at(i));
+        u.gradient(
+            active,
+            17.,
+            Color::hex(0xece6ff),
+            Color::hex(0xded8ff),
+            162.,
+        );
+        u.border(active.inset(0.5, 0.5), WHITE.alpha(0.8), 17.);
+    }
+    u.line(b.x + 12., b.bottom() - 77., b.w - 24.);
+    for (i, (icon, name, action, on)) in slots.into_iter().enumerate() {
         let slot = slot_at(i);
-        let on = w.nav == i;
         let color = if on { ACCENT } else { MUTED };
-        if !on && u.hover(slot) {
-            u.fill(slot, ACCENT.alpha(0.075), 18.)
+        let heat = u.io.motion.heat(slot, u.hover(slot));
+        if !on && heat > 0. {
+            u.fill(slot, ACCENT.alpha(0.07 * heat), 16.)
         }
         u.icon(
             r(slot.x + slot.w * 0.5 - 11., slot.y + 9., 22., 22.),
             icon,
             color,
         );
-        u.center(r(slot.x, slot.y + 32., slot.w, 22.), name, 11.6, color, on);
-        u.hit(slot, A::Nav(i));
+        u.center(
+            r(slot.x, slot.y + 34., slot.w, 20.),
+            name,
+            if i == 1 { 10.6 } else { 11.4 },
+            color,
+            on,
+        );
+        u.hit(slot, action);
     }
 }
 fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
-    u.glass(b, 20.);
-    let auto = w.nav == 1;
-    u.text(
-        r(
-            b.x + 16.,
-            b.y + 8.,
-            b.w - if auto { 86. } else { 116. },
-            37.,
-        ),
-        if auto {
-            "自动化测试"
-        } else if b.w < 198. {
-            "接口"
-        } else {
-            "接口管理"
-        },
-        16.2,
-        INK,
-        true,
-    );
-    let act = if auto {
-        A::NewScene
-    } else {
-        A::Select(vec![
-            ("新建 HTTP 接口".into(), A::New),
-            ("新建目录".into(), A::NewFolder),
-            ("导入 cURL".into(), A::Curl),
-            ("导入项目…".into(), A::Import),
-        ])
-    };
-    u.button(
-        r(b.right() - 42., b.y + 12., 28., 28.),
-        "",
-        "plus",
-        true,
-        act,
-    );
-    u.tool(
-        r(b.right() - 76., b.y + 12., 28., 28.),
-        "panel",
-        A::Panel,
-        "收起侧栏",
-    );
-    if !auto {
-        crate::library::toggle_button(u, w, r(b.right() - 108., b.y + 12., 28., 28.));
+    match w.nav {
+        1 => automation::sidebar(u, b, w),
+        4 => crate::resources::sidebar(u, b, w),
+        _ => crate::library::sidebar(u, b, w),
     }
-    let search = r(b.x + 12., b.y + 53., b.w - 24., 32.);
-    u.fill(search, Color::hex(0xb0b5d1).alpha(0.15), 11.);
-    u.border(search, MUTED.alpha(0.07), 11.);
-    u.icon(r(search.x + 9., search.y + 8., 16., 16.), "search", SOFT);
-    u.input(
-        r(search.x + 23., search.y, search.w - 46., search.h),
-        F::Filter,
-        &w.filter,
-        if search.w < 190. {
-            if auto { "搜索场景" } else { "搜索接口" }
-        } else if auto {
-            "搜索场景与报告"
-        } else {
-            "搜索名称、路径或方法"
-        },
-        false,
-        false,
-    );
-    if !w.filter.is_empty() {
-        u.tool(
-            r(search.right() - 25., search.y + 4., 24., 24.),
-            "close",
-            A::ClearFilter,
-            "清空",
-        )
-    }
-    let area = r(b.x + 6., b.y + 96., b.w - 12., b.h - 148.);
-    w.tree_area = area;
-    u.clip = area;
-    let q = w.filter.to_lowercase();
-    let mut y = area.y - w.tree_y;
-    if auto {
-        for (title, icon, len) in [
-            ("场景用例", "automation", w.p().scenarios.len()),
-            ("运行报告", "history", w.p().reports.len()),
-        ] {
-            let (open, dy) = folder(u, area, y, title, icon, len, w);
-            y += dy;
-            if !open {
-                continue;
-            }
-            for i in 0..len {
-                let is_report = icon == "history";
-                let (text, on, a) = if is_report {
-                    let rep = &w.p().reports[i];
-                    (
-                        format!("{}  ·  {}", rep.name, time(rep.created)),
-                        w.auto.page == 2 && i == w.auto.report,
-                        A::Report(i),
-                    )
-                } else {
-                    (
-                        w.p().scenarios[i].name.clone(),
-                        w.auto.page != 2 && i == w.auto.scene,
-                        A::Scene(i),
-                    )
-                };
-                if !text.to_lowercase().contains(&q) {
-                    continue;
-                }
-                let row = r(area.x + 2., y, area.w - 4., 33.);
-                if row.bottom() >= area.y && row.y < area.bottom() {
-                    if on || u.hover(row) {
-                        u.fill(row, if on { PALE } else { WHITE }, 10.)
-                    }
-                    u.icon(
-                        r(row.x + 14., y + 9., 15., 15.),
-                        if is_report { "file" } else { "play" },
-                        if !is_report {
-                            ACCENT
-                        } else if w.p().reports[i].passed {
-                            GREEN
-                        } else {
-                            RED
-                        },
-                    );
-                    u.text(
-                        r(row.x + 36., y, row.w - 40., 33.),
-                        &text,
-                        13.,
-                        if on { ACCENT } else { INK },
-                        on,
-                    );
-                    u.hit(row, a);
-                }
-                y += 34.;
-            }
-            if len == 0 {
-                u.text(
-                    r(area.x + 21., y, area.w - 25., 30.),
-                    "暂无记录",
-                    12.,
-                    SOFT,
-                    false,
-                );
-                y += 30.
-            }
-            y += 10.;
-        }
-        let total = (y + w.tree_y - area.y).max(0.);
-        w.tree_y = w.tree_y.clamp(0., (total - area.h).max(0.));
-        u.scrollbar(area, total, w.tree_y);
-    } else {
-        crate::library::draw(u, w, area);
-    }
-    u.clip = u.f.bounds();
-    let foot = r(b.x + 12., b.bottom() - 44., b.w - 24., 34.);
-    u.line(foot.x, b.bottom() - 51., foot.w);
-    u.button(
-        foot,
-        if auto { "新建场景" } else { "新建接口" },
-        "plus",
-        false,
-        if auto { A::NewScene } else { A::New },
-    );
 }
-fn time(n: u64) -> String {
-    chrono::DateTime::from_timestamp(n as i64, 0)
-        .map(|v| {
-            v.with_timezone(&chrono::Local)
-                .format("%H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-fn folder(
-    u: &mut Ui,
-    area: Rect,
-    y: f32,
-    name: &str,
-    icon: &str,
-    len: usize,
-    w: &Work,
-) -> (bool, f32) {
-    let b = r(area.x + 3., y, area.w - 6., 32.);
-    let open = !w.folded.contains(name) || !w.filter.is_empty();
-    if b.bottom() >= area.y && b.y < area.bottom() {
-        if u.hover(b) {
-            u.fill(b, WHITE.alpha(0.9), 9.)
-        }
-        u.icon(
-            r(b.x + 5., b.y + 9., 13., 13.),
-            if open { "down" } else { "right" },
-            MUTED,
-        );
-        u.icon(
-            r(b.x + 23., b.y + 7., 17., 17.),
-            if icon == "folder" && open {
-                "open_folder"
-            } else {
-                icon
-            },
-            MUTED,
-        );
-        u.text(r(b.x + 48., y, b.w - 83., 32.), name, 13.4, INK, true);
-        u.center(
-            r(b.right() - 32., y, 30., 32.),
-            &len.to_string(),
-            11.7,
-            SOFT,
-            false,
-        );
-        u.hit(b, A::Folder(name.to_owned()));
-        if w.nav == 1 && icon == "history" && len > 0 && u.hover(b) {
-            let trash = r(b.right() - 31., y + 2., 28., 28.);
-            u.fill(trash, WHITE, 9.);
-            u.tool(trash, "trash", A::ClearReports, "清空运行报告");
-        }
-    }
-    (open, 34.)
-}
-
 fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
+    if w.landing {
+        return crate::projects::landing(u, b);
+    }
     let x = b.x;
     let y = b.y;
     let right = b.right();
@@ -912,7 +735,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
 fn footer(u: &mut Ui, w: &Work, b: Rect) {
     u.line(b.x + 6., b.y, b.w - 12.);
     let mut x = b.x + 15.;
-    if w.hidden && w.nav < 2 {
+    if w.hidden && matches!(w.nav, 0 | 1 | 4) {
         u.tool(r(x - 5., b.y + 2., 29., 29.), "panel", A::Panel, "展开侧栏");
         x += 31.
     }
