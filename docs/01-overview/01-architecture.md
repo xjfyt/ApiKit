@@ -7,7 +7,7 @@
 > - `crates/apikit-core/src/` — 数据模型、存储、传输和自动化
 >
 > **维护提示** — 工作区拆分、执行入口、请求生命周期或持久化边界变化时更新。
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ## 一、从入口定位实现
 
@@ -18,6 +18,9 @@
 | `src/library.rs`、`src/tabs.rs`、`src/palette.rs` | 组织项目内目录、工作标签和搜索命令 |
 | `src/request.rs`、`src/response.rs`、`src/snippets.rs` | 编辑请求、查看返回数据和生成客户端代码 |
 | `src/request/path.rs`、`src/completion.rs`、`src/schema.rs` | 从 URL 派生路径列表，在光标位置补全字段，独立编辑结构草稿 |
+| `src/request/details/design.rs`、`src/request/details/preview.rs` | 草稿中的请求与响应结构、独立滚动的实时文档和整页预览 |
+| `crates/apikit-core/src/contract.rs` | 共用 JSON 校验器，仅解析传入的项目模型，诊断省略正文值 |
+| `src/automation/graph.rs`、`crates/apikit-core/src/runner/plan.rs` | 显示场景控制流，预检分支关系及循环边界，按行展开调用和等待预算 |
 | `src/automation/drag.rs`、`src/automation/report/trend.rs` | 处理步骤拖动，在本机按场景标识查找历史报告 |
 | `src/scheduler/batch.rs` | 限制同时运行的场景数，按编排顺序收集结果，区分套件总耗时和场景合计 |
 | `src/protocol.rs`、`src/realtime.rs` | 组装 GraphQL 和 MCP HTTP 草稿，管理 WebSocket 和 Socket.IO 的独立会话 |
@@ -30,9 +33,10 @@
 
 ## 二、一次发送如何更新窗口
 
-1. 桌面端记录标签标识、请求票据和发送时的参数，后台任务执行网络请求。重新排序不会改变票据。
+1. 桌面端记录标签标识、请求票据和发送时的参数，后台任务执行网络请求。涉及结构的请求保留发送时的项目模型，用于响应校验、历史脱敏和请求代码。重新排序不会改变票据。
 2. 流式响应按序解析。桌面预览队列只保留待处理的最新进度，最终响应经单独的完成事件更新。切换标签时后台任务可以继续完成。
 3. 工作台按项目、标签和票据核对结果，以免过期事件写入其他标签。发送记录与[内存中的响应正文](../04-modules/02-responses.md)有不同生命周期。退出和项目切换时的本地保存范围见[本机数据](../03-config/01-local-data.md)。
+4. 场景通过共用执行器判断 IF，保留判断结果供紧邻的 ELSE 使用。每一轮都重新求值。报告独立保存数据行、步骤、循环轮次和单步重复次数。定时任务将模型纳入确认快照，模型变更后停止后续调度。
 
 ## 三、本机项目与协作副本
 
