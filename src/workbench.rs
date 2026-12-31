@@ -139,6 +139,7 @@ pub struct Popup {
     pub offset: f32,
 }
 pub struct Work {
+    pub tab_drag: crate::tabs::Drag,
     pub projects: Vec<Project>,
     pub project: usize,
     pub tabs: Vec<Tab>,
@@ -218,6 +219,7 @@ impl Work {
             projects,
             project,
             tabs: vec![],
+            tab_drag: Default::default(),
             active: 0,
             nav: 0,
             auto: Automation::default(),
@@ -302,6 +304,7 @@ impl Work {
         }
     }
     fn restore(&mut self) {
+        self.tab_drag = Default::default();
         self.tabs.clear();
         self.active = 0;
         let pid = self.p().id.clone();
@@ -899,6 +902,7 @@ impl Work {
             }
         }
         match action {
+            A::Reorder(from, to) => crate::tabs::reorder(self, from, to),
             A::Idle
             | A::Focus(_)
             | A::Window(_)

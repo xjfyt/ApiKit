@@ -1,7 +1,7 @@
 use super::*;
 use apikit_core::{Vars, http, runner};
 use tokio_util::sync::CancellationToken;
-fn fixture() -> (tokio::runtime::Runtime, App) {
+pub(crate) fn fixture() -> (tokio::runtime::Runtime, App) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -10,7 +10,7 @@ fn fixture() -> (tokio::runtime::Runtime, App) {
     let w = Work::new(rt.handle().clone(), None, true).unwrap();
     (rt, App::new(w))
 }
-fn snap(g: &mut Renderer, app: &mut App, name: &str) {
+pub(crate) fn snap(g: &mut Renderer, app: &mut App, name: &str) {
     g.invalidate();
     assert!(g.draw(|f| view::paint(f, &mut app.io, &mut app.work)));
     if let Some(folder) = std::env::var_os("APIKIT_SNAPSHOTS") {
@@ -630,4 +630,117 @@ fn visual_response_workflow_and_media_drafts() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn reorder_drag_and_keyboard_keep_the_request_and_pending_result_together() {
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(1350., 810., 1., WHITE, None, None).unwrap();
+    app.act(A::New);
+    let draft = app.work.tab().uid.clone();
+    app.work
+        .change(&F::Url, "https://example.invalid/草稿".into());
+    app.act(A::New);
+    let current = app.work.tab().uid.clone();
+    let token = CancellationToken::new();
+    app.work.t().running = Some(("local".into(), token.clone()));
+    snap(&mut g, &mut app, "tabs");
+    let first = app.io.hits.rect_of(&A::Tab(0)).unwrap();
+    let last = app.io.hits.rect_of(&A::Tab(2)).unwrap();
+    let y = first.y + 16.;
+    app.moved(last.x + 36., y);
+    app.pointer_down(last.x + 36., y);
+    app.moved(first.x + 20., y);
+    snap(&mut g, &mut app, "tabs-dragging");
+    app.pointer_up(first.x + 20., y);
+    assert_eq!(app.work.active, 0);
+    assert_eq!(app.work.tab().uid, current);
+    assert!(!token.is_cancelled());
+    assert_eq!(app.work.tabs[2].uid, draft);
+    assert!(app.work.tabs[2].dirty);
+    app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    app.key(Key::Named(NamedKey::Tab), None, false);
+    assert_eq!(app.work.tab().uid, draft);
+    app.modifiers = ModifiersState::CONTROL;
+    app.key(Key::Named(NamedKey::Tab), None, false);
+    assert_eq!(app.work.tab().uid, current);
+    snap(&mut g, &mut app, "tabs-sorted");
+    app.context_menu();
+    assert!(
+        app.work
+            .popup
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|(_, a)| *a == A::Reorder(0, 2))
+    );
+    app.act(A::Dismiss);
+    app.act(A::Close(0));
+    assert!(token.is_cancelled());
+    assert_eq!(app.work.tabs[1].uid, draft);
+    app.act(A::Close(1));
+    assert_eq!(app.work.modal, Some(Modal::Close(1)));
+    app.act(A::Dismiss);
+    assert!(app.work.tabs[1].dirty);
+}
+
+#[test]
+fn response_pointer_selection_context_menu_fold_and_select_all() {
+    use response::{Action, ReadAction};
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(1350., 810., 1., WHITE, None, None).unwrap();
+    let body = r#"{"data":{"inventory":[{"id":"A17","name":"雾蓝方格笔记本","price":19.90},{"id":"B12","name":"浅灰帆布笔袋","price":25.90}],"total":45.80},"status":"ok"}"#;
+    app.work.t().response = Some(apikit_core::Response {
+        status: 200,
+        size: body.len(),
+        body: body.into(),
+        ..Default::default()
+    });
+    app.act(A::Expand);
+    snap(&mut g, &mut app, "reader-start");
+    let row = app.io.hits.rect_of(&A::Resp(Action::Hover(5))).unwrap();
+    let x = row.x + 78.;
+    let y = row.y + 8.;
+    app.moved(x, y);
+    app.pointer_down(x, y);
+    app.moved(x + 260., y);
+    app.pointer_up(x + 260., y);
+    assert!(
+        app.work
+            .tab()
+            .view
+            .read_selected()
+            .unwrap()
+            .contains("笔记本")
+    );
+    app.moved(x + 110., y);
+    app.context_menu();
+    let menu = app.work.popup.as_ref().unwrap();
+    assert!(
+        menu.items
+            .iter()
+            .any(|(label, _)| label == "复制 JSON 路径")
+    );
+    assert!(menu.items.iter().any(|(label, _)| label == "复制选中文本"));
+    snap(&mut g, &mut app, "reader");
+    app.act(A::Dismiss);
+    let btn = A::Resp(Action::Read(ReadAction::Fold(2)));
+    app.act(btn);
+    snap(&mut g, &mut app, "reader-folded");
+    assert!(app.io.hits.rect_of(&A::Resp(Action::Hover(5))).is_none());
+    app.modifiers = if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL
+    };
+    app.key(Key::Character("a".into()), None, false);
+    assert!(
+        app.work
+            .tab()
+            .view
+            .read_selected()
+            .unwrap()
+            .contains("笔袋")
+    );
 }

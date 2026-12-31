@@ -15,6 +15,7 @@ use motion::Part;
 mod request;
 mod response;
 mod sidepages;
+mod tabs;
 mod ui;
 mod view;
 mod workbench;
@@ -156,7 +157,6 @@ impl App {
             self.work.toast.as_ref().map(|t| t.1),
         );
         match a {
-            A::Panel => self.io.motion.start(Part::Sidebar),
             A::Page(_)
             | A::Tab(_)
             | A::Open(_)
@@ -170,7 +170,7 @@ impl App {
                 | response::Action::Section(_)
                 | response::Action::Insight(_)
                 | response::Action::Locate(_)
-                | response::Action::Split
+                | response::Action::Duel(response::DuelAction::Select(_))
                 | response::Action::Media(_)
                 | response::Action::Events(
                     response::EventAction::Open(_) | response::EventAction::Close,
@@ -289,6 +289,11 @@ impl App {
         if key == Key::Named(NamedKey::Escape) {
             if modal || self.work.popup.is_some() {
                 self.act(A::Dismiss)
+            } else if self.work.tab_drag.cancel() {
+                self.drag = None;
+                self.io.pressed = None;
+            } else if self.work.nav == 0 && self.work.tab().view.search {
+                self.act(A::Resp(response::Action::Search));
             } else if self.work.nav == 1 && self.work.running.is_some() {
                 self.act(A::Run)
             } else if self.work.nav == 0 && self.work.tab().running.is_some() {
@@ -306,6 +311,17 @@ impl App {
             return;
         }
         if self.work.popup.is_some() {
+            return;
+        }
+        if !modal
+            && self.work.nav == 0
+            && key == Key::Named(NamedKey::Tab)
+            && self.modifiers.control_key()
+        {
+            let n = self.work.tabs.len();
+            self.act(A::Tab(
+                (self.work.active + if shift { n - 1 } else { 1 }) % n,
+            ));
             return;
         }
         if key == Key::Named(NamedKey::Tab)
@@ -333,6 +349,25 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
+        if cmd
+            && !repeat
+            && !modal
+            && self.io.focus.is_none()
+            && self.work.nav == 0
+            && self.work.popup.is_none()
+            && self.work.tab().draft.is_none()
+            && let Key::Character(c) = &key
+        {
+            if c.eq_ignore_ascii_case("c")
+                && let Some(text) = self.work.tab().view.read_selected()
+            {
+                self.act(A::Copy(text.to_owned()));
+                return;
+            }
+            if c.eq_ignore_ascii_case("a") && self.work.t().view.read_select_all() {
+                return;
+            }
+        }
         if !modal
             && self.io.focus.is_none()
             && self.work.nav == 0
@@ -444,6 +479,49 @@ impl App {
             }
         }
     }
+    fn cancel_drag(&mut self) {
+        if matches!(self.drag.take(), Some(A::Resp(response::Action::Hover(_)))) {
+            self.work
+                .t()
+                .view
+                .read_release(self.io.cursor.0, self.io.cursor.1);
+        }
+        self.work.tab_drag.cancel();
+        self.io.pressed = None;
+    }
+    fn context_menu(&mut self) {
+        if self.work.modal.is_some() || self.work.nav != 0 {
+            return;
+        }
+        self.cancel_drag();
+        if self.work.popup.take().is_some() {
+            return;
+        }
+        let (x, y) = self.io.cursor;
+        let w = &self.work;
+        let action = if w.tab_area.contains(x, y) {
+            match self.io.hits.at(x, y) {
+                Some(A::Tab(i) | A::Close(i) | A::TogglePin(i)) => tabs::menu(w, *i),
+                _ => None,
+            }
+        } else if w.resp_area.contains(x, y)
+            && w.tab().draft.is_none()
+            && matches!(
+                self.io.hits.at(x, y),
+                Some(A::Resp(
+                    response::Action::Hover(_)
+                        | response::Action::Read(response::ReadAction::Fold(_))
+                ))
+            )
+        {
+            w.tab().view.read_menu(x, y)
+        } else {
+            None
+        };
+        if let Some(a) = action {
+            self.dispatch(a, r(x, y, 1., 1.));
+        }
+    }
     fn mouse(&mut self, state: ElementState, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             return;
@@ -454,39 +532,90 @@ impl App {
                 let _ = window.drag_resize_window(dir);
                 return;
             }
-            let h = self.io.hits.at(x, y).cloned().unwrap_or(A::Idle);
-            if let Some(hit) = self.io.hits.hit_rect_at(x, y) {
-                self.io.motion.press(hit);
-            }
-            self.io.pressed = Some(h.clone());
-            self.drag = Some(h.clone());
-            match h {
-                A::Drag => {
-                    self.drag = None;
-                    self.io.pressed = None;
-                    let _ = window.drag_window();
-                }
-                A::Focus(_) => self.dispatch(h, Rect::default()),
-                _ => {}
-            }
-        } else {
-            let Some(a) = self.drag.take() else { return };
-            self.io.pressed = None;
-            if matches!(
-                a,
-                A::Focus(_) | A::ResizeResponse | A::ResizeSide | A::ResizeEvents
-            ) {
-                return;
-            }
-            if self.io.hits.at(x, y).cloned().unwrap_or(A::Idle) == a {
-                match a {
-                    A::Window(0) => window.set_minimized(true),
-                    A::Window(1) => window.set_maximized(!window.is_maximized()),
-                    A::Window(_) => self.close(event_loop),
-                    _ => self.dispatch(a, self.io.hits.hit_rect_at(x, y).unwrap_or_default()),
-                }
+            self.pointer_down(x, y);
+        } else if let Some(button) = self.pointer_up(x, y) {
+            match button {
+                0 => window.set_minimized(true),
+                1 => window.set_maximized(!window.is_maximized()),
+                _ => self.close(event_loop),
             }
         }
+    }
+    fn pointer_down(&mut self, x: f32, y: f32) {
+        let h = self.io.hits.at(x, y).cloned().unwrap_or(A::Idle);
+        if let Some(hit) = self.io.hits.hit_rect_at(x, y) {
+            self.io.motion.press(hit);
+        }
+        self.io.pressed = Some(h.clone());
+        self.drag = Some(h.clone());
+        match h {
+            A::Tab(i) => {
+                if let Some(tab) = self.work.tabs.get(i) {
+                    self.work.tab_drag.begin(i, &tab.uid, x, y);
+                }
+            }
+            A::Resp(response::Action::Hover(_)) => {
+                if self
+                    .work
+                    .t()
+                    .view
+                    .read_press(x, y, self.modifiers.shift_key())
+                {
+                    self.io.focus = None;
+                    self.io.pending = None;
+                }
+            }
+            A::Resp(response::Action::Replay(response::ReplayAction::Seek)) => {
+                self.io.focus = None;
+                self.io.pending = None;
+                self.work.t().view.seek_replay(x);
+            }
+            A::Drag => {
+                self.drag = None;
+                self.io.pressed = None;
+                if let Some(window) = &self.window {
+                    let _ = window.drag_window();
+                }
+            }
+            A::Focus(_) => self.dispatch(h, Rect::default()),
+            _ => {}
+        }
+    }
+    fn pointer_up(&mut self, x: f32, y: f32) -> Option<u8> {
+        let a = self.drag.take()?;
+        self.io.pressed = None;
+        if let Some(action) = self
+            .work
+            .tab_drag
+            .release(&self.work.tabs, self.work.tab_area)
+        {
+            self.dispatch(action, Rect::default());
+            return None;
+        }
+        if matches!(a, A::Resp(response::Action::Hover(_))) && self.work.t().view.read_release(x, y)
+        {
+            return None;
+        }
+        if matches!(
+            a,
+            A::Resp(response::Action::Replay(response::ReplayAction::Seek))
+        ) {
+            self.work.t().view.seek_replay(x);
+            return None;
+        }
+        if matches!(
+            a,
+            A::Focus(_) | A::ResizeResponse | A::ResizeSide | A::ResizeEvents
+        ) {
+            return None;
+        }
+        if self.io.hits.at(x, y).cloned().unwrap_or(A::Idle) == a {
+            if let A::Window(button) = a {
+                return Some(button);
+            }
+            self.dispatch(a, self.io.hits.hit_rect_at(x, y).unwrap_or_default());
+        }
+        None
     }
     fn moved(&mut self, x: f32, y: f32) -> bool {
         let old = self.io.cursor;
@@ -499,14 +628,23 @@ impl App {
                 match target {
                     Some(A::ResizeSide | A::ResizeEvents) => CursorIcon::ColResize,
                     Some(A::ResizeResponse) => CursorIcon::RowResize,
-                    Some(A::Focus(_)) => CursorIcon::Text,
+                    Some(A::Focus(_) | A::Resp(response::Action::Hover(_))) => CursorIcon::Text,
                     None | Some(A::Idle | A::Drag) => CursorIcon::Default,
                     _ => CursorIcon::Pointer,
                 }
             };
             window.set_cursor(icon);
         }
+        if self.work.tab_drag.moved(x, y) {
+            return true;
+        }
         match self.drag.as_ref() {
+            Some(A::Resp(response::Action::Hover(_))) => {
+                self.work.t().view.read_drag(x, y);
+            }
+            Some(A::Resp(response::Action::Replay(response::ReplayAction::Seek))) => {
+                self.work.t().view.seek_replay(x);
+            }
             Some(A::Focus(_)) => {
                 if let Some(f) = &mut self.io.focus {
                     f.editor.click(x, y, true)
@@ -529,7 +667,13 @@ impl App {
                     self.io.motion.point(self.io.hits.hit_rect_at(x, y));
                     self.hovered = Instant::now()
                 }
-                return changed;
+                return changed
+                    || matches!(
+                        target,
+                        Some(A::Resp(response::Action::Replay(
+                            response::ReplayAction::Seek
+                        )))
+                    );
             }
         }
         true
@@ -671,8 +815,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::Focused(active) => {
                 self.io.active = active;
                 if !active {
-                    self.drag = None;
-                    self.io.pressed = None;
+                    self.cancel_drag();
                     self.modifiers = ModifiersState::empty()
                 }
                 if let Some(g) = &mut self.graphics {
@@ -691,6 +834,11 @@ impl ApplicationHandler<Event> for App {
                 button: MouseButton::Left,
                 ..
             } => self.mouse(state, el),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => self.context_menu(),
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-x * 34., -y * 34.),

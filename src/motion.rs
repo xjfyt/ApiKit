@@ -14,7 +14,6 @@ pub enum Part {
     Sheet,
     Popup,
     Toast,
-    Sidebar,
     Code,
 }
 
@@ -101,7 +100,7 @@ impl Motion {
         };
         let elapsed = self.now.saturating_duration_since(*start).as_secs_f32();
         let seconds = match part {
-            Part::Sheet | Part::Page | Part::Sidebar => 0.21,
+            Part::Sheet | Part::Page => 0.21,
             Part::Toast => 0.19,
             Part::Popup => 0.13,
             _ => 0.17,

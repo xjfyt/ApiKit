@@ -54,6 +54,7 @@ pub enum A {
     Env(environment::Action),
     Network(crate::network::Action),
     Resp(response::Action),
+    Reorder(usize, usize),
     Select(Vec<(String, A)>),
     Copy(String),
     AddRule(Rule),

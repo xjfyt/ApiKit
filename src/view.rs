@@ -67,8 +67,12 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     }
     top(&mut u, w, ww);
     let width = w.sidebar.min(ww - 799.);
-    let opening = u.io.motion.show(Part::Sidebar);
-    let reveal = if w.hidden { 1. - opening } else { opening };
+    let reveal = u
+        .slide(
+            "sidebar-reveal",
+            r(if w.hidden { 0. } else { 1. }, 0., 0., 0.),
+        )
+        .x;
     let side = if w.nav == 3 {
         (ww * 0.20).clamp(220., 254.).round()
     } else if w.nav < 2 {
@@ -721,73 +725,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         0.,
     );
     u.line(x, y + 48., b.w);
-    let widths = w
-        .tabs
-        .iter()
-        .map(|t| (u.width(t.name(), 13.3) + 98.).clamp(137., 224.))
-        .collect::<Vec<_>>();
-    let total = widths.iter().sum::<f32>();
-    if w.reveal_tab {
-        let sx = widths[..w.active].iter().sum::<f32>();
-        let end = sx + widths[w.active];
-        if sx < w.tab_x {
-            w.tab_x = sx
-        } else if end > w.tab_x + clip.w {
-            w.tab_x = end - clip.w
-        }
-        w.reveal_tab = false;
-    }
-    w.tab_x = w.tab_x.clamp(0., (total - clip.w).max(0.));
-    let mut xpos = left - w.tab_x;
-    u.clip = clip;
-    let selected = u.slide(
-        "request-label",
-        r(
-            widths[..w.active].iter().sum::<f32>() + 1.,
-            7.,
-            widths[w.active] - 6.,
-            34.,
-        ),
-    );
-    let focus = r(xpos + selected.x, y + selected.y, selected.w, selected.h);
-    u.glass(focus, 12.);
-    u.border(focus, ACCENT.alpha(0.17), 12.);
-    for (i, (tab, width)) in w.tabs.iter().zip(&widths).enumerate() {
-        let on = i == w.active;
-        let slot = r(xpos + 1., y + 7., width - 6., 34.);
-        xpos += width;
-        if slot.right() < clip.x || slot.x >= clip.right() {
-            continue;
-        }
-        if !on && u.hover(slot) {
-            u.fill(slot, WHITE.alpha(0.93), 10.)
-        }
-        u.hit(slot, A::Tab(i));
-        let m = &tab.request.method;
-        let mw = u.width(m, 11.3) + 3.;
-        u.text(
-            r(slot.x + 10., slot.y, mw, 34.),
-            m,
-            11.3,
-            method_color(m),
-            true,
-        );
-        u.text(
-            r(slot.x + 16. + mw, slot.y, slot.w - mw - 45., 34.),
-            tab.name(),
-            13.3,
-            if on { INK } else { MUTED },
-            on,
-        );
-        let close = r(slot.right() - 25., slot.y + 6., 22., 22.);
-        if tab.pinned {
-            u.icon(close.inset(4., 4.), "pin", ACCENT)
-        } else if (tab.dirty || tab.running.is_some()) && !u.hover(close) {
-            u.fill(close.inset(7.5, 7.5), ACCENT, 5.)
-        } else if on || u.hover(slot) {
-            u.tool(close, "close", A::Close(i), "关闭标签")
-        }
-    }
+    let (xpos, total) = crate::tabs::strip(u, w, clip);
     u.clip = b;
     let tools = xpos.min(clip.right());
     u.tool(r(tools, y + 10., 30., 29.), "plus", A::New, "新建快捷请求");
@@ -857,117 +795,15 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         u.hit(a, A::Page(*page))
     }
     let base = y + 49.;
+    let reveal = u
+        .slide(
+            "request-visible",
+            r(if w.expanded { 0. } else { 1. }, 0., 0., 0.),
+        )
+        .x;
     let mut split = base;
-    if !w.expanded {
-        let a = r(x + 17., base + 15., b.w - 232., 40.);
-        u.fill(a, Color::hex(0xf6f8fc), 12.);
-        u.border(a, if u.hover(a) { ACCENT.alpha(0.4) } else { LINE }, 12.);
-        let color = method_color(&t.request.method);
-        let method = r(a.x + 4., a.y + 4., 88., 32.);
-        u.fill(method, color.alpha(0.095), 9.);
-        u.center(
-            r(method.x + 2., method.y, 65., 32.),
-            &t.request.method,
-            13.6,
-            color,
-            true,
-        );
-        u.icon(
-            r(method.right() - 22., method.y + 9., 14., 14.),
-            "down",
-            color,
-        );
-        u.hit(
-            method,
-            A::Select(
-                ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-                    .into_iter()
-                    .map(|s| (s.into(), A::Method(s.into())))
-                    .collect(),
-            ),
-        );
-        u.input(
-            r(a.x + 96., a.y + 2., a.w - 100., 36.),
-            F::Url,
-            &t.request.url,
-            "输入请求地址或粘贴 cURL 命令",
-            false,
-            false,
-        );
-        let running = t.running.is_some();
-        u.button(
-            r(a.right() + 10., a.y, 99., 40.),
-            if running { "停止" } else { "发送" },
-            if running { "stop" } else { "send" },
-            true,
-            A::Send,
-        );
-        u.button(
-            r(a.right() + 118., a.y, 80., 40.),
-            "保存",
-            "save",
-            false,
-            A::Save,
-        );
-        let mut xx = x + 14.;
+    if reveal > 0. {
         let py = base + 64.;
-        if t.page < 8 {
-            let compact = b.w < 870.;
-            for (i, label) in [
-                "Params",
-                "Body",
-                "Headers",
-                "Cookies",
-                "Auth",
-                "前置操作",
-                "后置操作",
-                "设置",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let n = match i {
-                    0 => t.query.len(),
-                    2 => t.request.headers.len(),
-                    3 => t.request.cookies.len(),
-                    5 => t.request.pre.len(),
-                    6 => t.request.rules.len(),
-                    _ => 0,
-                };
-                let size = if compact { 12.4 } else { 13.3 };
-                let tw = u.width(label, size) + 2.;
-                let pw = if n > 0 { 20. } else { 0. };
-                let pad = if compact { 7. } else { 12. };
-                let a = r(xx, py, tw + pw + pad * 2., 36.);
-                let on = t.page == i;
-                if u.hover(a) {
-                    u.fill(a.inset(2., 4.), ACCENT.alpha(0.06), 9.)
-                }
-                let c = if on { ACCENT } else { MUTED };
-                u.text(r(xx + pad, py, tw + 3., 36.), label, size, c, on);
-                if n > 0 {
-                    let badge = r(xx + pad + tw + 4., py + 10., 17., 16.);
-                    u.fill(badge, if on { PALE } else { Color::hex(0xeef1f7) }, 6.);
-                    u.center(badge, &n.to_string(), 10., c, true);
-                }
-                if on {
-                    let underline =
-                        u.slide("request-tab", r(xx + pad, py + 34., a.w - 2. * pad, 2.5));
-                    u.fill(underline, ACCENT, 2.)
-                }
-                u.hit(a, A::Page(i));
-                xx += a.w;
-            }
-            if xx < right - 43. {
-                u.tool(
-                    r(right - 46., py + 3., 30., 30.),
-                    "code",
-                    A::CodeDraft,
-                    "从当前草稿生成代码",
-                )
-            }
-            u.line(x, py + 37., b.w);
-        }
         let top = if t.page < 8 { py + 38. } else { py };
         // The language switcher and at least three lines of code must fit
         // even if the normal response pane has been dragged nearly shut.
@@ -1001,30 +837,145 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         } else {
             ((b.bottom() - top) * w.split).clamp(64., max)
         };
-        split = (top + height).round();
-        w.req_area = r(x, top, b.w, split - top - 1.);
-        let mut a = w.req_area;
-        let shift = 6. * (1. - u.io.motion.show(Part::Request));
-        a.y += shift;
-        a.h -= shift;
-        let t = w.t();
-        u.layer(a, 1. - shift * 0.095, |ui| {
-            request::draw(ui, a, &t.request, &t.query, t.page, &mut t.scroll)
+
+        let full = (top + height).round();
+        split = base + ((full + 5. - base) * reveal).round();
+        let visible = r(x, base, b.w, split - base);
+        u.layer(visible, reveal, |u| {
+            let split = full;
+            let t = w.tab();
+            let a = r(x + 17., base + 15., b.w - 232., 40.);
+            u.fill(a, Color::hex(0xf6f8fc), 12.);
+            u.border(a, if u.hover(a) { ACCENT.alpha(0.4) } else { LINE }, 12.);
+            let color = method_color(&t.request.method);
+            let method = r(a.x + 4., a.y + 4., 88., 32.);
+            u.fill(method, color.alpha(0.095), 9.);
+            u.center(
+                r(method.x + 2., method.y, 65., 32.),
+                &t.request.method,
+                13.6,
+                color,
+                true,
+            );
+            u.icon(
+                r(method.right() - 22., method.y + 9., 14., 14.),
+                "down",
+                color,
+            );
+            u.hit(
+                method,
+                A::Select(
+                    ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+                        .into_iter()
+                        .map(|s| (s.into(), A::Method(s.into())))
+                        .collect(),
+                ),
+            );
+            u.input(
+                r(a.x + 96., a.y + 2., a.w - 100., 36.),
+                F::Url,
+                &t.request.url,
+                "输入请求地址或粘贴 cURL 命令",
+                false,
+                false,
+            );
+            let running = t.running.is_some();
+            u.button(
+                r(a.right() + 10., a.y, 99., 40.),
+                if running { "停止" } else { "发送" },
+                if running { "stop" } else { "send" },
+                true,
+                A::Send,
+            );
+            u.button(
+                r(a.right() + 118., a.y, 80., 40.),
+                "保存",
+                "save",
+                false,
+                A::Save,
+            );
+            let mut xx = x + 14.;
+            if t.page < 8 {
+                let compact = b.w < 870.;
+                for (i, label) in [
+                    "Params",
+                    "Body",
+                    "Headers",
+                    "Cookies",
+                    "Auth",
+                    "前置操作",
+                    "后置操作",
+                    "设置",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let n = match i {
+                        0 => t.query.len(),
+                        2 => t.request.headers.len(),
+                        3 => t.request.cookies.len(),
+                        5 => t.request.pre.len(),
+                        6 => t.request.rules.len(),
+                        _ => 0,
+                    };
+                    let size = if compact { 12.4 } else { 13.3 };
+                    let tw = u.width(label, size) + 2.;
+                    let pw = if n > 0 { 20. } else { 0. };
+                    let pad = if compact { 7. } else { 12. };
+                    let a = r(xx, py, tw + pw + pad * 2., 36.);
+                    let on = t.page == i;
+                    if u.hover(a) {
+                        u.fill(a.inset(2., 4.), ACCENT.alpha(0.06), 9.)
+                    }
+                    let c = if on { ACCENT } else { MUTED };
+                    u.text(r(xx + pad, py, tw + 3., 36.), label, size, c, on);
+                    if n > 0 {
+                        let badge = r(xx + pad + tw + 4., py + 10., 17., 16.);
+                        u.fill(badge, if on { PALE } else { Color::hex(0xeef1f7) }, 6.);
+                        u.center(badge, &n.to_string(), 10., c, true);
+                    }
+                    if on {
+                        let underline =
+                            u.slide("request-tab", r(xx + pad, py + 34., a.w - 2. * pad, 2.5));
+                        u.fill(underline, ACCENT, 2.)
+                    }
+                    u.hit(a, A::Page(i));
+                    xx += a.w;
+                }
+                if xx < right - 43. {
+                    u.tool(
+                        r(right - 46., py + 3., 30., 30.),
+                        "code",
+                        A::CodeDraft,
+                        "从当前草稿生成代码",
+                    )
+                }
+                u.line(x, py + 37., b.w);
+            }
+            let request_area = r(x, top, b.w, split - top - 1.);
+            w.req_area = request_area.intersect(visible);
+            let mut a = request_area;
+            let shift = 6. * (1. - u.io.motion.show(Part::Request));
+            a.y += shift;
+            a.h -= shift;
+            let t = w.t();
+            u.layer(a, 1. - shift * 0.095, |ui| {
+                request::draw(ui, a, &t.request, &t.query, t.page, &mut t.scroll)
+            });
+            let grip = r(x, split - 3., b.w, 9.);
+            u.fill(r(x, split, b.w, 5.), Color::hex(0xf1f3f8), 0.);
+            u.line(x, split, b.w);
+            u.fill(
+                r(x + b.w * 0.5 - 17., split + 1., 34., 3.),
+                if u.hover(grip) {
+                    ACCENT
+                } else {
+                    Color::hex(0xc8cde1)
+                },
+                2.,
+            );
+            u.hit(grip, A::ResizeResponse);
         });
-        let grip = r(x, split - 3., b.w, 9.);
-        u.fill(r(x, split, b.w, 5.), Color::hex(0xf1f3f8), 0.);
-        u.line(x, split, b.w);
-        u.fill(
-            r(x + b.w * 0.5 - 17., split + 1., 34., 3.),
-            if u.hover(grip) {
-                ACCENT
-            } else {
-                Color::hex(0xc8cde1)
-            },
-            2.,
-        );
-        u.hit(grip, A::ResizeResponse);
-        split += 5.;
     }
     w.resp_area = r(x, split, b.w, b.bottom() - split);
     let a = w.resp_area;
