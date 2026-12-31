@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, runtime::Handle, sync::Semaphore, time::timeout};
 
+mod contracts;
 mod models;
 mod visual;
 pub use models::add_model_examples;
@@ -104,6 +105,12 @@ const SHOP_GUIDE: &str = r"# 商店接入指南
 
 切换到「测试数据」可绑定「商品报价样本」，一次运行两组数据。
 
+## 分支与循环
+
+打开「订单管理 → 创建订单 → 设计」，检查下单参数和订单预览，再校验示例。尝试把示例里的 qty 改成字符串，查看类型提示。发送只会试算金额。
+
+在「自动化测试 → 分支与循环」查看流程图。第一行数据创建预览，第二行查询订单。分支各跑两轮，未选中的步骤会在报告中标为跳过。
+
 ## 测试套件
 
 打开「自动化测试 → 测试套件 → 商店回归」，按顺序运行报价校验和单价复查。单价复查会遍历两种商品，只有数量为 3 的一行才重复查询单价。报告中可核对条件跳过和每次请求。";
@@ -147,7 +154,7 @@ pub fn project(base: &str) -> Project {
         "模拟修改库存。输入 0 至 10000 的整数，结果仅用于本次预览。",
         "{\n  \"stock\": 18\n}",
     );
-    let create = request(
+    let mut create = request(
         ORDERS,
         "创建订单",
         "POST",
@@ -155,6 +162,7 @@ pub fn project(base: &str) -> Project {
         "按商品编号和数量试算订单，返回示例订单号，不扣减库存。",
         "{\n  \"itemId\": 42,\n  \"qty\": 2\n}",
     );
+    contracts::bind(&mut create);
     let order = request(
         ORDERS,
         "查询订单",
@@ -246,6 +254,7 @@ pub fn project(base: &str) -> Project {
             Row::new("expectedTotal", "3980"),
         ],
     };
+    let branch = contracts::scene(&list, &create, &order, &price);
     let mut project = Project {
         id: DEMO_ID.into(),
         name: "示例商店".into(),
@@ -293,9 +302,10 @@ pub fn project(base: &str) -> Project {
             scene_ids: vec![scenario.id.clone(), recheck.id.clone()],
             stop_on_fail: true,
         }],
-        scenarios: vec![scenario, recheck],
+        scenarios: vec![scenario, recheck, branch],
         ..Project::default()
     };
+    contracts::models(&mut project);
     add_model_examples(&mut project);
     project
 }
@@ -472,9 +482,11 @@ mod tests {
             let slots = slots.clone();
             let req = req.clone();
             let vars = p.values();
+            let models = p.models.clone();
             jobs.spawn(async move {
                 let _slot = slots.acquire().await.unwrap();
-                let result = http::execute(&req, &vars, CancellationToken::new()).await;
+                let result =
+                    http::execute_with_models(&req, &vars, CancellationToken::new(), &models).await;
                 (req, result)
             });
         }
