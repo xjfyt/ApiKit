@@ -8,7 +8,8 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use std::{fs, path::Path, time::Duration};
 
 mod privacy;
-pub use privacy::{PRIVATE, has_private, redact, sanitized, sensitive};
+pub(crate) use privacy::redact_for_code;
+pub use privacy::{PRIVATE, has_private, redact, redact_with_models, sanitized, sensitive};
 
 #[cfg(test)]
 mod tests;
@@ -227,9 +228,18 @@ pub fn save_session(json: &str) -> Result<(), String> {
 
 /// A replayable, unexpanded draft; never records the response body or headers.
 pub fn history(req: &Request, resp: &Response) -> History {
+    history_with_models(req, resp, &Default::default())
+}
+
+/// Filter the body using project schemas before discarding design metadata.
+pub fn history_with_models(
+    req: &Request,
+    resp: &Response,
+    models: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> History {
     History {
         created: now(),
-        request: privacy::history_request(req),
+        request: privacy::history_request(req, models),
         status: resp.status,
         elapsed_ms: resp.elapsed_ms,
         size: resp.size,

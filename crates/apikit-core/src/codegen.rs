@@ -4,6 +4,8 @@
 //! Capture [public_vars] together with the request when sending. A response
 //! can then present the same target even if a user edits the original tab.
 use crate::{Project, Request, Vars, http, store};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 mod extra;
 mod other;
@@ -87,7 +89,13 @@ pub fn public_vars(project: &Project) -> Vars {
 /// response data, saved examples, assertion literals or attachment paths
 /// in the snapshot. Any private marker must remain usable as a placeholder.
 pub fn public_request(req: &Request) -> Request {
-    let mut safe = store::redact(&Request {
+    public_request_with_models(req, &BTreeMap::new())
+}
+
+/// Use the matching project revision to resolve private fields while building
+/// the snapshot. Neither the models nor the schema travel with the snippet.
+pub fn public_request_with_models(req: &Request, models: &BTreeMap<String, Value>) -> Request {
+    let draft = Request {
         method: req.method.clone(),
         url: req.url.clone(),
         headers: req.headers.clone(),
@@ -100,6 +108,7 @@ pub fn public_request(req: &Request) -> Request {
             String::new()
         },
         body_kind: req.body_kind.clone(),
+        request_schema: req.request_schema.clone(),
         body: if matches!(req.body_kind.as_str(), "json" | "xml" | "text") {
             req.body.clone()
         } else {
@@ -113,7 +122,8 @@ pub fn public_request(req: &Request) -> Request {
         timeout_ms: req.timeout_ms,
         follow: req.follow,
         ..Request::default()
-    });
+    };
+    let mut safe = store::redact_for_code(draft, models);
     for rows in [
         &mut safe.headers,
         &mut safe.pre,

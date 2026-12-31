@@ -2,10 +2,13 @@
 //! Field names are a convenience heuristic; custom credentials should be marked
 //! explicitly, or supplied via a variable in a private environment row.
 
+mod schema;
+
 use super::{MAX_AGE, MAX_HISTORY, MAX_REPORTS};
 use crate::{Project, Request, Row, Vars, now};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
+use schema::Models;
 use serde_json::Value;
 use std::{cmp::Reverse, collections::BTreeSet, sync::LazyLock};
 
@@ -87,6 +90,9 @@ fn needs_mask(s: &str) -> bool {
 struct Filter {
     known: BTreeSet<String>,
     private: bool,
+    // Code snippets expand variables after taking a standalone snapshot.
+    // A template in a private field must not become a literal in that step.
+    for_code: bool,
 }
 
 impl Filter {
@@ -179,15 +185,19 @@ impl Filter {
         }
     }
 
-    fn json(&mut self, value: &mut Value, schema: bool, private: bool) -> bool {
-        if private && !schema && !value.is_null() {
+    fn private_sample(&mut self, value: &mut String) -> bool {
+        if needs_mask(value) || (self.for_code && !value.is_empty() && value != PRIVATE) {
+            self.mask_literal(value);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn json(&mut self, value: &mut Value, private: bool) -> bool {
+        if private && !value.is_null() {
             match value {
-                Value::String(s) => {
-                    if !needs_mask(s) {
-                        return false;
-                    }
-                    self.mask(s);
-                }
+                Value::String(s) => return self.private_sample(s),
                 v => {
                     *v = Value::String(PRIVATE.into());
                     self.private = true;
@@ -199,23 +209,12 @@ impl Filter {
         match value {
             Value::Object(map) => {
                 for (key, v) in map {
-                    // A schema property named "password" carries metadata. Keep
-                    // its type and constraints; only its literal samples are private.
-                    if schema
-                        && matches!(
-                            key.as_str(),
-                            "example" | "examples" | "const" | "enum" | "default"
-                        )
-                    {
-                        changed |= self.json(v, false, private);
-                    } else {
-                        changed |= self.json(v, schema, private || sensitive(key));
-                    }
+                    changed |= self.json(v, sensitive(key));
                 }
             }
             Value::Array(arr) => {
                 for v in arr {
-                    changed |= self.json(v, schema, private);
+                    changed |= self.json(v, false);
                 }
             }
             _ => {}
@@ -223,14 +222,14 @@ impl Filter {
         changed
     }
 
-    fn text(&mut self, s: &mut String, schema: bool) {
+    fn text(&mut self, s: &mut String) {
         if s.is_empty() || s == PRIVATE || !s.contains([':', '=', '<']) {
             return;
         }
         if s.trim_start().starts_with(['{', '['])
             && let Ok(mut doc) = serde_json::from_str::<Value>(s)
         {
-            if self.json(&mut doc, schema, false) {
+            if self.json(&mut doc, false) {
                 *s = doc.to_string();
             }
             return;
@@ -246,7 +245,7 @@ impl Filter {
         }
     }
 
-    fn request(&mut self, req: &mut Request, portable: bool) {
+    fn request(&mut self, req: &mut Request, portable: bool, models: &Models) {
         self.mask(&mut req.auth_value);
         if req.auth_kind == "basic" {
             self.mask(&mut req.auth_key);
@@ -283,6 +282,7 @@ impl Filter {
         if req.name.contains('?') || req.name.contains("://") {
             self.url(&mut req.name);
         }
+        let mut body = None;
         if req.body_kind == "binary" {
             if portable {
                 req.body.clear();
@@ -301,10 +301,10 @@ impl Filter {
             self.parameters(&req.body, &mut out);
             req.body = out;
         } else {
-            self.text(&mut req.body, false);
+            body = Some(&mut req.body);
         }
-        self.text(&mut req.example, false);
-        self.text(&mut req.schema, true);
+        self.contract(&mut req.request_schema, body, models);
+        self.contract(&mut req.schema, Some(&mut req.example), models);
         self.documentation(&mut req.description);
         for rule in &mut req.rules {
             // The expected field can hold the *name* of a capture variable.
@@ -314,7 +314,7 @@ impl Filter {
             if sensitive(&rule.path) || sensitive(&rule.capture) {
                 self.mask(&mut rule.expected);
             } else {
-                self.text(&mut rule.expected, false);
+                self.text(&mut rule.expected);
             }
         }
     }
@@ -335,7 +335,7 @@ impl Filter {
                     url
                 })
                 .into_owned();
-            self.text(&mut value, false);
+            self.text(&mut value);
             output.push_str(&value);
             output.push_str(&line[body.len()..]);
         }
@@ -350,7 +350,7 @@ impl Filter {
                 } else if v.contains("://") && !v.trim_start().starts_with(['{', '[']) {
                     self.url(v);
                 } else {
-                    self.text(v, false);
+                    self.text(v);
                 }
             }
         }
@@ -399,7 +399,7 @@ impl Filter {
             self.rows(&mut env.vars, false, portable);
         }
         for req in &mut out.requests {
-            self.request(req, portable);
+            self.request(req, portable, &p.models);
         }
         for scene in &mut out.scenarios {
             self.dataset(&mut scene.data);
@@ -415,7 +415,7 @@ impl Filter {
             self.documentation(&mut doc.body);
         }
         for model in out.models.values_mut() {
-            self.json(model, true, false);
+            self.schema(model, false, &p.models);
         }
         // The same definition may run with any environment. Protect private
         // variables even when the active environment does not define them.
@@ -463,15 +463,31 @@ impl Filter {
         {
             *value = "••••••".into();
         } else {
-            self.text(value, false);
+            self.text(value);
         }
     }
 }
 
 /// Redacted copy suitable for export. Local file bindings aren't portable.
 pub fn redact(req: &Request) -> Request {
+    redact_with_models(req, &Models::new())
+}
+
+/// Mask private variables before expansion and drop design-only metadata.
+pub(crate) fn redact_for_code(mut draft: Request, models: &Models) -> Request {
+    Filter {
+        for_code: true,
+        ..Default::default()
+    }
+    .request(&mut draft, true, models);
+    draft.request_schema = String::new();
+    draft
+}
+
+/// Apply privacy annotations from inline schemas and referenced project models.
+pub fn redact_with_models(req: &Request, models: &Models) -> Request {
     let mut out = req.clone();
-    Filter::default().request(&mut out, true);
+    Filter::default().request(&mut out, true, models);
     out
 }
 
@@ -490,7 +506,7 @@ pub fn has_private(p: &Project) -> bool {
 // An archive of 1,000 requests should not silently multiply a 10 MiB body
 // by 1,000. Never truncate a replayable payload; use the same missing-input
 // marker as credentials, requiring deliberate re-entry before transmission.
-pub(super) fn history_request(req: &Request) -> Request {
+pub(super) fn history_request(req: &Request, models: &Models) -> Request {
     const BODY_BUDGET: usize = 32 * 1024;
     let mut out = Request {
         id: req.id.clone(),
@@ -502,6 +518,8 @@ pub(super) fn history_request(req: &Request) -> Request {
         url: req.url.clone(),
         headers: req.headers.clone(),
         cookies: req.cookies.clone(),
+        // Only needed while filtering the payload, never retained for replay.
+        request_schema: req.request_schema.clone(),
         body_kind: req.body_kind.clone(),
         body: if req.body.len() > BODY_BUDGET {
             PRIVATE.into()
@@ -533,7 +551,8 @@ pub(super) fn history_request(req: &Request) -> Request {
             remaining -= row.value.len();
         }
     }
-    Filter::default().request(&mut out, true);
+    Filter::default().request(&mut out, true, models);
+    out.request_schema = String::new();
     out
 }
 
@@ -565,7 +584,7 @@ pub(super) fn summary(error: &str) -> String {
 fn safe_skip(error: &str) -> bool {
     matches!(
         error,
-        "步骤已停用" | "未满足执行条件" | "前序数据行未通过，场景已停止"
+        "步骤已停用" | "未满足执行条件" | "未进入 ELSE 分支" | "前序数据行未通过，场景已停止"
     ) || error
         .strip_prefix("第 ")
         .and_then(|s| s.strip_suffix(" 步未通过，本行已停止"))
@@ -591,7 +610,7 @@ pub(super) fn local_copy(p: &Project) -> (Project, bool) {
             status: h.status,
             size: h.size,
             elapsed_ms: h.elapsed_ms,
-            request: history_request(&h.request),
+            request: history_request(&h.request, &p.models),
             error: summary(&h.error),
         })
         .collect();
@@ -635,7 +654,7 @@ pub(super) fn session_is_safe(v: &Value) -> bool {
                     return false;
                 };
                 let mut filter = Filter::default();
-                filter.request(&mut req, false);
+                filter.request(&mut req, false, &Models::new());
                 if filter.private {
                     return false;
                 }

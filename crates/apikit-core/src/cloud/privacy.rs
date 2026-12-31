@@ -73,22 +73,38 @@ fn dataset(rows: &mut [Vars]) -> Result<(), String> {
     Ok(())
 }
 
-fn model(schema: &mut Value) -> Result<(), String> {
+fn model(schema: &mut Value) -> Result<bool, String> {
+    let mut changed = false;
     match schema {
-        Value::String(s) => mask(s),
+        Value::String(s) if private(s) => {
+            *s = store::PRIVATE.into();
+            changed = true;
+        }
         Value::Array(items) => {
             for item in items {
-                model(item)?;
+                changed |= model(item)?;
             }
         }
         Value::Object(props) => {
             for (key, item) in props {
                 label(key)?;
-                model(item)?;
+                changed |= model(item)?;
             }
         }
         _ => {}
     }
+    Ok(changed)
+}
+
+// Inspect decoded literals, including JSON escapes. A single machine-only
+// example must not destroy an otherwise reusable schema or change its $ref.
+fn schema(raw: &mut String) -> Result<(), String> {
+    if let Ok(mut value) = serde_json::from_str::<Value>(raw)
+        && model(&mut value)?
+    {
+        *raw = value.to_string();
+    }
+    mask(raw);
     Ok(())
 }
 
@@ -105,12 +121,13 @@ fn request(req: &mut Request) -> Result<(), String> {
     if req.body_kind.eq_ignore_ascii_case("binary") {
         req.body.clear();
     }
+    schema(&mut req.request_schema)?;
+    schema(&mut req.schema)?;
     for text in [
         &mut req.auth_key,
         &mut req.auth_value,
         &mut req.body,
         &mut req.example,
-        &mut req.schema,
         &mut req.description,
     ] {
         mask(text);

@@ -64,9 +64,100 @@ fn legacy_sqlite_projects_keep_default_module_and_revision() {
     assert!(p.modules.is_empty() && p.requests[0].module_id.is_empty());
     assert!(p.suites.is_empty());
     assert!(!p.requests[0].quick);
+    assert!(p.requests[0].request_schema.is_empty());
+    assert!(!p.requests[0].validate_response);
     db.save(&mut p).unwrap();
     assert_eq!(p.revision, 8);
     assert_eq!(db.projects().unwrap()[0], p);
+}
+
+#[test]
+fn private_samples_follow_model_references_without_losing_contracts() {
+    let mut p = project();
+    p.models.insert(
+        "User/v1".into(),
+        json!({
+            "type":"object",
+            "properties":{
+                "pin":{"type":"string","format":"password","examples":["MARKER","{{pin}}"]},
+                "example":{"writeOnly":true,"default":"MARKER","minLength":2},
+                "title":{"type":"string","default":"公开"}
+            },
+            "example":{"pin":"MARKER","example":"MARKER","title":"公开"}
+        }),
+    );
+    let user = json!({"$ref":"#/components/schemas/User~1v1"});
+    let sample = json!({"pin":"MARKER","example":"MARKER","title":"公开"});
+    let req = Request {
+        request_schema: json!({"type":"array","items":user,"default":[sample]}).to_string(),
+        schema: json!({"allOf":[user],"examples":[sample]}).to_string(),
+        validate_response: true,
+        body_kind: "json".into(),
+        body: json!([sample]).to_string(),
+        example: sample.to_string(),
+        ..Request::new()
+    };
+    p.history
+        .push(history_with_models(&req, &Response::default(), &p.models));
+    let h = &p.history[0].request;
+    assert!(h.request_schema.is_empty() && h.schema.is_empty() && h.example.is_empty());
+    assert!(!h.validate_response && !h.body.contains("MARKER"));
+    assert!(h.body.contains("公开"));
+    let clean = redact_with_models(&req, &p.models);
+    assert_eq!(clean.body, h.body);
+    assert_eq!(
+        clean.example,
+        json!({"pin":PRIVATE,"example":PRIVATE,"title":"公开"}).to_string()
+    );
+    assert!(
+        clean
+            .request_schema
+            .contains("#/components/schemas/User~1v1")
+    );
+    assert!(clean.validate_response);
+    p.requests.push(req);
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    assert!(db.save(&mut p).unwrap());
+    let saved = db.projects().unwrap().remove(0);
+    assert_eq!(saved.requests[0], clean);
+    assert!(!serde_json::to_string(&saved).unwrap().contains("MARKER"));
+    let properties = &saved.models["User/v1"]["properties"];
+    assert_eq!(properties["pin"]["examples"], json!([PRIVATE, "{{pin}}"]));
+    assert_eq!(properties["example"]["minLength"], 2);
+    assert_eq!(properties["title"]["default"], "公开");
+    let export = crate::import::export(&p).unwrap();
+    assert!(!export.contains("MARKER"));
+    assert_eq!(
+        crate::import::parse(&export).unwrap().0.models,
+        saved.models
+    );
+    assert_eq!(privacy::local_copy(&saved), (saved, false));
+}
+
+#[test]
+fn inline_contracts_protect_samples_in_drafts_and_history() {
+    let mut req = Request {
+        request_schema: json!({"properties":{"pin":{"writeOnly":true,"const":"MARKER"}}})
+            .to_string(),
+        body: json!({"pin":"MARKER","title":"公开"}).to_string(),
+        schema: json!({"format":"password","enum":["MARKER","{{pin}}"]}).to_string(),
+        example: "MARKER".into(),
+        ..Request::new()
+    };
+    let safe = redact(&req);
+    assert!(!privacy::session_is_safe(&json!(req)));
+    assert!(privacy::session_is_safe(&json!(safe)));
+    assert_eq!(safe.example, PRIVATE);
+    assert_eq!(safe.body, history(&req, &Response::default()).request.body);
+    assert_eq!(redact(&safe), safe);
+    req.body = r#"{"pin":"MARKER","n":{{n}}}"#.into();
+    assert_eq!(redact(&req).body, PRIVATE);
+    let recursive = json!({"$ref":"#/components/schemas/Cycle"});
+    req.request_schema = recursive.to_string();
+    req.body = json!({"pin":"MARKER"}).to_string();
+    let safe = redact_with_models(&req, &[("Cycle".into(), recursive)].into());
+    assert!(!serde_json::to_string(&safe).unwrap().contains("MARKER"));
 }
 
 #[test]
@@ -139,6 +230,8 @@ fn report_metadata_survives_but_only_fixed_skip_diagnostics_are_persisted() {
         "步骤已停用",
         "第 1 步未通过，本行已停止",
         "前序数据行未通过，场景已停止",
+        "未进入 ELSE 分支",
+        "未进入 ELSE 分支 MARKER",
         "未满足执行条件 MARKER",
         "第 MARKER 步未通过，本行已停止",
     ];
@@ -149,6 +242,7 @@ fn report_metadata_survives_but_only_fixed_skip_diagnostics_are_persisted() {
             .iter()
             .map(|s| StepResult {
                 iteration: 2,
+                cycle: 3,
                 state: "skip".into(),
                 error: s.to_string(),
                 ..Default::default()
@@ -159,8 +253,8 @@ fn report_metadata_survives_but_only_fixed_skip_diagnostics_are_persisted() {
     let report = privacy::local_copy(&p).0.reports.remove(0);
     assert_eq!(report.suite_id, "suite");
     assert_eq!(report.run_id, "run");
-    assert_eq!(report.steps[..4], p.reports[0].steps[..4]);
-    assert!(report.steps[4..].iter().all(|s| s.error == "请求未完成"));
+    assert_eq!(report.steps[..5], p.reports[0].steps[..5]);
+    assert!(report.steps[5..].iter().all(|s| s.error == "请求未完成"));
     assert!(sanitized(&p).reports.is_empty());
 }
 

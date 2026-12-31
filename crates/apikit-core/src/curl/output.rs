@@ -1,5 +1,7 @@
 use super::{FORM, encode_form, valid_header};
 use crate::{Request, store};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn quote(s: &str) -> String {
     // Opening another single-quoted segment after an escaped apostrophe also
@@ -23,7 +25,13 @@ fn header(out: &mut Vec<String>, name: &str, value: &str) {
 /// Copy a portable, redacted Bash command, never including local file paths.
 /// Unsupported inputs yield a comment instead of a partially runnable command.
 pub fn export(req: &Request) -> String {
-    let r = store::redact(req);
+    export_with_models(req, &BTreeMap::new())
+}
+
+/// Resolve project schemas locally before masking values for a shared command.
+/// An unresolved reference hides its data branch, leaving public peers intact.
+pub fn export_with_models(req: &Request, models: &BTreeMap<String, Value>) -> String {
+    let r = store::redact_for_code(req.clone(), models);
     if r.body_kind == "binary"
         || (r.body_kind == "multipart" && r.form.iter().any(|f| f.enabled && f.file))
     {

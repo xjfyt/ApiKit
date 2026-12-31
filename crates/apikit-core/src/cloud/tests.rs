@@ -72,6 +72,49 @@ fn fixture() -> Project {
 }
 
 #[test]
+fn contracts_and_branch_loops_round_trip_in_snapshots_and_deltas() {
+    let mut p = fixture();
+    let baseline = snapshot(&p).unwrap();
+    p.models.insert(
+        "Item".into(),
+        json!({
+            "properties":{"pin":{"format":"password","default":"MARKER"}}
+        }),
+    );
+    let req = &mut p.requests[0];
+    req.request_schema = r##"{"$ref":"#/components/schemas/Item","example":{"pin":"MARKER","name":"商品","site":"http://\u006cocalhost/"}}"##.into();
+    req.schema = json!({"properties":{"code":{"writeOnly":true,"example":"MARKER"}}}).to_string();
+    req.validate_response = true;
+    req.example = json!({"code":"MARKER","name":"商品"}).to_string();
+    p.scenarios[0].options = serde_json::from_value(json!([
+        {"op":"eq","variable":"page","expected":"1","loop_steps":2,"loop_count":3},
+        {"op":"else"}
+    ]))
+    .unwrap();
+    let clean = snapshot(&p).unwrap();
+    let req = &clean.requests[0];
+    let schema: serde_json::Value = serde_json::from_str(&req.request_schema).unwrap();
+    assert_eq!(schema["$ref"], "#/components/schemas/Item");
+    assert_eq!(
+        schema["example"],
+        json!({"pin":PRIVATE,"site":PRIVATE,"name":"商品"})
+    );
+    assert!(req.validate_response && req.schema.contains("writeOnly"));
+    assert_eq!(clean.scenarios[0].options, p.scenarios[0].options);
+    assert!(!serde_json::to_string(&clean).unwrap().contains("MARKER"));
+    let patch = delta::between(&baseline, &clean);
+    assert!(!patch.to_string().contains("MARKER"));
+    let downloaded = delta::apply(&baseline, patch).unwrap();
+    assert_eq!(snapshot(&local_copy(&downloaded).unwrap()).unwrap(), clean);
+    let exported = import::export(&p).unwrap();
+    let copy = import::parse(&exported).unwrap().0;
+    assert_eq!(copy.scenarios[0].options, p.scenarios[0].options);
+    p.scenarios[0].options[0].loop_steps = 1;
+    assert!(snapshot(&p).is_err());
+    assert!(import::export(&p).is_err());
+}
+
+#[test]
 fn grouped_conditions_keep_their_shape_but_exclude_local_inputs() {
     let mut p = fixture();
     p.scenarios[0].options.push(

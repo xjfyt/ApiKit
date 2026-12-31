@@ -205,6 +205,33 @@ fn sensitive_fields_are_marked_and_never_copied() {
 }
 
 #[test]
+fn standalone_curl_redacts_only_the_unresolved_branch_and_private_fields() {
+    let mut req = draft(
+        r#"--json '{"pin":"private-pin","data":{"code":"private-code"},"name":"public-title"}'"#,
+    );
+    req.request_schema = r##"{"properties":{"data":{"$ref":"#/components/schemas/User"},"pin":{"writeOnly":true}}}"##.into();
+    let command = export(&req);
+    assert!(!command.contains("private-"));
+    assert!(command.contains("public-title"));
+    assert_eq!(command.matches("__APIKIT_PRIVATE__").count(), 2);
+    assert!(req.body.contains("private-pin"));
+}
+
+#[test]
+fn curl_resolves_models_before_redacting_private_templates() {
+    let mut req = draft(r#"--json '{"code":"{{internal}}","name":"{{title}}","count":3}'"#);
+    req.request_schema = r##"{"$ref":"#/components/schemas/Item"}"##.into();
+    let models = serde_json::from_value(serde_json::json!({
+        "Item":{"properties":{"code":{"writeOnly":true},"name":{"type":"string"}}}
+    }))
+    .unwrap();
+    let command = export_with_models(&req, &models);
+    assert!(command.contains("{{title}}") && command.contains("count"));
+    assert!(command.contains(store::PRIVATE) && !command.contains("{{internal}}"));
+    assert!(!export(&req).contains("count"));
+}
+
+#[test]
 fn ignores_insecure_but_warns() {
     let (r, notes) = parse_with_warnings("curl -kL https://example.test").unwrap();
     assert!(r.follow);

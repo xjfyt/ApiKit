@@ -320,6 +320,7 @@ pub(super) fn summary(
                 } else {
                     let safe = store::redact(&Request {
                         body: req.body.clone(),
+                        request_schema: req.request_schema.clone(),
                         ..Default::default()
                     });
                     out.push('\n');

@@ -109,6 +109,83 @@ fn hides_private_fields_and_environment_before_and_after_expansion() {
 }
 
 #[test]
+fn linked_models_keep_public_fields_without_retaining_the_definition() {
+    let mut req = request();
+    req.request_schema = r##"{"$ref":"#/components/schemas/Order"}"##.into();
+    req.body =
+        r#"{"title":"book","lines":[{"code":"{{word}}","pin":"private-pin","sku":"P-1"}]}"#.into();
+    req.example = "private-example".into();
+    req.schema = "private-schema".into();
+    req.validate_response = true;
+    req.description = "private-description".into();
+    let models = serde_json::from_value(serde_json::json!({
+        "Order":{"properties":{"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}}}},
+        "Line":{"properties":{"pin":{"format":"password"},"code":{"writeOnly":true},"sku":{"type":"string"}}}
+    })).unwrap();
+    assert!(!public_request(&req).body.contains("book"));
+    let snapshot = public_request_with_models(&req, &models);
+    let serialized = serde_json::to_string(&snapshot).unwrap();
+    assert!(!serialized.contains("private-") && !serialized.contains("{{word}}"));
+    assert!(snapshot.request_schema.is_empty() && !snapshot.validate_response);
+    assert!(snapshot.schema.is_empty() && snapshot.example.is_empty());
+    let mut env = vars();
+    env.insert("word".into(), "private-code".into());
+    for i in 0..CLIENTS.len() {
+        let code = generate(&snapshot, &env, i).unwrap().code;
+        assert!(!code.contains("private-"));
+        assert!(code.contains("P-1") && code.contains("book") && code.contains(MASK));
+    }
+    assert!(req.body.contains("private-pin") && req.validate_response);
+    req.body = r#"{"title":"{{id}}","qty":{{qty}},"lines":[{"code":{{word}},"sku":"P-2"}]}"#.into();
+    let snapshot = public_request_with_models(&req, &models);
+    assert!(snapshot.body.contains("{{qty}}") && !snapshot.body.contains("{{word}}"));
+    let (wire, _) = Wire::prepare(&snapshot, &env).unwrap();
+    let body = serde_json::from_str::<Value>(&wire.body.unwrap()).unwrap();
+    assert_eq!(body["qty"], 2);
+    assert_eq!(body["title"], "a/b");
+    assert_eq!(body["lines"][0]["code"], MASK);
+    assert_eq!(body["lines"][0]["sku"], "P-2");
+    req.body = r#"{"title":"book","lines":{{payload}}}"#.into();
+    let snapshot = public_request_with_models(&req, &models);
+    assert!(snapshot.body.contains("book") && !snapshot.body.contains("{{payload}}"));
+}
+
+#[test]
+fn schema_privacy_holds_before_variable_expansion_for_every_client() {
+    let mut req = request();
+    req.request_schema = r##"{"properties":{"code":{"format":"password"},"data":{"$ref":"#/components/schemas/User"},"pin":{"writeOnly":true}}}"##.into();
+    req.body = r#"{"code":"{{word}}","pin":"private-pin","data":{"id":"private-id"},"title":"public-title"}"#.into();
+    let mut env = vars();
+    env.insert("word".into(), "private-value".into());
+    let snapshot = public_request(&req);
+    assert!(snapshot.request_schema.is_empty());
+    assert!(!snapshot.body.contains("private-") && !snapshot.body.contains("{{word}}"));
+    for i in 0..CLIENTS.len() {
+        let snippet = generate(&snapshot, &env, i).unwrap();
+        assert!(!snippet.code.contains("private-"));
+        assert!(snippet.code.contains("public-title") && snippet.code.contains(MASK));
+    }
+    req.body = r#"{"{{keyName}}":"private-derived"}"#.into();
+    env.insert("keyName".into(), "pin".into());
+    assert!(
+        !generate(&req, &env, 0)
+            .unwrap()
+            .code
+            .contains("private-derived")
+    );
+    req.body = "{{payload}}".into();
+    env.insert("payload".into(), r#"{"pin":"private-unquoted"}"#.into());
+    assert!(
+        !generate(&req, &env, 0)
+            .unwrap()
+            .code
+            .contains("private-unquoted")
+    );
+    req.request_schema = r#"{"format":"PASSWORD""#.into();
+    assert_eq!(public_request(&req).body, store::PRIVATE);
+}
+
+#[test]
 fn url_encoded_and_multipart_preserve_duplicate_names_and_mask_secrets() {
     let mut req = request();
     req.body_kind = "form".into();

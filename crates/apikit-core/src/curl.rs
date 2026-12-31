@@ -9,7 +9,7 @@ mod tests;
 
 use crate::{Request, Row, store};
 use lex::{Word, error};
-pub use output::export;
+pub use output::{export, export_with_models};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{HeaderName, HeaderValue};
 
