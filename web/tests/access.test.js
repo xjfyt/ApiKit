@@ -35,16 +35,20 @@ test('成员操作使用云端项目 ID，排除已加入和停用账号', async
   const ctx = fixture()
   const owner = { id: 'self', role: 'owner' }
   const disabled = { id: 'disabled', disabled: true }
-  assert.deepEqual(memberCandidates([owner, member, disabled], [owner]), [member])
+  const candidate = { id: member.id, username: member.username }
+  assert.deepEqual(memberCandidates([owner, candidate, candidate, disabled], [owner]), [candidate])
   await assert.rejects(changeAccess(ctx, 'members', 'remove', owner))
+  await assert.rejects(changeAccess(ctx, 'members', 'remove', candidate))
   await assert.rejects(changeAccess(ctx, 'members', 'add', disabled, { role: 'viewer' }))
+  await assert.rejects(changeAccess(ctx, 'members', 'add', member, { role: 'runner' }))
+  await assert.rejects(changeAccess(ctx, 'members', 'role', candidate, { role: 'editor' }))
   await assert.rejects(changeAccess(ctx, 'members', 'role', member, { role: 'owner' }))
-  await changeAccess(ctx, 'members', 'add', member, { role: 'viewer' })
+  await changeAccess(ctx, 'members', 'add', candidate, { role: 'viewer' })
   await changeAccess(ctx, 'members', 'role', member, { role: 'editor' })
   await changeAccess(ctx, 'members', 'remove', member)
   const path = '/api/projects/cloud/members/other'
   assert.deepEqual(ctx.calls, [
-    [path, { method: 'PUT', body: { role: 'viewer' } }],
+    [path, { method: 'PUT', body: { create_role: 'viewer' } }],
     [path, { method: 'PUT', body: { role: 'editor' } }],
     [path, { method: 'DELETE', body: {} }],
   ])
@@ -136,7 +140,7 @@ test('已加载项目中补齐的空步骤设置不算改动，非空设置的�
   ])
 })
 
-// Limit the fake DOM to the controls used by the list and version dialogs.
+// Keep focus and control state across input events without a browser.
 function panelStub() {
   const search = { value: '' }
   const fields = {}
@@ -146,31 +150,48 @@ function panelStub() {
     querySelector: key => ({ '.ac-resource-list': list, '.ac-fields': fields, input: search })[key],
     click(dataset) { this.onclick({ target: { closest: () => ({ dataset }) } }) },
   }
+  const controls = new Map()
+  const batch = {
+    querySelector(key) {
+      if (!controls.has(key)) controls.set(key, { focus() {} })
+      return controls.get(key)
+    },
+    get list() { return this.querySelector('.ac-candidates').innerHTML },
+    click(batch) { return this.onclick({ target: { closest: () => ({ dataset: { batch } }) } }) },
+    check(i, checked = true) { this.onchange({ target: { dataset: { pick: String(i) }, checked } }) },
+    search(value) { this.querySelector('[type=search]').oninput({ target: { value } }) },
+  }
   const dialog = {
-    diff,
+    diff, batch,
     showModal() { this.open = true },
-    close() { this.open = false },
+    close() { this.open = false; this.onclose?.() },
+    replaceChildren() { this.html = '' },
     set innerHTML(html) {
       if (this.form) this.form.isConnected = false
       this.error = {}
       this.form = { isConnected: true, querySelector: key => key === '[role=alert]' ? this.error : null, querySelectorAll: () => [] }
       this.html = html
     },
-    querySelector(name) { return name === 'form' ? this.form : name === '.ac-diff' ? diff : {} },
+    querySelector(name) { return ({ form: this.form, '.ac-diff': diff, '.ac-batch': batch })[name] || {} },
     async submit() { await this.form.onsubmit({ preventDefault() {} }) },
   }
   const panel = {
-    isConnected: true, dialog, results: {}, search: { value: '' }, filter: { value: '' },
+    isConnected: true, dialog, results: {}, search: { value: '', focus() {} }, filter: { value: '' },
+    roles: { querySelectorAll: () => [] }, status: { value: '' }, login: { value: '' }, reset: {},
     querySelector(name) {
       if (name === '.ac-panel') return this
       if (name === 'dialog') return dialog
       if (name === '.ac-results') return this.results
+      if (name === '.ac-roles') return this.roles
+      if (name === '[data-status]') return this.status
+      if (name === '[data-login]') return this.login
+      if (name === '[data-ac=reset]') return this.reset
       if (name === '[type=search]') return this.search
       if (name === '.ac-toolbar select') return this.filter
       return { value: '' }
     },
-    async click(ac, index) {
-      const button = { dataset: { ac, index } }
+    async click(ac, index, role) {
+      const button = { dataset: { ac, index, role } }
       await this.onclick({ target: { closest: () => button } })
     },
   }
@@ -185,6 +206,162 @@ test('无成员管理权限时只读取项目成员列表，不请求站点用�
     await mountAccess(panel, ctx, 'members')
     await panel.click('add')
     assert.deepEqual(ctx.calls, ['/api/projects/cloud/members'])
+  }
+})
+
+test('大目录直接翻页只访问可见的 25 行，筛选后仍保留原始行号', () => {
+  const ctx = fixture()
+  let reads = 0
+  const rows = new Proxy({ length: 100_000 }, {
+    get(target, key) {
+      if (key === 'length') return target.length
+      reads++
+      return { id: key, username: '成员' + key }
+    },
+  })
+  const page = renderRows(ctx, 'users', rows, '', '', 3999)
+  assert.equal(reads, 25)
+  assert.match(page, /成员99999/)
+  assert.match(page, /4000 \/ 4000/)
+  const users = Array.from({ length: 54 }, (_, i) => ({ id: 'u' + i, username: '组员' + i, sso: i % 2 }))
+  const filtered = renderRows(ctx, 'users', users, '组员', 'user', 1, null, { login: 'sso' })
+  assert.match(filtered, /data-index="51"/)
+  assert.doesNotMatch(filtered, /data-index="52"/)
+  assert.match(filtered, /共 27 项/)
+})
+
+test('人员目录按角色汇总，支持搜索、账号状态与登录方式组合及一键重置', async () => {
+  for (const section of ['members', 'users']) {
+    const ctx = fixture(), panel = panelStub()
+    const rows = [
+      { id: 'a', username: 'Kai', role: 'viewer', sso: true, disabled: true },
+      { id: 'b', username: 'Kat', role: 'viewer' },
+      { id: 'c', username: 'Kay', role: 'runner', admin: true, sso: true, disabled: true },
+      { id: 'd', username: 'Tom', role: 'viewer', sso: true, disabled: true },
+    ]
+    ctx.api = async () => ({ [section]: rows })
+    const html = renderAccess(ctx, section)
+    assert.match(html, /角色权限/)
+    assert.equal(html.includes('筛选登录方式'), section === 'users')
+    await mountAccess(panel, ctx, section)
+    assert.match(panel.roles.innerHTML, /全部<\/span><b>4/)
+    assert.match(panel.roles.innerHTML, /(?:查看者|普通用户)<\/span><b>3/)
+    await panel.click('role-filter', undefined, section === 'users' ? 'user' : 'viewer')
+    panel.search.value = ' ka '
+    panel.search.oninput()
+    assert.match(panel.results.innerHTML, /Kat/)
+    if (section === 'users') {
+      panel.login.value = 'sso'
+      panel.login.onchange()
+      assert.doesNotMatch(panel.results.innerHTML, /Kat/)
+    }
+    panel.status.value = 'disabled'
+    panel.status.onchange()
+    assert.match(panel.results.innerHTML, /Kai/)
+    assert.doesNotMatch(panel.results.innerHTML, /Kat|Tom|Kay/)
+    assert.equal(panel.reset.hidden, false)
+    await panel.click('reset')
+    assert.equal(panel.reset.hidden, true)
+    assert.match(panel.results.innerHTML, /Kay/)
+  }
+})
+
+async function invitation(onPut, count = 3, role = 'maintainer') {
+  const ctx = fixture(role), panel = panelStub()
+  ctx.user.admin = false
+  const users = Array.from({ length: count }, (_, i) => ({ id: 'u' + i, username: '同事' + i }))
+  users[0].username = '<名字>'
+  // Another maintainer added a member after we opened the panel.
+  let reads = 0
+  ctx.api = async (path, options) => {
+    if (path === '/api/users') return { users: [ctx.user, member, { ...member, id: 'x', disabled: true }, ...users] }
+    if (path === '/api/projects/cloud/members') return { members: ++reads === 1 ? [] : [member] }
+    ctx.calls.push([path, options])
+    await onPut(path, ctx)
+  }
+  await mountAccess(panel, ctx, 'members')
+  await panel.click('add')
+  return { ctx, panel, batch: panel.dialog.batch }
+}
+
+test('跨页选择账号，核对角色后逐人提交，只重试未完成项，不显示服务端原始错误', async () => {
+  const { ctx, panel, batch } = await invitation((path, ctx) => {
+    if (path.endsWith('/u1')) throw { status: 409 }
+    if (ctx.calls.length === 3) throw { status: 503, message: '原始报错' }
+  }, 27)
+  assert.equal(panel.dialog.open, true)
+  assert.match(batch.list, /&lt;名字&gt;/)
+  assert.doesNotMatch(batch.list, /本人|小张|同事25|<名字>/)
+  assert.doesNotMatch(batch.innerHTML, /value="maintainer"|value="owner"/)
+  batch.click('page')
+  assert.match(batch.list, /checked/)
+  batch.click('clear')
+  batch.check(0)
+  batch.check(1)
+  batch.click('next')
+  assert.match(batch.list, /同事25/)
+  batch.check(26)
+  batch.search('同事26')
+  assert.doesNotMatch(batch.list, /同事25/)
+  assert.match(batch.list, /checked/)
+  batch.onchange({ target: { name: 'role', value: 'runner' } })
+  batch.click('review')
+  batch.click('back')
+  batch.search('')
+  batch.onchange({ target: { name: 'only', checked: true } })
+  assert.doesNotMatch(batch.list, /同事25/)
+  batch.click('review')
+  assert.match(batch.innerHTML, /示例商店.*执行者/)
+  assert.match(batch.innerHTML, /确认添加 3 人/)
+  assert.deepEqual(ctx.calls, [])
+  await batch.click('confirm')
+  assert.match(batch.list, /已添加/)
+  assert.match(batch.list, /保留原角色/)
+  assert.match(batch.list, /未确认成功/)
+  assert.doesNotMatch(batch.list, /原始报错/)
+  assert.match(batch.innerHTML, /重试未完成的 1 人/)
+  batch.onchange({ target: { name: 'incomplete', checked: true } })
+  assert.match(batch.list, /同事26/)
+  assert.doesNotMatch(batch.list, /已添加|保留原角色/)
+  await batch.click('retry')
+  assert.deepEqual(ctx.calls, [0, 1, 26, 26].map(i => [
+    '/api/projects/cloud/members/u' + i, { method: 'PUT', body: { create_role: 'runner' } },
+  ]))
+  assert.doesNotMatch(batch.innerHTML, /重试/)
+  assert.match(batch.innerHTML, /已添加 2 人 · 已在项目中 1 人/)
+  batch.click('close')
+  assert.equal(panel.dialog.open, false)
+})
+
+test('停止添加保留已完成条目，重复确认不并发写入', async () => {
+  const { ctx, batch } = await invitation(() => {})
+  batch.click('page')
+  batch.click('review')
+  const run = batch.click('confirm')
+  batch.click('confirm')
+  batch.click('stop')
+  await run
+  assert.equal(ctx.calls.length, 1)
+  assert.match(batch.innerHTML, /未完成 2 人/)
+  await batch.click('retry')
+  assert.deepEqual(ctx.calls.map(([path]) => path.slice(-2)), ['u0', 'u1', 'u2'])
+})
+
+test('旧服务端、权限变更或切换项目会停止批次，不会回退到覆盖角色的请求', async () => {
+  for (const stop of [
+    () => { throw { status: 422 } },
+    () => { throw { status: 403 } },
+    ctx => { ctx.meta.role = 'editor' },
+    ctx => { ctx.meta.id = 'another' },
+    ctx => { ctx.user = null },
+  ]) {
+    const { ctx, batch } = await invitation((_, ctx) => stop(ctx))
+    batch.click('page')
+    batch.click('review')
+    await batch.click('confirm')
+    assert.deepEqual(ctx.calls, [
+      ['/api/projects/cloud/members/u0', { method: 'PUT', body: { create_role: 'viewer' } }],
+    ])
   }
 })
 

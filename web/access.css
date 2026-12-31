@@ -15,7 +15,19 @@
   white-space: nowrap;
 }
 .ac-note { color: var(--muted); margin: 7px 0 22px; }
-.ac-toolbar { margin-bottom: 12px; }
+.ac-distribution { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 14px; margin: -7px 0 15px; }
+.ac-roles { display: flex; gap: 4px; flex-wrap: wrap; }
+.ac-roles button, .ac-guide summary { color: var(--muted); font-size: 12px; border-radius: 8px; padding: 5px 8px; }
+.ac-roles button { display: inline-flex; align-items: center; gap: 6px; }
+.ac-roles b { font-variant-numeric: tabular-nums; font-weight: 600; }
+.ac-roles button:hover, .ac-guide summary:hover { background: var(--hover); color: var(--accent); }
+.ac-roles button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); font-weight: 550; }
+.ac-guide summary { width: fit-content; cursor: pointer; color: var(--accent); }
+.ac-guide[open] { flex-basis: 100%; border: var(--ac-line); background: var(--panel); border-radius: var(--radius); }
+.ac-guide dl { display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; font-size: 12px; margin: 4px 12px 10px; }
+.ac-guide dd { color: var(--muted); margin: 0; }
+.ac-toolbar { margin-bottom: 12px; flex-wrap: wrap; }
+.ac-toolbar .ac-link { white-space: nowrap; }
 .ac-search { position: relative; flex: 1; min-width: 80px; max-width: 320px; }
 .ac-search svg { position: absolute; inset: 50% auto auto 10px; transform: translateY(-50%); color: var(--muted); }
 .ac-search input { width: 100%; padding-inline-start: 33px; }
@@ -132,6 +144,34 @@
 .ac-form label { display: flex; flex-direction: column; gap: 6px; }
 .ac-form :is(input, select) { width: 100%; min-height: 34px; }
 .ac-footer { justify-content: flex-end; margin-top: 4px; }
+.ac-dialog:has(.ac-batch) { width: min(490px, 94vw); }
+.ac-batch { display: grid; gap: 10px; padding: clamp(14px, 4vw, 22px); overflow-wrap: anywhere; }
+.ac-batch h3 { font-size: 17px; }
+.ac-batch .ac-toolbar, .ac-batch .ac-pages { margin: 0; }
+.ac-batch .ac-search { max-width: none; min-width: 130px; }
+.ac-batch .ac-summary, .ac-batch .ac-footer, .ac-grant { flex-wrap: wrap; }
+.ac-batch .ac-summary { color: var(--accent); font-size: 12px; }
+.ac-batch input[type=checkbox] { flex: none; width: 15px; height: 15px; }
+.ac-batch label { cursor: pointer; }
+.ac-batch progress { width: 100%; accent-color: var(--accent); }
+.ac-grant { display: flex; align-items: center; gap: 6px 12px; padding: 12px 0 4px; border-top: var(--ac-line); }
+.ac-grant select { margin-inline-start: 6px; }
+.ac-grant p { font-size: 12px; flex: 1 1 150px; }
+.ac-candidates {
+  max-height: clamp(110px, 37vh, 345px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: var(--ac-line);
+  border-radius: var(--radius);
+}
+.ac-candidates .row, .ac-candidates p { padding: 9px 12px; }
+.ac-candidates .row + .row { border-top: var(--ac-line); }
+.ac-candidates label:hover { background: var(--hover); }
+.ac-candidates label:has(:checked) { background: var(--accent-soft); }
+.ac-candidates small { margin-inline-start: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ac-candidates [data-state=failed] { color: var(--danger); }
+.ac-candidates [data-state=added] { color: var(--success); }
 .ac-dialog:has(.ac-snapshot) { width: min(700px, 94vw); }
 .ac-dialog:has(.ac-diff) { width: min(1020px, 94vw); }
 .ac-snapshot { overflow-wrap: anywhere; overflow: auto; max-height: 64dvh; }
@@ -208,6 +248,7 @@
   .ac-link { padding-inline: 4px; }
 }
 @container (max-width: 490px) {
+  .ac-toolbar:has([data-status]) .ac-search { flex-basis: 100%; max-width: none; }
   .ac-table { display: block; min-width: 0; }
   .ac-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   .ac-table tbody { display: block; }

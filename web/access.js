@@ -3,17 +3,26 @@ import { canWrite, roleName } from './state.js'
 
 const basicRoles = ['viewer', 'runner', 'editor']
 const assignable = ctx => ctx.meta?.role === 'owner' ? [...basicRoles, 'maintainer'] : basicRoles
-const roleNote = '查看者可浏览项目，执行者可运行已保存的接口和场景，编辑者还能修改项目。维护者可管理这三类成员。'
+const roleDetails = {
+  owner: '管理项目和维护者，查看项目审计。所有者固定。',
+  maintainer: '编辑项目，管理查看者、执行者和编辑者。',
+  editor: '执行请求和测试，调试草稿，导入 cURL，编辑、上传和恢复项目版本。',
+  runner: '查看和拉取项目，生成请求代码，运行已保存的接口和测试，包括写入请求。',
+  viewer: '查看项目、成员和版本，将项目副本拉取到本机。',
+  admin: '管理站点账号和查看站点审计。访问项目仍需项目角色。',
+  user: '创建自己的项目，按项目角色参与其他项目。',
+}
+const accountRoles = { admin: '管理员', user: '普通用户' }
 
 const sections = {
   users: {
     title: '用户管理', add: '新建用户', search: '搜索用户名',
     note: '管理员可维护站点账号。项目所有者和维护者可在项目设置中分配成员权限。',
-    filters: { admin: '管理员', user: '普通用户', disabled: '已停用' },
+    filters: accountRoles,
   },
   members: {
     title: '项目成员', add: '添加成员', search: '搜索成员',
-    note: roleNote + '仅所有者可设置维护者。',
+    note: '每位成员使用一个项目角色。移除成员后，已下载的副本仍由对方保管。',
     filters: roleName,
   },
   versions: {
@@ -34,6 +43,7 @@ const sections = {
 const projectPath = ctx => '/api/projects/' + encodeURIComponent(ctx.meta.id)
 const isAudit = section => section === 'siteAudit' || section === 'projectAudit'
 function canView(ctx, section) {
+  if (!ctx.user) return false
   if (section === 'users' || section === 'siteAudit') return ctx.user.admin
   if (section === 'projectAudit') return ctx.meta?.role === 'owner'
   return !!ctx.meta && (section === 'members' || section === 'versions')
@@ -45,6 +55,27 @@ function canChangeMember(ctx, user) {
     (user.role == null || assignable(ctx).includes(user.role))
 }
 const pageSize = 25
+const directory = section => section === 'users' || section === 'members'
+const rowRole = (section, row) => section === 'users' ? (row.admin ? 'admin' : 'user') : row.role
+
+function roleSummary(section, rows, selected) {
+  const counts = new Map()
+  for (const row of rows) {
+    const role = rowRole(section, row)
+    counts.set(role, (counts.get(role) || 0) + 1)
+  }
+  return Object.entries({ '': '全部', ...sections[section].filters }).map(([key, label]) =>
+    `<button data-ac="role-filter" data-role="${key}" aria-pressed="${selected === key}"
+      title="${roleDetails[key] || '查看所有角色'}"><span>${label}</span><b>${key ? counts.get(key) || 0 : rows.length}</b></button>`).join('')
+}
+
+function roleGuide(roles) {
+  return `<details class="ac-guide"><summary>角色权限</summary><dl>${Object.entries(roles)
+    .map(([key, label]) => `<dt>${label}</dt><dd>${roleDetails[key]}</dd>`).join('')}</dl></details>`
+}
+
+const loginFilter = `<select data-login aria-label="筛选登录方式">
+  <option value="">全部登录方式</option><option value="local">密码登录</option><option value="sso">SSO</option></select>`
 
 export function renderAccess(ctx, section) {
   const { title, add, search, note, filters } = sections[section]
@@ -60,10 +91,17 @@ export function renderAccess(ctx, section) {
       ${add && canManage(ctx, section) ? `<button data-ac="add" class="btn primary" disabled>${icon('plus')}${add}</button>` : ''}
     </header>
     <p class="ac-note">${note}</p>
+    ${directory(section) ? `<div class="ac-distribution">
+      <div class="ac-roles" role="group" aria-label="按角色查看人数"></div>${roleGuide(filters)}
+    </div>` : ''}
     <div class="row ac-toolbar">
       <label class="ac-search">${icon('search')}<input type="search" placeholder="${search}" aria-label="${search}"></label>
-      ${filters ? `<select aria-label="筛选${isAudit(section) ? '操作' : '角色'}"><option value="">全部${isAudit(section) ? '操作' : '角色'}</option>${Object.entries(filters)
+      ${isAudit(section) ? `<select aria-label="筛选操作"><option value="">全部操作</option>${Object.entries(filters)
         .map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select>` : ''}
+      ${directory(section) ? `<select data-status aria-label="筛选账号状态">
+          <option value="">全部状态</option><option value="active">正常</option><option value="disabled">已停用</option>
+        </select>${section === 'users' ? loginFilter : ''}
+        <button class="ac-link" data-ac="reset" hidden>重置筛选</button>` : ''}
     </div>
     <div class="ac-results"><div class="ac-empty" role="status">正在载入…</div></div>
     <dialog class="ac-dialog" aria-labelledby="ac-title"></dialog>
@@ -171,34 +209,42 @@ function auditRows(section, rows, keyword, filter, page, cursor) {
     </div>`
 }
 
-export function renderRows(ctx, section, rows, query, filter, page, cursor = null) {
+export function renderRows(ctx, section, rows, query, filter, page, cursor = null, { status, login } = {}) {
   if (!canView(ctx, section)) return ''
   const history = section === 'versions'
   const keyword = query.trim().toLowerCase()
   if (isAudit(section)) return auditRows(section, rows, keyword, filter, page, cursor)
-  const hits = []
-  rows.forEach((row, i) => {
-    if (!row.username.toLowerCase().includes(keyword) && !(history && ('v' + row.version).includes(keyword))) return
-    const role = section === 'users' ? (row.admin ? 'admin' : 'user') : row.role
-    if (filter && (filter === 'disabled' ? !row.disabled : role !== filter)) return
-    hits.push(i)
-  })
-  if (!hits.length) return '<div class="ac-empty">暂无匹配记录</div>'
-  const pages = Math.ceil(hits.length / pageSize)
+  const start = page * pageSize
+  const pageRows = []
+  let matched = 0
+  if (!filter && !status && !login && !keyword) {
+    matched = rows.length
+    for (let i = start; i < Math.min(start + pageSize, matched); i++) pageRows.push(i)
+  } else {
+    rows.forEach((row, i) => {
+      if (filter && (filter === 'disabled' ? !row.disabled : rowRole(section, row) !== filter)) return
+      if (status && (row.disabled ? 'disabled' : 'active') !== status) return
+      if (login && (row.sso ? 'sso' : 'local') !== login) return
+      if (keyword && !row.username.toLowerCase().includes(keyword) && !(history && ('v' + row.version).includes(keyword))) return
+      if (matched >= start && pageRows.length < pageSize) pageRows.push(i)
+      matched++
+    })
+  }
+  if (!matched) return '<div class="ac-empty">暂无匹配记录</div>'
+  const pages = Math.ceil(matched / pageSize)
   const headings = history ? ['版本', '提交人', '保存时间', '操作'] : ['用户名', '角色', '状态']
   if (!history && canManage(ctx, section)) headings.push('操作')
-  const pageRows = hits.slice(page * pageSize, (page + 1) * pageSize)
   return `<div class="card ac-table-wrap">
     <table class="ac-table ac-${section}">
       <thead><tr>${headings.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead>
       <tbody>${pageRows.map(i => history ? versionRow(ctx, rows[i], i) : accountRow(ctx, section, rows[i], i)).join('')}</tbody>
     </table>
   </div>${pages > 1 ? `<div class="row ac-pages">
-    <span>共 ${hits.length} 项</span><span class="spacer"></span>
+    <span>共 ${matched} 项</span><span class="spacer"></span>
     <button class="icon-btn" data-ac="prev" aria-label="上一页" ${!page ? 'disabled' : ''}>${icon('chevron-left')}</button>
     ${page + 1} / ${pages}
     <button class="icon-btn" data-ac="next" aria-label="下一页" ${page + 1 === pages ? 'disabled' : ''}>${icon('chevron-right')}</button>
-  </div>` : ''}`
+  </div>` : matched < rows.length ? `<div class="row ac-pages">匹配 ${matched} / ${rows.length} 项</div>` : ''}`
 }
 
 // Compare resource identities, so moving or renaming a resource counts once.
@@ -379,7 +425,11 @@ function mountDiff(root, changes, current, selected) {
 
 export function memberCandidates(users, members) {
   const joined = new Set(members.map(item => item.id))
-  return users.filter(item => !item.disabled && !joined.has(item.id))
+  return users.filter(item => {
+    if (!item.id || item.disabled || joined.has(item.id)) return false
+    joined.add(item.id)
+    return true
+  })
 }
 
 function passwordFields() {
@@ -401,9 +451,10 @@ function roleOptions(ctx, site, user) {
 export async function changeAccess(ctx, section, action, user, fields) {
   if (section === 'members' && canChangeMember(ctx, user)) {
     const path = projectPath(ctx) + '/members/' + encodeURIComponent(user.id)
-    if (action === 'remove') return ctx.api(path, { method: 'DELETE', body: {} })
-    if (!user.disabled && ['role', 'add'].includes(action) && assignable(ctx).includes(fields.role)) {
-      return ctx.api(path, { method: 'PUT', body: { role: fields.role } })
+    if (action === 'remove' && user.role != null) return ctx.api(path, { method: 'DELETE', body: {} })
+    if (!user.disabled && action === (user.role == null ? 'add' : 'role') && assignable(ctx).includes(fields.role)) {
+      const body = action === 'add' ? { create_role: fields.role } : { role: fields.role }
+      return ctx.api(path, { method: 'PUT', body })
     }
   }
   if (section === 'users' && ctx.user.admin) {
@@ -428,12 +479,232 @@ export async function changeAccess(ctx, section, action, user, fields) {
   throw new Error('当前角色无法执行此操作')
 }
 
+const done = item => item.state === 'added' || item.state === 'exists'
+
+// Keep completed rows on screen and out of later runs. A lost response can
+// safely be retried because creation cannot overwrite an existing membership.
+async function inviteMembers(ctx, jobs, role, current, progress) {
+  const queue = jobs.filter(item => !done(item))
+  let count = 0
+  for (const item of queue) {
+    if (!current() || !assignable(ctx).includes(role)) break
+    progress(++count, queue.length, item.user.username)
+    try {
+      await changeAccess(ctx, 'members', 'add', item.user, { role })
+      item.state = 'added'
+    } catch (error) {
+      if (error.status === 409) {
+        item.state = 'exists'
+        continue
+      }
+      item.state = 'failed'
+      item.reason = {
+        401: '请重新登录', 403: '没有权限', 404: '账号已停用或不存在',
+        422: '请升级云端服务', 429: '请稍后重试',
+      }[error.status] || '未确认成功'
+      if ([401, 403, 422, 429].includes(error.status)) break
+    }
+  }
+}
+
+function openMemberBatch(dialog, ctx, candidates, managing, reload) {
+  dialog.innerHTML = '<section class="ac-batch"></section>'
+  const host = dialog.querySelector('.ac-batch')
+  const find = key => host.querySelector(key)
+  const selected = new Set()
+  let stage = 'pick', role = 'viewer', page = 0, query = '', only = false
+  let jobs = [], visible = [], running = false, stopped = false, submitted = false
+  const current = () => dialog.open && managing() && !stopped
+  const action = (key, label, style = 'btn', disabled = false) =>
+    `<button data-batch="${key}" class="${style}" ${disabled ? 'disabled' : ''}>${label}</button>`
+  const inPage = () => visible.slice(page * pageSize, (page + 1) * pageSize)
+  const allChecked = () => inPage().every(i => selected.has(i))
+  const project = `<bdi>${esc(ctx.meta.name)}</bdi>`
+
+  function updateSelection() {
+    find('[data-count]').textContent = '已选 ' + selected.size + ' 人'
+    find('[data-batch=review]').disabled = !selected.size
+    find('[data-batch=clear]').disabled = !selected.size
+    find('[data-batch=page]').disabled = !visible.length
+    find('[data-batch=page]').textContent = visible.length && allChecked() ? '取消本页' : '全选本页'
+  }
+
+  function drawList() {
+    const picking = stage === 'pick'
+    const pages = Math.ceil(visible.length / pageSize)
+    page = Math.max(0, Math.min(page, pages - 1))
+    const listing = inPage().map(i => {
+      const user = picking ? candidates[i] : jobs[i].user
+      const name = `<bdi>${esc(user.username)}</bdi>`
+      if (picking) return `<label class="row">
+        <input type="checkbox" data-pick="${i}" ${selected.has(i) ? 'checked' : ''}>${name}</label>`
+      const { state, reason } = jobs[i]
+      const result = { added: '已添加', exists: '已加入，保留原角色', failed: reason, pending: '待添加' }[state]
+      return `<div class="row">${name}<small data-state="${state}">${result}</small></div>`
+    }).join('')
+    const list = find('.ac-candidates')
+    list.innerHTML = listing || '<p class="muted">暂无匹配账号</p>'
+    list.scrollTop = 0
+    find('.ac-pages').innerHTML = `共 ${visible.length} 人<span class="spacer"></span>` +
+      (pages > 1 ? `${action('prev', '上一页', 'ac-link', !page)} ${page + 1} / ${pages}
+        ${action('next', '下一页', 'ac-link', page + 1 >= pages)}` : '')
+    if (picking) updateSelection()
+  }
+
+  function refilter() {
+    const keyword = query.trim().toLowerCase()
+    visible = []
+    candidates.forEach((user, i) => {
+      if (only && !selected.has(i)) return
+      if (!keyword || user.username.toLowerCase().includes(keyword)) visible.push(i)
+    })
+    drawList()
+  }
+
+  const list = '<div class="ac-candidates"></div><div class="row ac-pages"></div>'
+  function pick() {
+    stage = 'pick'
+    host.innerHTML = `<h3 id="ac-title">添加成员 · ${project}</h3>
+      <div class="row ac-toolbar">
+        <label class="ac-search">${icon('search')}<input type="search" value="${esc(query)}" placeholder="搜索用户名" aria-label="搜索可添加的用户" autofocus></label>
+        <label class="row"><input type="checkbox" name="only" ${only ? 'checked' : ''}>仅已选</label>
+      </div>
+      <div class="row ac-summary"><span data-count aria-live="polite"></span><span class="spacer"></span>
+        ${action('page', '全选本页', 'ac-link')}${action('clear', '清空', 'ac-link')}</div>
+      ${list}
+      <div class="ac-grant">${roleOptions(ctx, false, { role })}<p class="muted">${roleDetails[role]}</p></div>
+      <div class="row ac-footer">${action('close', '取消')}${action('review', '核对名单', 'btn primary')}</div>`
+    refilter()
+    find('[type=search]').oninput = event => {
+      query = event.target.value
+      page = 0
+      refilter()
+    }
+  }
+
+  function report(review) {
+    stage = review ? 'review' : 'result'
+    page = 0
+    visible = jobs.map((_, i) => i)
+    const added = jobs.filter(item => item.state === 'added').length
+    const pending = jobs.filter(item => !done(item)).length
+    const existing = jobs.length - pending - added
+    host.innerHTML = `<h3 id="ac-title" tabindex="-1">${review ? '核对添加成员' : '添加结果'}</h3>
+      <p>${project} · <strong>${roleName[role]}</strong></p>
+      <p class="muted">${roleDetails[role]}</p>
+      ${review ? '<p>将依次添加下列账号。已加入项目的成员保留原角色。</p>' :
+        `<p role="status">已添加 ${added} 人 · 已在项目中 ${existing} 人 · 未完成 ${pending} 人</p>
+         ${pending && pending < jobs.length ? '<label class="row"><input type="checkbox" name="incomplete">仅看未完成</label>' : ''}`}
+      ${list}
+      <div class="row ac-footer">${review
+        ? action('back', '返回修改') + action('confirm', '确认添加 ' + jobs.length + ' 人', 'btn primary')
+        : action('close', '完成') + (pending ? action('retry', '重试未完成的 ' + pending + ' 人', 'btn primary') : '')}</div>`
+    drawList()
+    find('h3').focus()
+  }
+
+  async function submit() {
+    submitted = running = true
+    stopped = false
+    host.innerHTML = `<h3 id="ac-title">正在添加成员</h3><p role="status"></p>
+      <progress aria-label="添加进度"></progress>
+      <div class="row ac-footer">${action('stop', '停止后续添加')}</div>`
+    const bar = find('progress')
+    await inviteMembers(ctx, jobs, role, current, (i, total, username) => {
+      bar.max = total
+      bar.value = i - 1
+      find('[role=status]').textContent = `${i} / ${total} · ${username}`
+    })
+    running = false
+    if (!dialog.open) return
+    if (!managing()) return dialog.close()
+    report(false)
+  }
+
+  host.onchange = ({ target }) => {
+    if (running || !managing()) return
+    if (stage === 'result' && target.name === 'incomplete') {
+      visible = []
+      jobs.forEach((item, i) => { if (!target.checked || !done(item)) visible.push(i) })
+      page = 0
+      return drawList()
+    }
+    if (stage !== 'pick') return
+    if (target.name === 'role') {
+      role = target.value
+      find('.ac-grant p').textContent = roleDetails[role]
+    } else if (target.name === 'only') {
+      only = target.checked
+      page = 0
+      refilter()
+    } else if (target.dataset.pick != null) {
+      const i = Number(target.dataset.pick)
+      if (target.checked) selected.add(i)
+      else selected.delete(i)
+      if (only) refilter()
+      else updateSelection()
+    }
+  }
+  host.onclick = event => {
+    const button = event.target.closest('button[data-batch]')
+    if (!button || button.disabled) return
+    const { batch } = button.dataset
+    if (running) {
+      if (batch === 'stop') {
+        stopped = true
+        button.textContent = '等待当前请求完成…'
+        button.disabled = true
+      }
+      return
+    }
+    if (batch === 'close' || !managing()) return dialog.close()
+    if (batch === 'prev' || batch === 'next') {
+      page += batch === 'prev' ? -1 : 1
+      return drawList()
+    }
+    if (stage === 'pick') {
+      if (batch === 'page') {
+        const remove = allChecked()
+        for (const i of inPage()) remove ? selected.delete(i) : selected.add(i)
+        if (only) refilter()
+        else drawList()
+      } else if (batch === 'clear') {
+        selected.clear()
+        only = false
+        find('[name=only]').checked = false
+        refilter()
+      } else if (batch === 'review' && selected.size) {
+        jobs = [...selected].map(i => ({ user: candidates[i], state: 'pending' }))
+        report(true)
+      }
+    } else if (stage === 'review' && batch === 'back') {
+      pick()
+      find('[type=search]').focus()
+    } else if ((stage === 'review' && batch === 'confirm') || (stage === 'result' && batch === 'retry')) {
+      return submit()
+    }
+  }
+  dialog.oncancel = event => { if (running) event.preventDefault() }
+  dialog.onclose = () => {
+    if (dialog.open) return
+    dialog.onclose = dialog.oncancel = null
+    dialog.replaceChildren()
+    if (submitted && managing()) reload()
+  }
+  pick()
+  dialog.showModal()
+}
+
 export function mountAccess(root, ctx, section) {
   if (!canView(ctx, section)) return
   const panel = root.querySelector('.ac-panel')
   const results = panel.querySelector('.ac-results')
   const search = panel.querySelector('[type=search]')
-  const filter = panel.querySelector('.ac-toolbar select')
+  const filter = isAudit(section) ? panel.querySelector('.ac-toolbar select') : null
+  const roles = panel.querySelector('.ac-roles')
+  const status = panel.querySelector('[data-status]')
+  const login = panel.querySelector('[data-login]')
+  const reset = panel.querySelector('[data-ac=reset]')
   const add = panel.querySelector('[data-ac=add]')
   const reload = panel.querySelector('[data-ac=reload]')
   const dialog = panel.querySelector('dialog')
@@ -448,16 +719,24 @@ export function mountAccess(root, ctx, section) {
   let cursor = null
   let page = 0
   let busy = false
+  let selectedRole = ''
 
   function draw() {
-    results.innerHTML = renderRows(ctx, section, rows, search.value, filter?.value, page, cursor)
+    if (reset) reset.hidden = !(search.value || selectedRole || status?.value || login?.value)
+    results.innerHTML = renderRows(ctx, section, rows, search.value, filter?.value ?? selectedRole, page, cursor,
+      { status: status?.value, login: login?.value })
   }
   function refilter() {
     page = 0
     draw()
   }
   search.oninput = refilter
-  if (filter) filter.onchange = refilter
+  for (const select of [filter, status, login]) if (select) select.onchange = refilter
+
+  function updateCount() {
+    panel.querySelector('.ac-counter').textContent = rows.length + (cursor ? '+' : '')
+    if (directory(section)) roles.innerHTML = roleSummary(section, rows, selectedRole)
+  }
 
   async function load(older = false) {
     busy = true
@@ -472,7 +751,7 @@ export function mountAccess(root, ctx, section) {
         cursor = Number.isSafeInteger(data.next) && data.next > 0 ? data.next : null
         rows = older ? rows.concat(data.events) : data.events
       } else rows = data[section]
-      panel.querySelector('.ac-counter').textContent = rows.length + (cursor ? '+' : '')
+      updateCount()
       if (add) add.disabled = false
       if (older) {
         const count = auditMatches(section, rows, search.value.trim().toLowerCase(), filter?.value).length
@@ -490,6 +769,7 @@ export function mountAccess(root, ctx, section) {
       }
       rows = []
       cursor = null
+      if (roles) roles.innerHTML = ''
       panel.querySelector('.ac-counter').textContent = ''
       results.innerHTML = `<div class="ac-empty" role="alert">${icon('alert')}${esc(error.message)}
         <button class="ac-link" data-ac="reload">重试</button></div>`
@@ -536,29 +816,29 @@ export function mountAccess(root, ctx, section) {
 
   async function accountDialog(action, user) {
     if (!canManage(ctx, section)) return
-    let candidates = []
     const name = `<bdi>${esc(user?.username)}</bdi>`
     let title = sections[section].add
     let content
     if (action === 'add' && !site) {
-      const data = await ctx.api('/api/users')
-      if (!active()) return
-      candidates = memberCandidates(data.users, rows)
+      const [data, project] = await Promise.all([ctx.api('/api/users'), ctx.api(path)])
+      const managing = () => active() && canManage(ctx, section)
+      if (!managing()) return
+      rows = project.members
+      updateCount()
+      refilter()
+      const candidates = memberCandidates(data.users, rows).filter(user => user.id !== accountId)
       if (!candidates.length) {
         showDialog(title, '<p>暂无可添加的用户。请联系站点管理员创建账号，或让新成员通过单点登录创建账号。</p>')
         return
       }
-      content = `<label>选择用户<select name="member" required>
-        <option value="">选择已有账号</option>${candidates.map(user =>
-          `<option value="${esc(user.id)}">${esc(user.username)}</option>`).join('')}</select></label>
-        ${roleOptions(ctx, false)}<p class="muted">${roleNote}</p>`
+      return openMemberBatch(dialog, ctx, candidates, managing, load)
     } else if (action === 'add') {
       content = `<label>用户名<input name="username" required autocomplete="off" autofocus></label>
         ${passwordFields()}${roleOptions(ctx, true)}`
     } else if (action === 'role') {
       title = '修改角色'
       content = `<p>为 ${name} 分配角色</p>${roleOptions(ctx, site, user)}
-        <p class="muted">${site ? '修改站点角色后，该用户需要重新登录。' : roleNote}</p>`
+        ${site ? '<p class="muted">修改站点角色后，该用户需要重新登录。</p>' : roleGuide(roleName)}`
     } else if (action === 'password') {
       title = user.id === ctx.user.id ? '修改密码' : '重置密码'
       content = `<p>${name} 需在所有设备上重新登录。</p>${passwordFields()}`
@@ -570,11 +850,10 @@ export function mountAccess(root, ctx, section) {
       content = `<p>${name} 将失去对项目「${esc(ctx.meta.name)}」的访问权限。已保存在本机的副本仍会保留。</p>`
     } else return
     showDialog(title, content, title, async fields => {
-      const target = user || candidates.find(item => item.id === fields.member)
-      await changeAccess(ctx, section, action, target, fields)
+      await changeAccess(ctx, section, action, user, fields)
       if (!active()) return
       ctx.toast(title + '成功', 'success')
-      if (action === 'password' && target.id === ctx.user.id) {
+      if (action === 'password' && user.id === ctx.user.id) {
         dialog.close()
         await ctx.api('/api/me') // Session invalidation returns to the shared login flow.
       }
@@ -613,6 +892,18 @@ export function mountAccess(root, ctx, section) {
     const action = button.dataset.ac
     if (action === 'close') return dialog.close()
     if (action === 'reload') return load()
+    if (directory(section) && (action === 'role-filter' || action === 'reset')) {
+      selectedRole = button.dataset.role || ''
+      if (action === 'reset') {
+        search.value = status.value = ''
+        if (login) login.value = ''
+        search.focus()
+      }
+      for (const option of roles.querySelectorAll('button')) {
+        option.setAttribute('aria-pressed', option.dataset.role === selectedRole)
+      }
+      return refilter()
+    }
     if (action === 'older' && audit && cursor) return load(true)
     if (action === 'prev' || action === 'next') {
       page += action === 'prev' ? -1 : 1
