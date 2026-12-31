@@ -52,6 +52,7 @@
 .au-hint { font-size: 12px; color: var(--subtle); padding: 6px 0 8px 29px; }
 .au-glyph { display: inline-flex; align-items: center; flex-shrink: 0; color: var(--accent); }
 .au-glyph.au-data { color: #458fed; }
+.au-glyph.au-suite { color: var(--success); }
 .au-glyph.au-report { color: var(--muted); }
 .au-tabbar {
   flex: none;
@@ -111,7 +112,7 @@
 .au-menu .au-create svg { width: 17px; height: 17px; }
 .au-menu .au-create .au-glyph { flex: none; }
 .au-menu .au-create span:last-child { background: none; padding: 0; }
-.au-body { flex: 1; min-width: 0; overflow: auto; padding: 16px 20px 28px; }
+.au-body { flex: 1; min-width: 0; overflow: auto; padding: 16px 20px 28px; container-type: inline-size; }
 .au-body > * { max-width: 1180px; margin-inline: auto; }
 .au-body p { margin-block: 6px 10px; font-size: 12px; overflow-wrap: anywhere; }
 .au-body input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
@@ -139,13 +140,53 @@
   border-radius: 12px;
 }
 .au-empty-steps strong { color: var(--text); }
-.au-step { min-height: 52px; margin-top: 13px; position: relative; padding: 9px 10px; }
-.au-step + .au-step::before { content: ''; position: absolute; width: 1px; height: 14px; left: 22px; top: -14px; background: var(--border); }
+.au-step {
+  min-height: 52px; margin-top: 19px; position: relative; padding: 10px 12px;
+  transition: border-color .16s, box-shadow .16s, background-color .16s;
+}
+.au-step:first-child { margin-top: 0; }
+.au-step + .au-step::before, .au-step + .au-step::after {
+  content: ''; position: absolute; color: color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+.au-step + .au-step::before { width: 1.5px; height: 13px; left: 22.5px; top: -19px; background: currentColor; }
+.au-step + .au-step::after {
+  width: 5px; height: 5px; top: -13px; left: 20px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.au-step.au-editing { border-color: color-mix(in srgb, var(--accent) 44%, var(--border)); box-shadow: 0 5px 18px #4638aa0a; }
+.au-step.au-off { background-color: color-mix(in srgb, var(--hover) 38%, var(--surface)); }
+.au-off .au-link { color: var(--muted); text-decoration: line-through; }
+.au-off .au-method { color: var(--subtle); }
+.au-step-row { min-height: 30px; }
+.au-step-actions { gap: 0; flex: none; }
+.au-tune {
+  border-radius: 8px; background: var(--hover); color: var(--muted); padding: 5px 9px;
+  display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12px;
+}
+.au-tune:hover, .au-tune[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+.au-tune span { max-width: 13em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.au-settings {
+  border-top: 1px solid var(--border); margin-top: 10px; padding: 12px 2px 1px;
+  font-size: 12px; animation: appear .16s ease-out;
+}
+.au-fields { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.au-fields label { flex: 0 1 120px; display: grid; gap: 5px; color: var(--muted); min-width: 0; }
+.au-fields label:has(input:not([type="number"])) { flex: 1 1 140px; }
+.au-fields input, .au-fields select { color: var(--text); width: 100%; height: 33px; padding: 5px 7px; }
+.au-fields input:invalid { border-color: var(--danger); }
+.au-explain { justify-content: space-between; padding-top: 11px; }
+.au-explain button { color: var(--accent); flex: none; }
+.au-explain button:hover { text-decoration: underline; }
+.au-running { display: inline-flex; color: var(--accent); font-size: 12px; }
+.au-estimate { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.au-estimate:not(:empty) { border-left: 1px solid var(--border); padding-left: 9px; margin-left: 2px; }
+.au-tools > strong { flex: none; }
+.au-picker + .au-steps { margin-top: 14px; }
 .au-step .icon-btn { width: 25px; height: 25px; flex: none; }
 .au-step small, .au-option small { min-width: 0; }
-.au-index { flex: none; width: 22px; line-height: 22px; text-align: center; border-radius: 50%; background: var(--hover); font-size: 11px; color: var(--muted); }
+.au-index { flex: none; width: 22px; line-height: 22px; text-align: center; border-radius: 50%; background: var(--accent-soft); font-size: 11px; color: var(--accent); font-variant-numeric: tabular-nums; }
 .au-index[draggable] { cursor: grab; user-select: none; }
-.au-index[draggable]:hover { background: var(--accent-soft); color: var(--accent); }
+.au-index[draggable]:hover { box-shadow: 0 0 0 3px var(--hover); }
 .au-index[draggable]:active { cursor: grabbing; }
 .au-step[data-drop="before"] { box-shadow: 0 -2px 0 var(--accent); }
 .au-step[data-drop="after"] { box-shadow: 0 2px 0 var(--accent); }
@@ -177,19 +218,36 @@
 .au-progress i:first-child { background: var(--success); }
 .au-progress i:last-child { background: var(--danger); }
 .au-result { margin-bottom: 7px; font-size: 12px; }
-.au-result summary { padding: 12px; }
+.au-result summary { padding: 12px; flex-wrap: wrap; }
+.au-result .au-scene-name { max-width: 22%; color: var(--accent); }
+.au-summary { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; }
+.au-summary > span { overflow-wrap: anywhere; padding: 3px 8px; border-radius: 6px; background: var(--hover); }
 .au-result p { margin: 6px 12px 12px; }
 .au-check { display: grid; gap: 10px; grid-template-columns: 2fr 3fr 3fr; padding: 8px 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 @media (max-width: 900px) {
   .au-body { padding: 12px; }
   .au-title { flex-wrap: wrap; }
   .au-title > input { flex: 1 1 100px; }
-  .au-step, .au-tools { flex-wrap: wrap; }
+  .au-step-row, .au-tools { flex-wrap: wrap; }
   .au-url { display: none; }
   .au-link { flex: 1; }
   .au-create { height: 140px; width: 150px; }
   .au-create span:last-child { font-size: 12px; }
 }
+@container (max-width: 740px) {
+  .au-rules { display: none; }
+  .au-step-row { gap: 6px; }
+  .au-fields label { flex: 1 1 110px; }
+  .au-fields label:has(input:not([type="number"])) { flex: 1 1 125px; }
+}
+@container (max-width: 565px) {
+  .au-step-row { flex-wrap: wrap; }
+  .au-step-row .au-link { max-width: none; flex: 1 1 85px; }
+  .au-url { display: none; }
+  .au-step-actions { margin-left: auto; }
+  .au-tune span { max-width: 9em; }
+  .au-result .au-scene-name { max-width: 100%; flex-basis: 100%; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .au-create, .au-group summary svg { transition: none; transform: none; }
+  .au-create, .au-group summary svg, .au-step, .au-settings { animation: none; transition: none; transform: none; }
 }

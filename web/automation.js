@@ -62,33 +62,109 @@ export function parseDataset(input) {
   })
 }
 
+const operators = {
+  '': '始终执行', eq: '等于', ne: '不等于', contains: '包含', exists: '存在', missing: '不存在',
+}
+const requiresValue = op => ['eq', 'ne', 'contains'].includes(op)
+const defaultStep = () => ({ disabled: false, variable: '', op: '', expected: '', repeat: 1, delay_ms: 0 })
+
+// Options belong to a position, not a request ID. One request can be used in
+// multiple positions with different conditions. Old scenes have no options.
+function alignedOptions(scene) {
+  const options = scene.options ??= []
+  while (options.length < scene.steps.length) options.push(defaultStep())
+  return options
+}
+
+function validateOptions(scene) {
+  const options = scene.options ?? []
+  if (!Array.isArray(options) || options.length > scene.steps.length) throw Error('步骤设置与接口数量不匹配')
+  options.forEach((option, index) => {
+    const title = `第 ${index + 1} 步`
+    if (!option) throw Error(title + '缺少步骤设置')
+    const { op = '', variable = '', repeat = 1, delay_ms = 0 } = option
+    if (!Object.hasOwn(operators, op)) throw Error(title + '的执行条件无效')
+    if (op && (!variable.trim() || new TextEncoder().encode(variable.trim()).length > 256 ||
+      /[{}\p{Cc}]/u.test(variable.trim()))) throw Error(title + '需要有效的变量名，请省略双花括号')
+    if (!Number.isInteger(repeat) || repeat < 0 || repeat > 100) throw Error(title + '的执行次数应为 1 至 100 的整数')
+    if (!Number.isInteger(delay_ms) || delay_ms < 0 || delay_ms > 60000) throw Error(title + '的等待应为 0 至 60000 毫秒的整数')
+  })
+}
+
+function requestIndex(project) {
+  return new Map(project.requests.map(request => [request.id, request]))
+}
+
 export function validateRun(project, scene) {
+  return countRequests(project, scene, requestIndex(project))
+}
+
+function countRequests(project, scene, requests, inlineRows = scene.data?.length) {
   if (!scene.steps.length) throw Error('请先添加测试步骤')
-  const ids = new Set(project.requests.map(request => request.id))
-  if (scene.steps.some(id => !ids.has(id))) throw Error('有步骤引用了已删除的接口，请重新添加')
-  let count = scene.data?.length || 1
+  validateOptions(scene)
+  let iterations = 0, wait = 0
+  scene.steps.forEach((id, index) => {
+    const request = requests.get(id)
+    if (!request) throw Error('有步骤引用了已删除的接口，请重新添加')
+    const option = scene.options?.[index]
+    if (option?.disabled) return
+    if (requiresValue(option?.op) && option.expected?.includes('{{__APIKIT_PRIVATE__}}')) {
+      throw Error(`第 ${index + 1} 步的比较值已脱敏，请重新填写`)
+    }
+    if (request.wait_ms > 5000) throw Error(`第 ${index + 1} 步的接口前置等待超过 5 秒`)
+    const repeat = option?.repeat || 1
+    iterations += repeat
+    wait += repeat * ((option?.delay_ms || 0) + (request.wait_ms || 0))
+  })
+  if (!iterations) throw Error('请至少启用一个测试步骤')
+  let count = inlineRows || 1
   if (scene.dataset_id) {
     const datasets = (project.datasets || []).filter(data => data.id === scene.dataset_id)
     if (datasets.length !== 1) throw Error('找不到唯一的静态数据集，请重新选择')
     count = datasets[0].rows.length
     if (!count) throw Error('静态数据集为空，请先添加数据')
   }
-  const steps = count * scene.steps.length
-  if (steps > 100) throw Error(`当前共 ${steps} 步，网页端每次最多执行 100 步`)
+  const steps = count * iterations
+  if (count * scene.steps.length > 100) throw Error('数据行数乘以全部步骤数（含停用）不能超过 100')
+  if (steps > 100) throw Error(`预计最多 ${steps} 步，网页端每次最多执行 100 步`)
+  if (wait * count >= 90000) throw Error('计划等待时间已达到场景的 90 秒上限，请缩短等待或减少重复次数')
   return steps
 }
 
+function suiteScenes(project, suite) {
+  if (!suite.scene_ids.length) throw Error('请先添加测试场景')
+  if (suite.scene_ids.length > 100) throw Error('测试套件最多包含 100 个场景')
+  if (new Set(suite.scene_ids).size !== suite.scene_ids.length) throw Error('同一套件不能重复添加相同场景')
+  const scenes = new Map(project.scenarios.map(scene => [scene.id, scene]))
+  return suite.scene_ids.map(id => {
+    if (!scenes.has(id)) throw Error('套件引用的场景已删除，请重新添加')
+    return scenes.get(id)
+  })
+}
+
+const stepIds = tab => tab.kind === 'suite' ? tab.draft.scene_ids : tab.draft.steps
+
 function moveStep(tab, from, to) {
-  const steps = tab.draft.steps
+  const steps = stepIds(tab)
   if (!Number.isInteger(from) || !Number.isInteger(to) || from === to ||
       from < 0 || from >= steps.length || to < 0 || to >= steps.length) return
-  steps.splice(to, 0, steps.splice(from, 1)[0])
+  const move = list => list.splice(to, 0, list.splice(from, 1)[0])
+  if (tab.draft.options?.length) move(alignedOptions(tab.draft))
+  move(steps)
+  if (tab.settings === from) tab.settings = to
+  else if (from < tab.settings && tab.settings <= to) tab.settings--
+  else if (from > tab.settings && tab.settings >= to) tab.settings++
   tab.dirty = true
 }
 
+const canRun = ctx => ctx.canRun && (!ctx.readonly || ctx.meta.role === 'runner')
+
 export async function runScenario(ctx, scene) {
-  if (!ctx.canRun || ctx.readonly) throw Error('仅项目所有者或编辑者可运行测试')
+  if (!canRun(ctx)) throw Error('当前角色无测试执行权限')
   if (!ctx.origins?.length) throw Error('请先在服务端配置允许测试的公网来源')
+  if (ctx.readonly && JSON.stringify(byId(ctx.project, 'scene', scene.id)) !== JSON.stringify(scene)) {
+    throw Error('仅可执行已保存的场景')
+  }
   validateRun(ctx.project, scene)
   return ctx.api(`/api/projects/${encodeURIComponent(ctx.meta.id)}/execute`, {
     method: 'POST', body: { scenario_id: scene.id, version: ctx.meta.version },
@@ -97,6 +173,7 @@ export async function runScenario(ctx, scene) {
 
 const type = {
   scene: { list: 'scenarios', name: '场景用例', icon: 'test', create: '新建场景用例' },
+  suite: { list: 'suites', name: '测试套件', icon: 'layers', create: '新建测试套件' },
   data: { list: 'datasets', name: '测试数据', icon: 'database', create: '新建测试数据（静态）' },
   report: { list: 'reports', name: '运行报告', icon: 'history' },
 }
@@ -124,7 +201,8 @@ function tree(ctx) {
       const key = kind === 'scene' ? item.folder || '' : ''
       if (!groups.has(key)) groups.set(key, [])
       const selected = kind === current && item.id === id
-      const meta = kind === 'report' ? shortTime(item) : kind === 'scene' ? item.steps.length + ' 步' : item.rows.length + ' 行'
+      const meta = kind === 'report' ? shortTime(item) : kind === 'scene' ? item.steps.length + ' 步'
+        : kind === 'suite' ? item.scene_ids.length + ' 个场景' : item.rows.length + ' 行'
       const lead = kind === 'report'
         ? `<span class="${item.passed ? 'au-ok' : 'au-bad'}">${icon(item.passed ? 'check' : 'alert')}</span>`
         : glyph(kind)
@@ -144,7 +222,7 @@ function tree(ctx) {
 }
 
 function newButtons(ctx) {
-  return ['scene', 'data'].map(kind =>
+  return ['scene', 'data', 'suite'].map(kind =>
     `<button class="au-create" data-au="new-${kind}"${disabled(ctx.readonly)}>
       ${glyph(kind, 38)}<span>${type[kind].create}</span>
     </button>`).join('')
@@ -164,48 +242,165 @@ function tabBar(ctx) {
   </div>`
 }
 
-function picker(project, query = '') {
-  const found = project.requests.filter(r => fuzzy([r.method, r.name, r.url, r.folder].join(' '), query))
-  if (!found.length) return '<div class="au-hint">没有匹配的已保存接口</div>'
-  return found.slice(0, 120).map(request => `<button class="au-option row" data-au="add" data-id="${esc(request.id)}">
-    ${method(request)}<span class="truncate">${esc(request.name || request.url)}</span>
-    <small class="truncate">${esc(request.url)}</small>${icon('plus', 14)}
-  </button>`).join('') + (found.length > 120 ? '<div class="au-hint">仅显示前 120 项，可继续搜索缩小范围</div>' : '')
+function picker(project, tab, query = '') {
+  const suite = tab.kind === 'suite'
+  const found = (suite ? project.scenarios : project.requests).filter(r =>
+    fuzzy([r.method, r.name, r.url, r.folder].join(' '), query))
+  if (!found.length) return `<div class="au-hint">没有匹配的已保存${suite ? '场景' : '接口'}</div>`
+  return found.slice(0, 120).map(item => {
+    const added = suite && tab.draft.scene_ids.includes(item.id)
+    return `<button class="au-option row" data-au="add" data-id="${esc(item.id)}"${disabled(added)}>
+      ${suite ? glyph('scene') : method(item)}<span class="truncate">${esc(item.name || item.url)}</span>
+      <small class="truncate">${suite ? esc(item.folder || '未分组') + ' · ' + item.steps.length + ' 步' : esc(item.url)}</small>
+      ${icon(added ? 'check' : 'plus', 14)}
+    </button>`
+  }).join('') + (found.length > 120 ? '<div class="au-hint">仅显示前 120 项，可继续搜索缩小范围</div>' : '')
 }
 
 function method(r) {
   return `<b class="au-method" data-method="${esc(r.method)}">${esc(r.method)}</b>`
 }
 
+function tableKeys(rows) {
+  const keys = new Set()
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      keys.add(key)
+      if (keys.size === 100) return keys
+    }
+  }
+  return keys
+}
+
+// Retain only the shape of the unfinished table between editor keystrokes.
+// snapshot() always reparses and validates the values before a save or run.
+function inlineInfo(tab) {
+  if (!tab.tableInfo) {
+    const rows = parseDataset(tab.text)
+    tab.tableInfo = { length: rows.length, keys: tableKeys(rows) }
+  }
+  return tab.tableInfo
+}
+
+function variableChoices(project, tab, requests, index) {
+  const names = new Set()
+  const scene = tab.draft
+  for (let n = index - 1; n >= 0 && names.size < 100; n--) {
+    if (scene.options?.[n]?.disabled) continue
+    for (const rule of requests.get(scene.steps[n])?.rules || []) {
+      const key = rule.capture || (rule.op === 'capture' && rule.expected)
+      if (key) names.add(key.trim())
+    }
+  }
+  if (scene.dataset_id) {
+    const rows = byId(project, 'data', scene.dataset_id)?.rows || []
+    for (const name of tableKeys(rows)) names.add(name)
+  } else {
+    try {
+      for (const name of inlineInfo(tab).keys) names.add(name)
+    } catch { /* Invalid table text remains editable. The estimate displays its error. */ }
+  }
+  return [...names].filter(name => name && !/[{}\p{Cc}]/u.test(name)).slice(0, 100)
+    .map(name => `<option value="${esc(name)}"></option>`).join('')
+}
+
+function stepSettings(option, i, locked, choices) {
+  const { op = '', repeat = 1, delay_ms = 0, variable, expected } = option
+  const attrs = `data-index="${i}"${disabled(locked)}`
+  return `<div class="au-settings" id="step-settings-${i}">
+    <div class="au-fields">
+      <label>执行条件<select data-field="op" ${attrs}>${Object.entries(operators).map(([key, label]) =>
+        `<option value="${key}"${key === op ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+      ${op ? `<label>变量名<input list="au-variables" spellcheck="false" data-field="variable" placeholder="例如 sku" value="${esc(variable)}" ${attrs}>
+        <datalist id="au-variables">${choices}</datalist></label>` : ''}
+      ${requiresValue(op) ? `<label>比较值<input spellcheck="false" data-field="expected" placeholder="按原文比较，可留空" value="${esc(expected)}" ${attrs}></label>` : ''}
+      <label>执行次数<input type="number" min="1" max="100" step="1" data-field="repeat" value="${esc(repeat === 0 ? 1 : repeat)}" ${attrs}></label>
+      <label>每次等待 (ms)<input type="number" min="0" max="60000" step="1" data-field="delay_ms" value="${esc(delay_ms)}" ${attrs}></label>
+    </div>
+    <div class="row au-explain">
+      <span class="muted">${op ? '每行进入步骤时判断一次，变量名无需双花括号。' : ''}每次执行前先等待，最多 60 秒。</span>
+      ${locked ? '' : `<button data-au="reset" data-index="${i}">恢复默认</button>`}
+    </div>
+  </div>`
+}
+
+function stepSummary(option) {
+  if (option.disabled) return '已停用'
+  return [option.op ? '有条件' : '', option.repeat > 1 ? '×' + option.repeat : '',
+    option.delay_ms > 0 ? option.delay_ms + ' ms' : ''].filter(Boolean).join(' · ') || '执行规则'
+}
+
+function executionPlan(project, scenes, inlineRows, requests = requestIndex(project)) {
+  let calls = 0
+  for (const scene of scenes) {
+    calls += countRequests(project, scene, requests, inlineRows)
+    if (calls > 100) throw Error('套件的执行次数超过网页端的 100 步上限')
+  }
+  return calls
+}
+
+function estimate(project, tab, requests) {
+  if (!stepIds(tab).length) return ''
+  try {
+    const suite = tab.kind === 'suite'
+    const scenes = suite ? suiteScenes(project, tab.draft) : [tab.draft]
+    let rows
+    if (!suite && !tab.draft.dataset_id) rows = inlineInfo(tab).length
+    return `最多发送 ${executionPlan(project, scenes, rows, requests)} 次请求`
+  } catch (error) {
+    return `<span class="au-bad">${esc(error.message)}</span>`
+  }
+}
+
 function stepsPanel(ctx, tab, locked) {
-  const requests = new Map(ctx.project.requests.map(r => [r.id, r]))
-  const steps = tab.draft.steps
-  const controls = (i) => `data-index="${i}"`
+  const suite = tab.kind === 'suite'
+  const resource = suite ? '场景' : '接口'
+  const resources = suite ? ctx.project.scenarios : ctx.project.requests
+  const items = new Map(resources.map(r => [r.id, r]))
+  const steps = stepIds(tab)
   return `<div class="au-tools row">
-    <strong>测试步骤</strong><span class="muted">${steps.length}</span><span class="spacer"></span>
-    <button class="btn small" data-au="pick"${disabled(locked)}>${icon(tab.picker ? 'close' : 'plus', 14)}${tab.picker ? '收起接口' : '添加接口'}</button>
+    <strong>${suite ? '场景顺序' : '测试步骤'}</strong><span class="muted">${steps.length}</span>
+    ${suite && tab.busy === 'run'
+      ? `<span role="status" class="au-running">${esc(tab.progress || '准备运行…')}</span>`
+      : `<span role="status" class="au-estimate">${estimate(ctx.project, tab, suite ? undefined : items)}</span>`}
+    <span class="spacer"></span>
+    ${locked ? '' : `<button class="btn small" data-au="pick">${icon(tab.picker ? 'close' : 'plus', 14)}${tab.picker ? '收起' : '添加'}${resource}</button>`}
   </div>
-  ${tab.picker ? `<section class="card au-picker">
-    <div class="au-search">${icon('search')}<input data-field="pick" placeholder="按名称、地址或方法搜索" aria-label="搜索已保存接口"></div>
-    <div class="au-options">${picker(ctx.project)}</div>
+  ${tab.picker && !locked ? `<section class="card au-picker">
+    <div class="au-search">${icon('search')}<input data-field="pick" placeholder="${suite ? '按场景名称或目录搜索' : '按名称、地址或方法搜索'}" aria-label="搜索已保存${resource}"></div>
+    <div class="au-options">${picker(ctx.project, tab)}</div>
   </section>` : ''}
   <div class="au-steps">${steps.map((id, i) => {
-    const r = requests.get(id)
-    return `<section class="au-step card row" data-step="${i}">
-      <strong class="au-index"${locked ? '' : ' draggable="true" title="拖动调整步骤顺序"'}>${i + 1}</strong>
-      ${r ? `${method(r)}<button class="au-link truncate" data-au="request" data-id="${esc(id)}" title="查看接口和断言">${esc(r.name || r.url)}</button>
-        <small class="au-url truncate" title="${esc(r.url)}">${esc(r.url)}</small>
-        <small>${r.rules?.length ? r.rules.length + ' 条规则' : '默认 2xx'}</small>`
-        : '<span class="au-bad">接口已删除</span><span class="spacer"></span>'}
-      ${locked ? '' : [
-        tool('up', '上移', 'arrow-up', ' ' + controls(i) + disabled(i === 0)),
-        tool('down', '下移', 'arrow-down', ' ' + controls(i) + disabled(i + 1 === steps.length)),
-        tool('remove', '移除步骤', 'close', ' ' + controls(i)),
-      ].join('')}
+    const item = items.get(id)
+    const option = tab.draft.options?.[i] || {}
+    const open = !suite && tab.settings === i
+    const attrs = ` data-index="${i}"`
+    return `<section class="au-step card${open ? ' au-editing' : ''}${option.disabled ? ' au-off' : ''}" data-step="${i}">
+      <div class="au-step-row row">
+        <strong class="au-index"${locked ? '' : ' draggable="true" title="拖动调整步骤顺序"'}>${i + 1}</strong>
+        ${suite ? glyph('scene') : `<input type="checkbox" aria-label="启用第 ${i + 1} 步" title="启用步骤" data-field="enabled"${attrs}${option.disabled ? '' : ' checked'}${disabled(locked)}>`}
+        ${!item ? `<span class="au-bad">${resource}已删除</span><span class="spacer"></span>`
+          : suite ? `<button class="au-link truncate" data-au="open" ${ref('scene', id)} title="查看场景">${esc(item.name)}</button>
+            <span class="muted truncate">${esc(item.folder || '未分组')}</span><span class="spacer"></span>
+            <small>${item.steps.length} 步</small>`
+          : `${method(item)}<button class="au-link truncate" data-au="request" data-id="${esc(id)}" title="查看接口和断言">${esc(item.name || item.url)}</button>
+            <small class="au-url truncate" title="${esc(item.url)}">${esc(item.url)}</small>
+            <small class="au-rules">${item.rules?.length ? item.rules.length + ' 条规则' : '默认 2xx'}</small>`}
+        ${suite ? '' : `<button class="au-tune" data-au="settings"${attrs} aria-expanded="${open}" title="设置执行条件、次数和等待时间">
+          ${icon('sliders', 14)}<span>${esc(stepSummary(option))}</span></button>`}
+        ${locked ? '' : `<div class="row au-step-actions">
+          ${tool('up', '上移', 'arrow-up', attrs + disabled(i === 0))}
+          ${tool('down', '下移', 'arrow-down', attrs + disabled(i + 1 === steps.length))}
+          ${tool('remove', suite ? '移除场景' : '移除步骤', 'close', attrs)}
+        </div>`}
+      </div>
+      ${open ? stepSettings(option, i, locked, option.op ? variableChoices(ctx.project, tab, items, i) : '') : ''}
     </section>`
   }).join('') || `<div class="au-empty-steps">
-    ${icon('list', 28)}<strong>暂无测试步骤</strong>
-    ${!ctx.project.requests.length && !locked ? '<button class="btn" data-au="new-request">新建 HTTP 接口</button>' : '<span>按顺序添加已保存的接口，点击名称可查看断言。</span>'}
+    ${icon(suite ? 'layers' : 'list', 28)}<strong>${suite ? '尚未添加场景' : '暂无测试步骤'}</strong>
+    ${!resources.length && !locked
+      ? `<button class="btn" data-au="${suite ? 'new-scene' : 'new-request'}">${suite ? '新建场景用例' : '新建 HTTP 接口'}</button>`
+      : `<span>按顺序添加已保存的${resource}，点击名称可查看${suite ? '步骤' : '断言'}。</span>`}
   </div>`}</div>`
 }
 
@@ -252,15 +447,19 @@ function dataPanel(ctx, tab, locked) {
 function renderReport(ctx, tab) {
   const report = tab.draft
   const scene = report.scene_id && byId(ctx.project, 'scene', report.scene_id)
+  const suite = report.suite_id && byId(ctx.project, 'suite', report.suite_id)
+  const stepKey = s => [s.scene_id, s.row, s.step].join('/')
+  const repeated = new Set(report.steps.filter(s => s.iteration > 0).map(stepKey))
   const count = report.steps.length
   const pass = report.steps.filter(s => s.state === 'pass').length
   const skip = report.steps.filter(s => ['skip', 'cancelled'].includes(s.state)).length
   const labels = { pass: '通过', skip: '跳过', error: '错误', fail: '失败', cancelled: '已取消' }
   const elapsed = report.steps.reduce((sum, step) => sum + step.elapsed_ms, 0)
   return `<div class="row au-tools">
-      <strong class="${report.passed ? 'au-ok' : 'au-bad'}">${report.passed ? '全部通过' : '未通过'}</strong>
+      <strong class="${report.passed ? 'au-ok' : 'au-bad'}">${report.passed ? skip ? '通过' : '全部通过' : '未通过'}</strong>
       <span class="truncate">${esc(report.name)}</span><span class="spacer"></span>
       ${scene ? `<button class="btn" data-au="open" ${ref('scene', scene.id)}>${icon('test')}查看场景</button>` : ''}
+      ${suite ? `<button class="btn" data-au="open" ${ref('suite', suite.id)}>${icon('layers')}查看套件</button>` : ''}
       <button class="btn" data-au="download">${icon('download')}导出报告</button>
     </div>
     <div class="card au-stats">
@@ -272,6 +471,9 @@ function renderReport(ctx, tab) {
       </div>
       <div class="au-progress"><i style="width:${pass * 100 / (count || 1)}%"></i><i style="width:${(count - pass - skip) * 100 / (count || 1)}%"></i></div>
       <small>${esc(shortTime(report))} · 本次会话保留最近 20 份报告</small>
+      ${report.scenes ? `<div class="au-summary">${report.scenes.map(entry =>
+        `<span class="${entry.state === 'pass' ? 'au-ok' : entry.state === 'fail' ? 'au-bad' : 'muted'}">${esc(entry.name)} · ${labels[entry.state]}</span>`).join('')}</div>` : ''}
+      ${report.reason ? `<p role="status">${esc(report.reason)}</p>` : ''}
     </div>
     <div class="au-tools row"><strong>执行明细</strong><span class="spacer"></span>
       <label class="row"><input type="checkbox" data-field="failed" ${tab.failed ? 'checked' : ''}>仅看失败</label>
@@ -279,9 +481,10 @@ function renderReport(ctx, tab) {
     ${report.steps.filter(s => !tab.failed || ['fail', 'error'].includes(s.state)).map(s => {
       const fail = ['fail', 'error'].includes(s.state)
       return `<details class="card au-result"${fail ? ' open' : ''}>
-        <summary><small>第 ${Number(s.row) + 1} 行 · 步骤 ${Number(s.step) + 1}</small>
+        <summary>${s.scene_name ? `<small class="au-scene-name truncate">${esc(s.scene_name)}</small>` : ''}
+          <small>第 ${Number(s.row) + 1} 行 · 步骤 ${Number(s.step) + 1}${repeated.has(stepKey(s)) ? ' · 第 ' + (Number(s.iteration || 0) + 1) + ' 次' : ''}</small>
           <strong class="truncate">${esc(s.name)}</strong><span class="spacer"></span>
-          <small>${s.status ? 'HTTP ' + esc(s.status) : ''} · ${esc(s.elapsed_ms)} ms</small>
+          <small>${s.status ? 'HTTP ' + esc(s.status) + ' · ' : ''}${esc(s.elapsed_ms)} ms</small>
           <b class="${fail ? 'au-bad' : s.state === 'pass' ? 'au-ok' : 'muted'}">${esc(labels[s.state] || s.state)}</b>
           ${icon('chevron-down', 14)}
         </summary>
@@ -298,33 +501,38 @@ function renderEditor(ctx, tab) {
   const locked = ctx.readonly || tab.busy
   const d = tab.draft
   const scene = tab.kind === 'scene'
-  const available = ctx.canRun && ctx.origins?.length
+  const suite = tab.kind === 'suite'
+  const runnable = scene || suite
+  const available = canRun(ctx) && ctx.origins?.length && !(ctx.readonly && (tab.fresh || tab.dirty))
+  const running = tab.busy === 'run'
   return `<div class="au-title row">
       ${glyph(tab.kind, 22)}
       <input data-field="name" aria-label="名称" placeholder="填写${type[tab.kind].name}名称" value="${esc(d.name)}"${disabled(locked)}>
       <span class="spacer"></span>
-      ${ctx.readonly ? '<small>只读</small>' : `
+      ${ctx.readonly ? `<small>${runnable && canRun(ctx) ? '仅执行已保存内容' : '只读'}</small>` : `
         ${tool('duplicate', '创建副本', 'copy', disabled(locked))}
         ${tab.fresh ? '' : tool('delete', '删除', 'trash', disabled(locked))}
-        <button class="btn${scene ? '' : ' primary'}" data-au="save"${disabled(locked || !tab.dirty)}>${icon('save')}保存</button>
-        ${scene ? `<button class="btn primary" data-au="run"${disabled(locked || !available)}>
-          ${icon('play')}${tab.busy === 'run' ? '运行中…' : tab.dirty ? '保存并运行' : '运行'}
-        </button>` : ''}`}
+        <button class="btn${runnable ? '' : ' primary'}" data-au="save"${disabled(locked || !tab.dirty)}>${icon('save')}保存</button>`}
+      ${suite && running ? `<button class="btn danger" data-au="stop-suite"${disabled(tab.stop)}>
+        ${icon('stop')}${tab.stop ? '等待当前场景结束' : '本场景后停止'}</button>`
+        : runnable && canRun(ctx) ? `<button class="btn primary" data-au="run"${disabled(tab.busy || !available)}>
+          ${icon('play')}${running ? '运行中…' : tab.dirty ? '保存并运行' : '运行'}
+        </button>` : ''}
     </div>
-    ${scene ? `
+    ${runnable ? `
       <div class="row au-meta">
-        <label class="row">${icon('folder')}<input aria-label="场景目录" data-field="folder" value="${esc(d.folder)}" placeholder="未分组"${disabled(locked)}></label>
+        ${scene ? `<label class="row">${icon('folder')}<input aria-label="场景目录" data-field="folder" value="${esc(d.folder)}" placeholder="未分组"${disabled(locked)}></label>` : ''}
         <button class="truncate" data-act="origins" title="查看线上调试范围">${icon('globe', 14)} ${ctx.origins?.length || 0} 个允许的公网来源</button>
         <span class="spacer"></span>
-        <label class="row" title="某行失败后跳过后续所有数据行"><input type="checkbox" data-field="stop" ${d.stop_on_fail ? 'checked' : ''}${disabled(locked)}>失败后停止场景</label>
+        <label class="row" title="${suite ? '场景失败后不再启动后续场景' : '某行失败后跳过后续所有数据行'}"><input type="checkbox" data-field="stop" ${d.stop_on_fail ? 'checked' : ''}${disabled(locked)}>失败后停止${suite ? '套件' : '场景'}</label>
       </div>
-      <div class="au-switch">
+      ${scene ? `<div class="au-switch">
         <button class="${tab.data ? '' : 'au-active'}" data-au="steps">步骤编排</button>
         <button class="${tab.data ? 'au-active' : ''}" data-au="data">测试数据</button>
-      </div>
-      ${tab.data ? dataPanel(ctx, tab, locked) : stepsPanel(ctx, tab, locked)}
+      </div>` : '<p class="muted">按顺序运行已保存的场景，分别使用各自的测试数据。运行期间请保持页面打开。</p>'}
+      ${scene && tab.data ? dataPanel(ctx, tab, locked) : stepsPanel(ctx, tab, locked)}
       <div class="au-limits">${icon('info', 14)}
-        ${ctx.origins?.length ? '仅可运行允许的公网接口 · 每次最多 100 步 · 场景限时 90 秒' : '尚未配置允许测试的公网来源，请联系管理员。'}
+        ${ctx.origins?.length ? '仅可运行允许的公网接口 · 每次最多 100 步 · 单场景限时 90 秒' : '尚未配置允许测试的公网来源，请联系管理员。'}
       </div>` : dataPanel(ctx, tab, locked)}`
 }
 
@@ -340,7 +548,7 @@ export function renderAutomation(ctx) {
     </div>
     ${state.menu && !ctx.readonly ? `<div class="au-menu card">${newButtons(ctx)}</div>` : ''}
     <div class="row au-find">
-      <div class="au-search">${icon('search')}<input type="search" placeholder="搜索场景、数据或报告" aria-label="搜索场景、数据或报告" value="${esc(state.query)}" data-field="query"></div>
+      <div class="au-search">${icon('search')}<input type="search" placeholder="搜索场景、套件或数据" aria-label="搜索场景、套件、数据或报告" value="${esc(state.query)}" data-field="query"></div>
       <label class="icon-btn${state.filter ? ' active' : ''}" title="筛选类型">${icon('filter')}
         <select data-field="filter" aria-label="筛选类型"><option value="">全部类型</option>
           ${Object.entries(type).map(([kind, config]) => `<option value="${kind}"${kind === state.filter ? ' selected' : ''}>${config.name}</option>`).join('')}
@@ -352,7 +560,7 @@ export function renderAutomation(ctx) {
   <section class="main-pane au-work">
     ${tabBar(ctx)}
     ${tab ? `<section class="au-body">${tab.kind === 'report' ? renderReport(ctx, tab) : renderEditor(ctx, tab)}</section>`
-      : `<section class="au-start">${ctx.readonly ? '<div class="muted">从左侧选择场景用例或测试数据</div>' : newButtons(ctx)}</section>`}
+      : `<section class="au-start">${ctx.readonly ? '<div class="muted">从左侧选择场景用例、测试套件或数据</div>' : newButtons(ctx)}</section>`}
   </section>`
 }
 
@@ -363,6 +571,17 @@ function select(state, kind, id, draft, fresh = false) {
     state.tabs.push({ kind, id, draft: structuredClone(draft), fresh, dirty: fresh,
       text: jsonText(kind === 'data' ? draft.rows : draft.data) })
   }
+}
+
+export function openAutomation(ctx, kind, id) {
+  if (!['scene', 'data', 'suite'].includes(kind)) return false
+  const item = byId(ctx.project, kind, id)
+  if (!item) return false
+  const state = ctx.automation ??= {}
+  state.tabs ??= []
+  state.menu = false
+  select(state, kind, id, item)
+  return true
 }
 
 function closeTab(state, tab) {
@@ -378,14 +597,22 @@ function snapshot(tab, project) {
   const item = structuredClone(tab.draft)
   item.name = item.name.trim()
   if (!item.name) throw Error('请填写名称')
+  if (tab.kind === 'suite') {
+    if (project.suites?.some(s => s.id !== item.id && s.name.trim() === item.name)) {
+      throw Error('测试套件名称已存在，请更换名称')
+    }
+    if (item.scene_ids.length) suiteScenes(project, item)
+    return item
+  }
   const rows = parseDataset(tab.text)
   if (tab.kind === 'data') {
     if (!rows.length) throw Error('静态数据至少需要一行')
     item.rows = rows
   } else {
+    validateOptions(item)
     if (item.dataset_id && !byId(project, 'data', item.dataset_id)) throw Error('请选择存在的静态数据集')
     item.data = rows
-    item.folder = item.folder.trim()
+    item.folder = item.folder?.trim() || ''
   }
   return item
 }
@@ -396,6 +623,10 @@ async function save(ctx, tab, item, remove = false) {
   const index = list.findIndex(entry => entry.id === item.id)
   if (!tab.fresh && index < 0) throw Error('此项已被删除，请关闭标签或创建副本')
   if (remove) {
+    if (tab.kind === 'scene' && (project.suites?.some(s => s.scene_ids.includes(item.id)) ||
+      ctx.automation.tabs.some(t => t.kind === 'suite' && t.draft.scene_ids.includes(item.id)))) {
+      throw Error('仍有测试套件使用此场景，请先解除关联')
+    }
     if (tab.kind === 'data' && (project.scenarios.some(s => s.dataset_id === item.id) ||
       ctx.automation.tabs.some(t => t.kind === 'scene' && t.draft.dataset_id === item.id))) {
       throw Error('仍有场景使用此数据集，请先解除关联')
@@ -410,6 +641,7 @@ async function save(ctx, tab, item, remove = false) {
     tab.draft = structuredClone(saved)
     tab.fresh = tab.dirty = false
     tab.text = jsonText(tab.kind === 'data' ? tab.draft.rows : tab.draft.data)
+    tab.tableInfo = undefined
   }
 }
 
@@ -421,30 +653,91 @@ function downloadReport(report) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
 }
 
+function checkDrafts(ctx, scene, suite) {
+  if (suite && edited(ctx.automation, 'scene', scene.id)) throw Error('请先保存套件引用的场景「' + scene.name + '」')
+  if (scene.dataset_id && edited(ctx.automation, 'data', scene.dataset_id)) throw Error('请先保存所引用的静态数据')
+  if (ctx.tabs?.some(t => t.kind === 'request' && t.dirty && scene.steps.includes(t.id))) {
+    throw Error('请先保存步骤中引用的接口，或关闭对应的草稿')
+  }
+}
+
+function preflight(ctx, tab, item) {
+  if (!canRun(ctx) || !ctx.origins?.length) throw Error('当前项目未启用线上测试')
+  if (ctx.readonly && (tab.dirty || tab.fresh ||
+      JSON.stringify(byId(ctx.project, tab.kind, tab.id)) !== JSON.stringify(tab.draft))) {
+    throw Error('仅可执行已保存的测试')
+  }
+  const suite = tab.kind === 'suite'
+  const scenes = suite ? suiteScenes(ctx.project, item) : [item]
+  for (const scene of scenes) checkDrafts(ctx, scene, suite)
+  executionPlan(ctx.project, scenes)
+  return scenes
+}
+
+// A suite is a local sequence of ordinary online scene jobs, not a server job.
+// Never mix project versions or silently retry a request that could have written data.
+async function runSuite(ctx, tab, scenes, current) {
+  const suite = tab.draft
+  const report = {
+    id: uid(), suite_id: suite.id, name: suite.name, version: ctx.meta.version,
+    steps: [], created: Math.floor(Date.now() / 1000), passed: true,
+    scenes: scenes.map(scene => ({ id: scene.id, name: scene.name, state: 'skip' })),
+  }
+  for (const [index, scene] of scenes.entries()) {
+    if (!current()) return
+    if (tab.stop || ctx.meta.version !== report.version) {
+      report.reason = tab.stop ? '已按要求停止，后续场景未运行。' : '项目版本已变化，后续场景未运行。'
+      report.passed = false
+      break
+    }
+    tab.progress = `正在运行 ${index + 1} / ${scenes.length}`
+    // Avoid replacing the entire view and losing scroll position on every job.
+    if (active(ctx.automation) === tab && ctx.page === 'automation') {
+      const progress = globalThis.document?.querySelector('.au-work .au-running')
+      if (progress) progress.textContent = tab.progress
+    }
+    try {
+      checkDrafts(ctx, scene, true)
+      const part = await runScenario(ctx, scene)
+      if (!current()) return
+      report.scenes[index].state = part.passed ? 'pass' : 'fail'
+      for (const step of part.steps) report.steps.push({ ...step, scene_id: scene.id, scene_name: scene.name })
+      if (!part.passed) {
+        report.passed = false
+        if (suite.stop_on_fail) break
+      }
+    } catch (error) {
+      report.passed = false
+      report.scenes[index].state = 'fail'
+      report.reason = `场景「${scene.name}」执行中断，已停止套件。${error.message}`
+      break
+    }
+  }
+  return report
+}
+
 async function submit(ctx, state, tab, action) {
   const id = ctx.meta.id
   const page = ctx.page
+  const current = () => ctx.isCurrent?.() !== false && ctx.automation === state && ctx.meta?.id === id
   const item = action === 'delete' ? tab.draft : snapshot(tab, ctx.project)
-  if (action === 'run') {
-    if (!ctx.canRun || !ctx.origins?.length) throw Error('当前项目未启用线上测试')
-    validateRun(ctx.project, item)
-    if (item.dataset_id && edited(state, 'data', item.dataset_id)) throw Error('请先保存所引用的静态数据')
-    if (ctx.tabs?.some(t => t.kind === 'request' && t.dirty && item.steps.includes(t.id))) {
-      throw Error('请先保存步骤中引用的接口，或关闭对应的草稿')
-    }
-  }
+  if (action === 'run') preflight(ctx, tab, item)
   if (action === 'delete' && !confirm('确认从项目中删除“' + item.name + '”？')) return
   tab.busy = action
+  tab.stop = false
   ctx.redraw()
   try {
     if (tab.dirty || action === 'delete') await save(ctx, tab, item, action === 'delete')
-    if (ctx.isCurrent?.() === false || ctx.automation !== state || ctx.meta?.id !== id) return
+    if (!current()) return
     if (action === 'delete') {
       closeTab(state, tab)
       ctx.toast('已删除', 'success')
     } else if (action === 'run') {
-      const report = await runScenario(ctx, tab.draft)
-      if (ctx.isCurrent?.() === false || ctx.automation !== state || ctx.meta?.id !== id) return
+      const scenes = preflight(ctx, tab, tab.draft)
+      const report = tab.kind === 'suite'
+        ? await runSuite(ctx, tab, scenes, current)
+        : await runScenario(ctx, tab.draft)
+      if (!current() || !report) return
       state.reports.unshift(report)
       if (state.reports.length > 20) {
         const old = state.reports.pop()
@@ -452,11 +745,11 @@ async function submit(ctx, state, tab, action) {
         if (expired) closeTab(state, expired)
       }
       if (active(state) === tab) select(state, 'report', report.id, report)
-      ctx.toast(report.passed ? '测试全部通过' : '测试未通过，请查看运行报告', report.passed ? 'success' : 'error')
+      ctx.toast(report.passed ? '测试通过' : '测试未通过，请查看运行报告', report.passed ? 'success' : 'error')
     } else ctx.toast('已保存', 'success')
   } finally {
-    tab.busy = null
-    if (ctx.automation === state && ctx.meta?.id === id && ctx.page === page) ctx.redraw()
+    tab.busy = tab.progress = null
+    if (current() && ctx.page === page) ctx.redraw()
   }
 }
 
@@ -465,9 +758,19 @@ export function mountAutomation(root, ctx) {
   const render = (keepPosition = false) => {
     const treeOffset = root.querySelector('.au-tree')?.scrollTop || 0
     const scroll = keepPosition ? root.querySelector('.au-body')?.scrollTop : 0
+    const pickerOffset = root.querySelector('.au-options')?.scrollTop
+    const query = keepPosition && root.querySelector('[data-field="pick"]')?.value
     root.innerHTML = renderAutomation(ctx)
     root.querySelector('.au-tree').scrollTop = treeOffset
-    if (scroll) root.querySelector('.au-body').scrollTop = scroll
+    if (scroll && root.querySelector('.au-body')) root.querySelector('.au-body').scrollTop = scroll
+    const search = root.querySelector('[data-field="pick"]')
+    if (search && keepPosition) {
+      if (query) {
+        search.value = query
+        root.querySelector('.au-options').innerHTML = picker(ctx.project, active(state), query)
+      }
+      if (pickerOffset) root.querySelector('.au-options').scrollTop = pickerOffset
+    }
   }
   // Dragging the step index is a shortcut. The up/down buttons work without a pointer.
   let drag, target
@@ -510,17 +813,42 @@ export function mountAutomation(root, ctx) {
     const run = root.querySelector('[data-au="run"]')
     if (run) run.innerHTML = icon('play') + '保存并运行'
   }
+  function updateOption(tab, index, field, value) {
+    const i = Number(index)
+    if (tab?.kind !== 'scene' || ctx.readonly || tab.busy || !Number.isInteger(i)
+        || i < 0 || i >= tab.draft.steps.length) return false
+    const options = alignedOptions(tab.draft)
+    const option = options[i]
+    if (field === 'enabled') option.disabled = !value
+    else if (field === 'reset') options[i] = defaultStep()
+    else if (field === 'repeat' || field === 'delay_ms') {
+      // Leave intermediate input invalid until the user finishes the field.
+      // A stored repeat of zero is the legacy default, not a valid edit.
+      option[field] = !value.trim() || (field === 'repeat' && Number(value) === 0) ? value : Number(value)
+    } else option[field] = value
+    mark(tab)
+    return true
+  }
   root.oninput = event => {
-    const { value, dataset: { field } } = event.target
+    const { value, dataset: { field, index } } = event.target
     const tab = active(state)
     if (field === 'query') {
       state.query = value
       root.querySelector('.au-tree').innerHTML = tree(ctx)
-    } else if (field === 'pick') root.querySelector('.au-options').innerHTML = picker(ctx.project, value)
+    } else if (field === 'pick') root.querySelector('.au-options').innerHTML = picker(ctx.project, tab, value)
+    else if (['repeat', 'delay_ms', 'variable', 'expected'].includes(field)) {
+      if (updateOption(tab, index, field, value)) {
+        const label = root.querySelector(`[data-step="${Number(index)}"] .au-tune span`)
+        if (label) label.textContent = stepSummary(tab.draft.options[Number(index)])
+        const plan = root.querySelector('.au-estimate')
+        if (plan) plan.innerHTML = estimate(ctx.project, tab)
+      }
+    }
     else if (tab && !ctx.readonly && !tab.busy && ['name', 'text', 'folder'].includes(field)) {
       mark(tab)
       if (field === 'text') {
         tab.text = value
+        tab.tableInfo = undefined
         const target = root.querySelector('.au-preview')
         clearTimeout(pendingPreview)
         if (value.length < 16384) target.innerHTML = preview(value, tab.kind === 'data')
@@ -538,9 +866,13 @@ export function mountAutomation(root, ctx) {
   }
   root.onchange = event => {
     const tab = active(state)
-    const { value, checked, dataset: { field } } = event.target
+    const { value, checked, dataset: { field, index } } = event.target
     if (field === 'filter') { state.filter = value; render(); return }
     if (field === 'failed') { tab.failed = checked; render(); return }
+    if (field === 'op' || field === 'enabled') {
+      if (updateOption(tab, index, field, field === 'enabled' ? checked : value)) render(true)
+      return
+    }
     if (!tab || ctx.readonly || tab.busy || !['source', 'stop'].includes(field)) return
     if (field === 'source') tab.draft.dataset_id = value
     if (field === 'stop') tab.draft.stop_on_fail = checked
@@ -555,7 +887,11 @@ export function mountAutomation(root, ctx) {
     try {
       state.menu = (act === 'menu' || (act === 'home' && !tab)) && !state.menu
       if (act === 'menu') return render()
-      if (act === 'open') select(state, kind, id, allOf(ctx, kind).find(entry => entry.id === id))
+      if (act === 'open') {
+        const item = allOf(ctx, kind).find(entry => entry.id === id)
+        if (!item) throw Error('该资源已不存在')
+        select(state, kind, id, item)
+      }
       else if (act === 'home') state.kind = state.id = null
       else if (act === 'close') {
         const target = state.tabs.find(item => item.kind === kind && item.id === id)
@@ -565,11 +901,25 @@ export function mountAutomation(root, ctx) {
       else if (act === 'source') select(state, 'data', tab.draft.dataset_id, byId(ctx.project, 'data', tab.draft.dataset_id))
       else if (act === 'request') return ctx.open('request', id)
       else if (act === 'steps' || act === 'data') tab.data = act === 'data'
+      else if (act === 'settings' && tab?.kind === 'scene') {
+        tab.settings = tab.settings === Number(index) ? undefined : Number(index)
+        return render(true)
+      } else if (act === 'reset') {
+        if (updateOption(tab, index, 'reset')) render(true)
+        return
+      } else if (act === 'stop-suite' && tab?.kind === 'suite' && tab.busy === 'run') {
+        tab.stop = true
+        return render(true)
+      } else if (act === 'run' && ['scene', 'suite'].includes(tab?.kind) && !tab.busy) {
+        await submit(ctx, state, tab, act)
+        return
+      }
       else if (ctx.readonly) return
       else if (act === 'new-request') return ctx.newRequest()
-      else if (act === 'new-scene' || act === 'new-data') {
+      else if (act === 'new-scene' || act === 'new-data' || act === 'new-suite') {
         const key = uid()
         if (act === 'new-data') select(state, 'data', key, { id: key, name: '未命名数据集', rows: [] }, true)
+        else if (act === 'new-suite') select(state, 'suite', key, { id: key, name: '未命名套件', scene_ids: [], stop_on_fail: false }, true)
         else select(state, 'scene', key, { id: key, name: '未命名场景', folder: '', steps: [], data: [], dataset_id: '', stop_on_fail: false }, true)
       } else if (!tab || tab.busy) return
       else if (act === 'duplicate') {
@@ -578,23 +928,31 @@ export function mountAutomation(root, ctx) {
         item.name += ' 副本'
         select(state, tab.kind, item.id, item, true)
       } else if (act === 'pick') tab.picker = !tab.picker
-      else if (['save', 'run', 'delete'].includes(act)) {
+      else if (['save', 'delete'].includes(act)) {
         await submit(ctx, state, tab, act)
         return
       } else {
-        const steps = tab.draft.steps
+        const steps = stepIds(tab)
         const i = Number(index)
         if (act === 'format') tab.text = jsonText(parseDataset(tab.text))
-        else if (act === 'add') steps.push(id)
-        else if (act === 'remove') steps.splice(i, 1)
-        else if (act === 'up' || act === 'down') {
+        else if (act === 'add') {
+          if (tab.kind === 'suite' && steps.includes(id)) return
+          if (tab.kind === 'suite' && steps.length >= 100) throw Error('每个套件最多添加 100 个场景')
+          steps.push(id)
+        } else if (act === 'remove') {
+          if (!Number.isInteger(i) || i < 0 || i >= steps.length) return
+          if (tab.draft.options?.length) tab.draft.options.splice(i, 1)
+          steps.splice(i, 1)
+          if (tab.settings === i) tab.settings = undefined
+          else if (tab.settings > i) tab.settings--
+        } else if (act === 'up' || act === 'down') {
           moveStep(tab, i, i + (act === 'up' ? -1 : 1))
-        }
+        } else return
         tab.dirty = true
       }
       render(['up', 'down', 'remove', 'add'].includes(act))
       root.querySelector('.au-tab.au-active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
-      if (act === 'new-data' || act === 'new-scene') root.querySelector('[data-field="name"]').select()
+      if (['new-data', 'new-scene', 'new-suite'].includes(act)) root.querySelector('[data-field="name"]').select()
       if (act === 'pick') root.querySelector('[data-field="pick"]')?.focus()
     } catch (err) { ctx.toast(err.message, 'error') }
   }

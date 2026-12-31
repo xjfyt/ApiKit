@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mountAutomation, parseDataset, renderAutomation, runScenario, validateRun } from '../automation.js'
+import { mountAutomation, openAutomation, parseDataset, renderAutomation, runScenario, validateRun } from '../automation.js'
+import { searchProject } from '../state.js'
 
 // 对照 Rust runner 的数据解析样例，确保两端按字符串代入变量。
 test('CSV 忽略 BOM 和列名外空白，保留引号内换行、逗号和空单元格', () => {
@@ -44,7 +45,7 @@ function workspace() {
     automation: {}, readonly: false, canRun: true, origins: ['https://shop.example'],
     meta: { id: 'cloud-project', name: '商店', role: 'editor', version: 7 },
     project: {
-      id: 'embedded-project', name: '商店', modules: [], active_env: '', environments: [],
+      id: 'embedded-project', name: '商店', modules: [], models: {}, documents: [], active_env: '', environments: [],
       requests: [{ id: 'get', name: '查商品', method: 'GET', url: 'https://shop.example/items' }],
       scenarios: [scene], datasets: [{ id: 'table', name: '商品编号', rows: [{ sku: 'A' }] }],
       reports: []
@@ -102,7 +103,7 @@ test('权限不足、无线上来源、行数乘步骤数超过 100 时均不调
   }
 })
 
-test('工作台可从空项目新建两类资源，只读时禁用或隐藏新建入口', () => {
+test('空项目可新建场景、数据和套件，只读时禁用或隐藏新建入口', () => {
   const ctx = workspace()
   ctx.project.scenarios = []
   ctx.project.datasets = []
@@ -111,8 +112,8 @@ test('工作台可从空项目新建两类资源，只读时禁用或隐藏新�
   assert.match(editable, /新建测试数据/)
   assert.match(editable, /搜索/)
   const readonly = renderAutomation({ ...ctx, automation: {}, readonly: true, canRun: false })
-  const createButtons = html => html.match(/<button\b[^>]*data-au="new-(?:scene|data)"[^>]*>/g) ?? []
-  for (const action of ['new-scene', 'new-data']) {
+  const createButtons = html => html.match(/<button\b[^>]*data-au="new-(?:scene|data|suite)"[^>]*>/g) ?? []
+  for (const action of ['new-scene', 'new-data', 'new-suite']) {
     assert.ok(createButtons(editable).some(button => button.includes(action) && !button.includes('disabled')))
   }
   for (const button of createButtons(readonly)) assert.match(button, /\bdisabled\b/)
@@ -141,8 +142,8 @@ function controls(ctx) {
   return {
     root, notices,
     click: (au, attrs = {}) => root.onclick({ target: { closest: () => ({ dataset: { au, ...attrs } }) } }),
-    input: (field, value) => root.oninput({ target: { dataset: { field }, value } }),
-    change: (field, value, checked) => root.onchange({ target: { dataset: { field }, value, checked } }),
+    input: (field, value, index) => root.oninput({ target: { dataset: { field, index }, value } }),
+    change: (field, value, checked, index) => root.onchange({ target: { dataset: { field, index }, value, checked } }),
   }
 }
 
@@ -262,6 +263,7 @@ test('拖动序号可调整重复步骤顺序，草稿变更不污染已保存�
   const ctx = workspace()
   ctx.project.requests.push({ id: 'patch', name: '修改商品', method: 'PATCH', url: 'https://shop.example/item' })
   ctx.project.scenarios[0].steps = ['get', 'patch', 'get']
+  ctx.project.scenarios[0].options = [{}, { repeat: 2 }]
   const { root, click } = controls(ctx)
   await click('open', { kind: 'scene', id: 'scene' })
   const row = step => ({ dataset: { step }, removeAttribute() {} })
@@ -275,6 +277,401 @@ test('拖动序号可调整重复步骤顺序，草稿变更不污染已保存�
   assert.equal(end.dataset.drop, 'after')
   root.ondrop(event)
   assert.deepEqual(ctx.automation.tabs[0].draft.steps, ['get', 'get', 'patch'])
+  assert.equal(ctx.automation.tabs[0].draft.options[2].repeat, 2)
+  assert.equal(ctx.project.scenarios[0].options[1].repeat, 2)
   assert.deepEqual(ctx.project.scenarios[0].steps, ['get', 'patch', 'get'])
   assert.equal(ctx.automation.tabs[0].dirty, true)
+})
+
+test('按数据行和启用步骤的执行次数估计上限，条件不提前求值', () => {
+  const { project } = workspace()
+  const scene = project.scenarios[0]
+  scene.data = [{ sku: 'A' }, { sku: 'B' }]
+  scene.options = [{ repeat: 0 }, { op: 'eq', variable: 'sku', expected: 'A', repeat: 49 }]
+  assert.equal(validateRun(project, scene), 100)
+  scene.options[1].repeat++
+  assert.throws(() => validateRun(project, scene))
+  scene.options[0] = { disabled: true, delay_ms: 60000 }
+  assert.equal(validateRun(project, scene), 100)
+  scene.options[1].delay_ms = 901
+  assert.throws(() => validateRun(project, scene))
+  scene.options[1].delay_ms = 899
+  assert.equal(validateRun(project, scene), 100)
+  project.requests[0].wait_ms = 1
+  assert.throws(() => validateRun(project, scene))
+  scene.options[1] = { disabled: true }
+  assert.throws(() => validateRun(project, scene))
+})
+
+test('条件使用裸变量名，重复次数与等待时间必须是范围内的整数', () => {
+  const { project } = workspace()
+  const scene = project.scenarios[0]
+  for (const options of [
+    { repeat: -1 }, { repeat: 2.5 }, { repeat: 101 }, { delay_ms: -1 }, { delay_ms: 60001 },
+    { delay_ms: 0.5 }, { op: 'eq', variable: ' ' }, { op: 'ne', variable: '{{sku}}' },
+    { op: 'exists', variable: '甲'.repeat(86) }, { op: 'missing', variable: 'a\nb' },
+    { op: 'unknown', variable: 'sku' }
+  ]) assert.throws(() => validateRun(project, { ...scene, options: [options] }), JSON.stringify(options))
+  for (const op of ['eq', 'ne', 'contains', 'exists', 'missing']) {
+    scene.options = [{ op, variable: 'sku', delay_ms: 60000, expected: '{{保留原文}}' }]
+    assert.equal(validateRun(project, scene), 2)
+  }
+})
+
+test('已脱敏的比较值不能用于条件判断，停用步骤不参与判断', () => {
+  const { project } = workspace()
+  const scene = project.scenarios[0]
+  scene.options = [{ op: 'eq', variable: 'sku', expected: '前缀{{__APIKIT_PRIVATE__}}' }]
+  assert.throws(() => validateRun(project, scene))
+  scene.options[0].disabled = true
+  assert.equal(validateRun(project, scene), 1)
+})
+
+test('网页场景最多产生 100 条逻辑记录，停用的步骤也占一条', () => {
+  const { project } = workspace()
+  const scene = project.scenarios[0]
+  scene.data = Array(50).fill({ sku: 'A' })
+  scene.options = [{ disabled: true }]
+  assert.equal(validateRun(project, scene), 50)
+  scene.steps.push('get')
+  scene.options.push({ disabled: true })
+  assert.throws(() => validateRun(project, scene))
+})
+
+test('相同接口的条件、启用状态和延时跟随步骤移动，保存保留字面量', async () => {
+  const ctx = workspace()
+  const { click, input, change, root } = controls(ctx)
+  ctx.save = async project => { ctx.project = project }
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  assert.match(root.innerHTML, /data-field="op"/)
+  assert.doesNotMatch(root.innerHTML, /data-field="expected"/)
+  change('op', 'contains', false, '0')
+  assert.match(root.innerHTML, /data-field="expected"/)
+  input('variable', 'sku', '0')
+  input('expected', ' <draft>{{sku}} ', '0')
+  input('repeat', '3', '0')
+  input('delay_ms', '200', '0')
+  change('enabled', '', false, '1')
+  await click('down', { index: '0' })
+  assert.match(root.innerHTML, /&lt;draft&gt;/)
+  assert.doesNotMatch(root.innerHTML, /<draft>/)
+  assert.equal(ctx.automation.tabs[0].draft.options[0].disabled, true)
+  await click('remove', { index: '0' })
+  await click('save')
+  const { options, steps } = ctx.project.scenarios[0]
+  assert.deepEqual(steps, ['get'])
+  assert.equal(options.length, 1)
+  const { variable, op, expected, repeat, delay_ms } = options[0]
+  assert.deepEqual([variable, op, expected, repeat, delay_ms], ['sku', 'contains', ' <draft>{{sku}} ', 3, 200])
+  assert.ok(!options[0].disabled)
+})
+
+test('未完成的数字输入不会回退到默认值并误运行', async () => {
+  const ctx = workspace()
+  const { click, input, notices } = controls(ctx)
+  let writes = 0, sends = 0
+  ctx.save = async () => { writes++ }
+  ctx.api = async () => { sends++ }
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  input('repeat', '', '0')
+  await click('run')
+  assert.equal(notices.at(-1).kind, 'error')
+  assert.equal(ctx.automation.tabs[0].dirty, true)
+  assert.deepEqual([writes, sends], [0, 0])
+})
+
+test('执行条件只建议测试数据字段与此前启用步骤的提取名', async () => {
+  const ctx = workspace()
+  const scene = ctx.project.scenarios[0]
+  ctx.project.requests[0].rules = [{ op: 'capture', expected: 'itemId' }]
+  ctx.project.requests.push({ id: 'later', name: '下一步', method: 'GET', url: 'https://shop.example/items', rules: [{ capture: 'futureKey' }] })
+  scene.steps = ['get', 'later']
+  scene.data = [{ '<sku>': 'sample-only' }]
+  const { root, click, change } = controls(ctx)
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '1' })
+  change('op', 'exists', false, '1')
+  assert.match(root.innerHTML, /<option value="itemId">/)
+  assert.match(root.innerHTML, /<option value="&lt;sku&gt;">/)
+  assert.doesNotMatch(root.innerHTML, /futureKey|sample-only/)
+  change('enabled', '', false, '0')
+  assert.doesNotMatch(root.innerHTML, /itemId/)
+})
+
+test('恢复默认只改动选中的步骤，其他步骤和已保存配置保持不变', async () => {
+  const ctx = workspace()
+  const scene = ctx.project.scenarios[0]
+  scene.options = [{ disabled: true, repeat: 4, variable: 'sku', op: 'eq', expected: 'A', delay_ms: 200 }, { repeat: 3 }]
+  const { click } = controls(ctx)
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  await click('reset', { index: '0' })
+  const [tab] = ctx.automation.tabs
+  assert.equal(tab.dirty, true)
+  assert.deepEqual(tab.draft.options, [
+    { disabled: false, repeat: 1, variable: '', op: '', expected: '', delay_ms: 0 }, { repeat: 3 }
+  ])
+  assert.equal(scene.options[0].disabled, true)
+})
+
+test('执行者只能运行已保存的场景，不能编辑步骤或执行改写后的草稿', async () => {
+  const ctx = workspace()
+  ctx.readonly = true
+  ctx.meta.role = 'runner'
+  const { root, click, change } = controls(ctx)
+  const calls = []
+  ctx.api = async (_, { body }) => {
+    calls.push(body)
+    return { id: 'r', name: '商品查询', created: 10, passed: true, steps: [] }
+  }
+  await click('open', { kind: 'scene', id: 'scene' })
+  assert.match(root.innerHTML, /data-au="run"/)
+  change('enabled', '', false, '0')
+  await click('remove', { index: '0' })
+  assert.equal(ctx.automation.tabs[0].dirty, false)
+  await click('run')
+  await assert.rejects(() => runScenario(ctx, { ...ctx.project.scenarios[0], steps: ['get'] }))
+  assert.deepEqual(calls, [{ scenario_id: 'scene', version: 7 }])
+})
+
+test('报告从第 1 次标记重复步骤并以纯文本显示跳过原因', async () => {
+  const ctx = workspace()
+  const common = { row: 0, step: 0, name: '商品查询', elapsed_ms: 2, state: 'pass', status: 200 }
+  ctx.automation.reports = [{ id: 'r', created: 10, passed: true, name: '条件测试', steps: [
+    { ...common, iteration: 0 }, { ...common, iteration: 1 },
+    { ...common, state: 'skip', step: 1, status: 0, error: '条件 <sku> 未满足' }
+  ] }]
+  const { root, click } = controls(ctx)
+  await click('open', { kind: 'report', id: 'r' })
+  assert.match(root.innerHTML, /第 2 次/)
+  assert.match(root.innerHTML, /条件 &lt;sku&gt; 未满足/)
+  assert.match(root.innerHTML, /跳过 1/)
+})
+
+function suiteWorkspace() {
+  const ctx = workspace()
+  const { scenarios } = ctx.project
+  scenarios.push({ ...structuredClone(scenarios[0]), id: 'other', name: '第二场景' })
+  ctx.project.suites = [{ id: 'all', name: '回归', scene_ids: ['scene', 'other'], stop_on_fail: false }]
+  const calls = []
+  ctx.save = async project => {
+    ctx.project = project
+    ctx.meta.version++
+  }
+  ctx.api = async (_, { body }) => {
+    calls.push(body)
+    const { scenario_id: id } = body
+    const passed = id === 'scene'
+    return {
+      id: 'report-' + id, name: id, created: 10, scene_id: id, passed,
+      steps: [{ row: 0, step: 0, name: '查询', state: passed ? 'pass' : 'fail', status: 200, elapsed_ms: 3 }]
+    }
+  }
+  return { ctx, calls, ...controls(ctx) }
+}
+
+test('通过全局搜索定位场景、数据和套件，重复打开保留原有草稿', () => {
+  const { ctx, input } = suiteWorkspace()
+  for (const query of ['场景用例 商品查询', '测试数据 商品编号', '测试套件 回归']) {
+    const [{ kind, id }] = searchProject(ctx.project, query)
+    assert.equal(openAutomation(ctx, kind, id), true)
+    assert.equal(ctx.automation.id, id)
+  }
+  input('name', '未保存的修改')
+  assert.equal(openAutomation(ctx, 'scene', 'scene'), true)
+  assert.equal(openAutomation(ctx, 'suite', 'all'), true)
+  assert.equal(openAutomation(ctx, 'request', 'get'), false)
+  assert.equal(openAutomation(ctx, 'suite', 'deleted'), false)
+  assert.equal(ctx.automation.id, 'all')
+  assert.equal(ctx.automation.tabs.length, 3)
+  assert.equal(ctx.automation.tabs.at(-1).draft.name, '未保存的修改')
+})
+
+test('套件名称去除两侧空格后不能与其他套件重名', async () => {
+  const { ctx, click, input, notices } = suiteWorkspace()
+  await click('new-suite')
+  input('name', ' 回归 ')
+  await click('save')
+  assert.match(notices.at(-1).text, /名称已存在/)
+  assert.equal(ctx.meta.version, 7)
+  assert.equal(ctx.automation.tabs[0].dirty, true)
+})
+
+test('已保存套件和套件草稿都能阻止删除其引用的场景', async t => {
+  const previous = globalThis.confirm
+  globalThis.confirm = () => true
+  t.after(() => {
+    if (previous === undefined) delete globalThis.confirm
+    else globalThis.confirm = previous
+  })
+  for (const draft of [false, true]) {
+    const { ctx, click, notices } = suiteWorkspace()
+    if (draft) {
+      ctx.project.suites = []
+      await click('new-suite')
+      await click('add', { id: 'scene' })
+    }
+    await click('open', { kind: 'scene', id: 'scene' })
+    await click('delete')
+    assert.match(notices.at(-1).text, /套件使用此场景/)
+    assert.equal(ctx.meta.version, 7)
+    assert.equal(ctx.project.scenarios.length, 2)
+  }
+})
+
+test('新建套件去除重复引用，重排保存后按同一项目版本执行并汇总场景结果', async () => {
+  const { ctx, calls, click, input, change } = suiteWorkspace()
+  await click('new-suite')
+  input('name', '按序检查')
+  change('stop', '', false)
+  await click('add', { id: 'scene' })
+  await click('add', { id: 'other' })
+  await click('add', { id: 'other' })
+  await click('up', { index: '1' })
+  await click('run')
+  const suite = ctx.project.suites.at(-1)
+  assert.equal(suite.name, '按序检查')
+  assert.deepEqual(suite.scene_ids, ['other', 'scene'])
+  assert.deepEqual(calls, [{ scenario_id: 'other', version: 8 }, { scenario_id: 'scene', version: 8 }])
+  const report = ctx.automation.reports[0]
+  assert.equal(report.passed, false)
+  assert.deepEqual(report.steps.map(step => step.scene_id), ['other', 'scene'])
+})
+
+test('套件启用失败即停时不发送后续场景', async () => {
+  const { ctx, calls, click, change } = suiteWorkspace()
+  await click('open', { kind: 'suite', id: 'all' })
+  await click('down', { index: '0' })
+  change('stop', '', true)
+  await click('run')
+  assert.equal(ctx.project.suites[0].stop_on_fail, true)
+  assert.deepEqual(calls, [{ scenario_id: 'other', version: 8 }])
+  assert.equal(ctx.automation.reports[0].passed, false)
+})
+
+test('执行者可在当前场景后停止已保存的套件，保留已完成的明细', async () => {
+  const { ctx, calls, click, root } = suiteWorkspace()
+  ctx.meta.role = 'runner'
+  ctx.readonly = true
+  const send = ctx.api
+  ctx.api = async (...args) => {
+    await click('stop-suite')
+    return send(...args)
+  }
+  await click('open', { kind: 'suite', id: 'all' })
+  assert.doesNotMatch(root.innerHTML, /data-au="(?:delete|save|add|up|down)"/)
+  await click('run')
+  assert.deepEqual(calls, [{ scenario_id: 'scene', version: 7 }])
+  const [report] = ctx.automation.reports
+  assert.equal(report.passed, false)
+  assert.equal(report.steps[0].state, 'pass')
+  assert.equal(report.steps[0].scene_id, 'scene')
+})
+
+test('整套场景在首次发送前检查引用、未保存的场景和累计执行上限', async () => {
+  for (const reason of ['missing', 'dirty', 'count']) {
+    const { ctx, calls, click, input, notices } = suiteWorkspace()
+    if (reason === 'missing') ctx.project.scenarios.pop()
+    if (reason === 'dirty') {
+      await click('open', { kind: 'scene', id: 'other' })
+      input('name', '未保存的场景名')
+    }
+    if (reason === 'count') ctx.project.scenarios[1].options = [{ repeat: 99 }]
+    await click('open', { kind: 'suite', id: 'all' })
+    await click('run')
+    assert.deepEqual(calls, [], reason)
+    assert.equal(notices.at(-1).kind, 'error', reason)
+  }
+})
+
+test('套件运行中切换项目或版本变化不会启动下一场景', async () => {
+  for (const reason of ['project', 'version']) {
+    const { ctx, calls, click } = suiteWorkspace()
+    const send = ctx.api
+    ctx.api = async (...args) => {
+      const report = await send(...args)
+      if (reason === 'project') ctx.isCurrent = () => false
+      else ctx.meta.version++
+      return report
+    }
+    await click('open', { kind: 'suite', id: 'all' })
+    await click('run')
+    assert.deepEqual(calls, [{ scenario_id: 'scene', version: 7 }], reason)
+  }
+})
+
+test('场景改名或改变排序不改变套件、接口和数据集的关联，重新加载后仍指向相同资源', async () => {
+  const { ctx, click, input, change, calls, root } = suiteWorkspace()
+  ctx.project.scenarios[1].name = '商品查询'
+  await click('open', { kind: 'scene', id: 'scene' })
+  input('name', '重命名后的场景')
+  change('source', 'table')
+  change('op', 'exists', false, '1')
+  input('variable', 'sku', '1')
+  await click('save')
+  const original = ctx.project.scenarios.find(item => item.id === 'scene')
+  assert.equal(original.name, '重命名后的场景')
+  assert.equal(original.dataset_id, 'table')
+  assert.equal(original.options[1].variable, 'sku')
+  assert.deepEqual(original.steps, ['get', 'get'])
+  assert.deepEqual(ctx.project.suites[0].scene_ids, ['scene', 'other'])
+  const project = JSON.parse(JSON.stringify(ctx.project))
+  project.scenarios.reverse()
+  ctx.project = project
+  await click('open', { kind: 'suite', id: 'all' })
+  assert.match(root.innerHTML, /重命名后的场景/)
+  input('name', '完整回归')
+  await click('run')
+  assert.equal(ctx.project.suites[0].id, 'all')
+  assert.deepEqual(ctx.project.suites[0].scene_ids, ['scene', 'other'])
+  assert.deepEqual(calls, [{ scenario_id: 'scene', version: 9 }, { scenario_id: 'other', version: 9 }])
+  assert.equal(ctx.automation.reports[0].suite_id, 'all')
+  assert.match(root.innerHTML, /data-kind="suite" data-id="all">[^]*查看套件/)
+})
+
+test('编排页预估每次手动运行的请求上限，切换数据来源后立即重算', async () => {
+  const { ctx, root, input, click, change } = suiteWorkspace()
+  ctx.project.scenarios[0].options = [{ repeat: 3 }, { disabled: true }]
+  ctx.project.scenarios[1].data = [{ sku: 'A' }, { sku: 'B' }]
+  await click('open', { kind: 'suite', id: 'all' })
+  assert.match(root.innerHTML, /最多发送 7 次请求/)
+  await click('open', { kind: 'scene', id: 'scene' })
+  assert.match(root.innerHTML, /最多发送 3 次请求/)
+  await click('data')
+  input('text', 'sku\nA\nB\nC')
+  await click('steps')
+  assert.match(root.innerHTML, /最多发送 9 次请求/)
+  await click('data')
+  change('source', 'table')
+  await click('steps')
+  assert.match(root.innerHTML, /最多发送 3 次请求/)
+  await click('data')
+  change('source', '')
+  await click('steps')
+  assert.match(root.innerHTML, /最多发送 9 次请求/)
+})
+
+test('只读成员无法修改和运行套件，执行者也不能运行带有未保存变更的套件', async () => {
+  for (const role of ['viewer', 'runner']) {
+    const { ctx, click, input, change, calls, root } = suiteWorkspace()
+    await click('open', { kind: 'suite', id: 'all' })
+    if (role === 'runner') input('name', '尚未保存')
+    ctx.readonly = true
+    ctx.meta.role = role
+    ctx.canRun = role === 'runner'
+    ctx.redraw()
+    assert.doesNotMatch(root.innerHTML, /data-au="(?:save|delete|remove|pick|new-suite|duplicate)"/)
+    if (role === 'viewer') assert.doesNotMatch(root.innerHTML, /data-au="run"/)
+    else assert.match(root.innerHTML, /data-au="run" disabled/)
+    await click('down', { index: '0' })
+    change('stop', '', true)
+    await click('save')
+    await click('run')
+    assert.deepEqual(ctx.automation.tabs[0].draft.scene_ids, ['scene', 'other'])
+    assert.equal(ctx.automation.tabs[0].draft.stop_on_fail, false)
+    assert.equal(ctx.meta.version, 7)
+    assert.deepEqual(calls, [])
+  }
 })
