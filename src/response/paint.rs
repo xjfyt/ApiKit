@@ -89,7 +89,7 @@ fn content(ui: &mut Ui<'_, '_>, area: Rect, text: &str, page: Page, json: bool, 
     }
 }
 
-fn actions(ui: &mut Ui<'_, '_>, b: Rect, available: f32, field: &Field, line: usize) {
+fn actions(ui: &mut Ui<'_, '_>, b: Rect, available: f32, field: &Field<'_>, line: usize) {
     // Anchor the two rule buttons at the right edge. On narrow rows the
     // context menu stays available and inline controls never obscure text.
     let full = available >= 204.;
@@ -112,7 +112,7 @@ fn actions(ui: &mut Ui<'_, '_>, b: Rect, available: f32, field: &Field, line: us
         ui.tool(
             r(b.x + 27., b.y, 25., b.h),
             "link",
-            A::Copy(field.path.clone()),
+            A::Copy(field.path.to_owned()),
             "复制 JSON 路径",
         );
     }
@@ -129,7 +129,7 @@ fn actions(ui: &mut Ui<'_, '_>, b: Rect, available: f32, field: &Field, line: us
         let btn = r(b.x + 54. + n as f32 * 68., b.y, 66., b.h);
         if ui.hover(btn) {
             ui.fill(btn, ACCENT.alpha(0.12), 7.);
-            ui.io.hint = field.path.clone();
+            ui.io.hint = field.path.to_owned();
         }
         ui.center(btn, text, 12., ACCENT, true);
         ui.hit(btn, A::AddRule(rule));
@@ -217,14 +217,14 @@ pub(super) fn rows(ui: &mut Ui<'_, '_>, area: Rect, v: &mut Viewer) {
             .matches
             .get(v.current)
             .and_then(|start| doc.hits.get(*start))
-            .map(|h| (h.line, h.span.start))
+            .map(|h| (h.line(), h.span().start))
         {
             if doc.visible_index(index).is_none() {
                 doc.reveal(index);
                 v.reader = Default::default();
             }
             let line = &doc.lines[index];
-            let text = &doc.text[line.span.clone()];
+            let text = &doc.text[line.span()];
             let x = ui.f.measure(FontKind::Mono, FONT, &text[..byte]);
             v.offset = doc.visible_index(index).unwrap_or(0) as f32 * ROW - area.h * 0.42;
             v.horizontal = x - width * 0.35;
@@ -267,25 +267,27 @@ pub(super) fn rows(ui: &mut Ui<'_, '_>, area: Rect, v: &mut Viewer) {
         gutter(
             ui,
             r(b.x, y, gutter_width, ROW),
-            (!line.continued).then_some(line.number + 1),
+            (!line.continued).then_some(line.number() + 1),
             index,
             folded,
             active || hover,
         );
-        let text = &doc.text[line.span.clone()];
+        let span = line.span();
+        let text = &doc.text[span.clone()];
         let old = ui.clip;
         ui.clip = ui.clip.intersect(code);
         if let Some(selected) = &selection_range {
-            selection(ui, row, code, x, &line.span, selected);
+            selection(ui, row, code, x, &span, selected);
         }
-        let mut hit_idx = doc.hits.partition_point(|h| h.line < index);
-        while let Some(hit) = doc.hits.get(hit_idx).filter(|h| h.line == index) {
-            let left = x + row.position(line.span.start + hit.span.start);
+        let mut hit_idx = doc.hits.partition_point(|h| h.line() < index);
+        while let Some(hit) = doc.hits.get(hit_idx).filter(|h| h.line() == index) {
+            let fragment = hit.span();
+            let left = x + row.position(span.start + fragment.start);
             if left >= code.right() {
                 break;
             }
-            let right = x + row.position(line.span.start + hit.span.end);
-            let color = if hit.match_index == v.current {
+            let right = x + row.position(span.start + fragment.end);
+            let color = if hit.match_index() == v.current {
                 Color::hex(0xffcf70)
             } else {
                 Color::hex(0xffeab0)
@@ -298,7 +300,7 @@ pub(super) fn rows(ui: &mut Ui<'_, '_>, area: Rect, v: &mut Viewer) {
             hit_idx += 1;
         }
         content(ui, code, text, v.page, doc.json && !line.continued, x);
-        let mut end_x = x + row.position(line.span.end);
+        let mut end_x = x + row.position(span.end);
         if let Some(suffix) = doc.fold_suffix(index) {
             let chip = r(end_x + 4., y + 1., ui.width(&suffix, 12.) + 14., ROW - 2.);
             ui.fill(chip, PALE, 6.);
@@ -309,22 +311,23 @@ pub(super) fn rows(ui: &mut Ui<'_, '_>, area: Rect, v: &mut Viewer) {
         ui.clip = old;
         if (hover || active) && !v.reader.dragging() && selection_range.is_none() {
             let space = b.right() - end_x;
-            if let Some(field) = doc.field(line.number).filter(|_| !line.continued)
+            let field = doc.field(line.number());
+            if let Some(field) = field.as_ref().filter(|_| !line.continued)
                 && space >= 40.
             {
-                actions(ui, b, space, field, line.number);
+                actions(ui, b, space, field, line.number());
             } else if space >= 40. {
                 let button = r(b.right() - 34., y, 28., ROW);
                 ui.fill(button, WHITE, 6.);
                 ui.tool(
                     button,
                     "copy",
-                    action(reader::Action::CopyLine(line.number)),
+                    action(reader::Action::CopyLine(line.number())),
                     "复制所在行",
                 );
             }
             if hover && ui.io.hint.is_empty() {
-                ui.io.hint = doc.field(line.number).map_or_else(
+                ui.io.hint = field.map_or_else(
                     || "拖动选择文字，右键查看更多操作".to_owned(),
                     |f| format!("{}    ·    右键复制值或路径", f.path),
                 );

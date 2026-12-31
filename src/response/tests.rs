@@ -20,7 +20,7 @@ fn leaf_actions_replay_against_original_json() {
     let index = pretty
         .lines
         .iter()
-        .position(|row| pretty.text[row.span.clone()].contains("product.sku"))
+        .position(|row| pretty.text[row.span()].contains("product.sku"))
         .unwrap();
     let field = pretty.field(index).unwrap();
     assert_eq!(field.path, r#"$.items[1]["product.sku"]"#);
@@ -107,7 +107,7 @@ fn large_preview_does_not_mutate_or_index_entire_transport_payload() {
     assert!(
         doc.lines
             .iter()
-            .all(|row| doc.text[row.span.clone()].len() <= 768)
+            .all(|row| doc.text[row.span()].len() <= 768)
     );
 }
 

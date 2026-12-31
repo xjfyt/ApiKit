@@ -1,6 +1,6 @@
 //! Desktop-only response retention. Source data always stays in memory until
 //! the user clears a response, resends its request, or closes its tab.
-use super::{Page, Viewer, bytes, document::is_binary};
+use super::{Document, Page, Viewer, bytes, document::is_binary};
 use crate::workbench::Tab;
 use apikit_core::Response;
 use std::time::Instant;
@@ -41,13 +41,7 @@ pub(super) fn compact(res: &mut Response) {
 // Keep this O(1) per tab. Never rescan a large response or its event log here.
 fn weight(tab: &Tab) -> usize {
     let view = &tab.view;
-    let document = view.document.as_ref().map_or(0, |doc| {
-        doc.text.capacity()
-            + doc.lines.capacity() * size_of::<super::document::Line>()
-            + doc.hits.capacity() * size_of::<super::document::Hit>()
-            + doc.matches.capacity() * size_of::<usize>()
-            + doc.json_bytes()
-    });
+    let document = view.document.as_ref().map_or(0, Document::layout_bytes);
     let model = tab
         .response
         .as_ref()

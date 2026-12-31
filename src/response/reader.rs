@@ -63,7 +63,7 @@ pub(super) struct Row {
 
 impl Row {
     fn shape(frame: &mut Frame<'_>, doc: &Document, index: usize) -> Self {
-        let span = &doc.lines[index].span;
+        let span = doc.lines[index].span();
         let text = &doc.text[span.clone()];
         let advances =
             frame.advances_in(FontKind::Mono, Faux::default(), FONT, text, 0..text.len());
@@ -101,7 +101,7 @@ impl Row {
     }
 
     fn word(&self, doc: &Document, x: f32) -> Range<usize> {
-        let line = &doc.lines[self.index].span;
+        let line = doc.lines[self.index].span();
         let hit = self
             .stops
             .partition_point(|&(_, pos)| pos <= x)
@@ -114,7 +114,7 @@ impl Row {
                 let range = start..start + part.len();
                 range.contains(&cursor).then_some(range)
             })
-            .unwrap_or_else(|| line.clone())
+            .unwrap_or(line)
     }
 }
 
@@ -251,11 +251,11 @@ impl Viewer {
         } else if count >= 3 {
             let start = doc
                 .lines
-                .partition_point(|other| other.number < line.number);
+                .partition_point(|other| other.number() < line.number());
             let end = doc
                 .lines
-                .partition_point(|other| other.number <= line.number);
-            r.select(doc.lines[start].span.start..doc.lines[end - 1].span.end);
+                .partition_point(|other| other.number() <= line.number());
+            r.select(doc.lines[start].span().start..doc.lines[end - 1].span().end);
             consumed = true;
         } else if let Some(word) = word {
             r.select(word);
@@ -337,14 +337,14 @@ impl Viewer {
         {
             items.push(("复制选中文本".into(), action(Action::CopySelection)));
         }
-        if doc.value(line.number).is_some() {
+        if doc.value(line.number()).is_some() {
             items.push((
                 "复制 JSON 值".into(),
-                action(Action::CopyValue(line.number)),
+                action(Action::CopyValue(line.number())),
             ));
         }
-        if let Some(field) = doc.field(line.number) {
-            items.push(("复制 JSON 路径".into(), A::Copy(field.path.clone())));
+        if let Some(field) = doc.field(line.number()) {
+            items.push(("复制 JSON 路径".into(), A::Copy(field.path.to_owned())));
             items.push(("设为断言".into(), A::AddRule(field.assertion())));
             items.push(("提取变量".into(), A::AddRule(field.capture())));
         }
@@ -365,7 +365,7 @@ impl Viewer {
                 items.push(("展开全部".into(), action(Action::UnfoldAll)));
             }
         }
-        items.push(("复制所在行".into(), action(Action::CopyLine(line.number))));
+        items.push(("复制所在行".into(), action(Action::CopyLine(line.number()))));
         items.push(("全选".into(), action(Action::SelectAll)));
         Some(A::Select(items))
     }

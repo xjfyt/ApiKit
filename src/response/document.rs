@@ -1,7 +1,10 @@
 //! Cache the active projection only. The transport retains the original bytes;
 //! none of the offsets used for highlighting or search are used when saving.
+mod fields;
+pub(super) use fields::{Field, path_segment};
+
 use super::Page;
-use apikit_core::{Request, Response, Rule, store};
+use apikit_core::{Request, Response, store};
 use serde_json::Value;
 use std::{fmt::Write, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
@@ -21,8 +24,7 @@ pub(super) struct Document {
     pub hits: Vec<Hit>,
     pub matches: Vec<usize>,
     pub query: String,
-    fields: Vec<Field>,
-    field_bytes: usize,
+    fields: fields::Index,
     folds: Vec<Fold>,
     // Only allocated on collapse. Search hits and selections keep their
     // original indices even while rows are hidden.
@@ -36,17 +38,48 @@ struct Fold {
     closed: bool,
 }
 
+// These bounds apply to the displayed projection only. The downloaded
+// payload and all offsets passed to the renderer use their original sizes.
+const _: () = {
+    assert!(MAX_LINES <= u16::MAX as usize);
+    assert!(MAX_MATCHES <= u16::MAX as usize);
+    assert!(VISUAL_LINE_BYTES * 2 <= u16::MAX as usize);
+};
+
 pub(super) struct Hit {
-    pub line: usize,
-    pub match_index: usize,
-    pub span: Range<usize>,
+    line: u16,
+    match_index: u16,
+    span: Range<u16>,
+}
+
+impl Hit {
+    pub fn line(&self) -> usize {
+        self.line as usize
+    }
+    pub fn match_index(&self) -> usize {
+        self.match_index as usize
+    }
+    pub fn span(&self) -> Range<usize> {
+        self.span.start as usize..self.span.end as usize
+    }
 }
 
 pub(super) struct Line {
-    pub span: Range<usize>,
-    pub number: usize,
+    start: u32,
+    len: u16,
+    number: u16,
     pub continued: bool,
     columns: u16,
+}
+
+impl Line {
+    pub fn span(&self) -> Range<usize> {
+        let start = self.start as usize;
+        start..start + self.len as usize
+    }
+    pub fn number(&self) -> usize {
+        self.number as usize
+    }
 }
 
 // Estimate offscreen text in mono cells. The renderer measures visible
@@ -58,147 +91,34 @@ fn columns(text: &str) -> u16 {
     text.chars().map(|c| 1 + u16::from(!c.is_ascii())).sum()
 }
 
-// One per JSON node, never one per byte. The path budget prevents a
-// long parent key multiplied by a large array from ballooning in memory.
-pub(super) struct Field {
-    line: usize,
-    pub path: String,
-    name: String,
-    expected: Option<String>,
-}
+// Stop the serializer before indentation of deeply nested data could
+// expand past the preview budget. Reject the entire projection on overflow,
+// preserving the raw fallback without building an oversized temporary.
+#[derive(Default)]
+struct PrettyWriter(Vec<u8>);
 
-impl Field {
-    pub fn assertion(&self) -> Rule {
-        Rule {
-            source: "json".to_owned(),
-            path: self.path.clone(),
-            op: if self.expected.is_some() {
-                "eq"
-            } else {
-                "exists"
-            }
-            .to_owned(),
-            expected: self.expected.clone().unwrap_or_default(),
-            ..Rule::default()
+impl std::io::Write for PrettyWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > PREVIEW * 2 - self.0.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
         }
+        let total = self.0.len() + buf.len();
+        if total > self.0.capacity() {
+            self.0
+                .reserve_exact(total.next_power_of_two().max(128) - self.0.len());
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
     }
-
-    pub fn capture(&self) -> Rule {
-        Rule {
-            source: "json".to_owned(),
-            path: self.path.clone(),
-            op: "capture".to_owned(),
-            capture: self.name.clone(),
-            ..Rule::default()
-        }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-pub(super) fn path_segment(key: &str) -> String {
-    if key.is_empty() || !key.chars().all(|c| c == '_' || c.is_alphanumeric()) {
-        format!("[{}]", Value::String(key.to_owned()))
-    } else {
-        format!(".{key}")
-    }
-}
-
-// When one key exceeds the path budget, still index its shorter siblings.
-// Count this subtree's logical lines without constructing descendant paths.
-fn printed_lines(value: &Value) -> usize {
-    match value {
-        Value::Object(v) if !v.is_empty() => 2 + v.values().map(printed_lines).sum::<usize>(),
-        Value::Array(v) if !v.is_empty() => 2 + v.iter().map(printed_lines).sum::<usize>(),
-        _ => 1,
-    }
-}
-
-// serde_json pretty output occupies one row for each leaf and opening/closing
-// delimiter. Empty containers, like scalar leaves, fit on a single row.
-fn index_json(
-    value: &Value,
-    path: &str,
-    name: &str,
-    line: &mut usize,
-    fields: &mut Vec<Field>,
-    budget: &mut usize,
-) {
-    let current = *line;
-    *line += 1;
-    if *budget == 0 {
-        return;
-    }
-    if path.len() > 1024 || *budget < path.len() {
-        *line += printed_lines(value) - 1;
-        return;
-    }
-    *budget -= path.len();
-    let mut label: String = name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_')
-        .take(64)
-        .collect();
-    if label.is_empty() {
-        label.push_str("value");
-    }
-    // A container can include sensitive descendants. Check existence only,
-    // never materialize a second copy of the subtree for a rule.
-    let container = value.as_object().is_some_and(|v| !v.is_empty())
-        || value.as_array().is_some_and(|v| !v.is_empty());
-    let expected = if container
-        || store::sensitive(path)
-        || value
-            .as_str()
-            .is_some_and(|s| s.len() > 1024 || s.contains("{{"))
-    {
-        None
-    } else {
-        Some(value.to_string())
-    };
-    fields.push(Field {
-        line: current,
-        path: path.to_owned(),
-        name: label,
-        expected,
-    });
-    match value {
-        Value::Array(values) if !values.is_empty() => {
-            for (n, child) in values.iter().enumerate() {
-                if *budget == 0 {
-                    return;
-                }
-                index_json(
-                    child,
-                    &format!("{path}[{n}]"),
-                    &format!("{name}_{n}"),
-                    line,
-                    fields,
-                    budget,
-                );
-            }
-            *line += 1;
-        }
-        Value::Object(values) if !values.is_empty() => {
-            for (key, child) in values {
-                if *budget == 0 {
-                    return;
-                }
-                if key.len() > 1024 {
-                    *line += printed_lines(child);
-                    continue;
-                }
-                index_json(
-                    child,
-                    &format!("{path}{}", path_segment(key)),
-                    key,
-                    line,
-                    fields,
-                    budget,
-                );
-            }
-            *line += 1;
-        }
-        _ => {}
-    }
+fn pretty_text(value: &Value) -> Option<String> {
+    let mut writer = PrettyWriter::default();
+    serde_json::to_writer_pretty(&mut writer, value).ok()?;
+    String::from_utf8(writer.0).ok()
 }
 
 pub(super) fn is_binary(response: &Response) -> bool {
@@ -291,22 +211,11 @@ impl Document {
                             .count()
                             < 16_384
                         && let Ok(json) = serde_json::from_str::<Value>(body)
-                        && let Ok(rendered) = serde_json::to_string_pretty(&json)
-                        && rendered.len() <= PREVIEW * 2
+                        && let Some(rendered) = pretty_text(&json)
                     {
                         doc.text = rendered;
                         doc.json = true;
-                        let mut budget = PREVIEW;
-                        index_json(&json, "$", "value", &mut 0, &mut doc.fields, &mut budget);
-                        doc.field_bytes = doc
-                            .fields
-                            .iter()
-                            .map(|f| {
-                                f.path.capacity()
-                                    + f.name.capacity()
-                                    + f.expected.as_ref().map_or(0, String::capacity)
-                            })
-                            .sum();
+                        doc.fields = fields::Index::new(&json);
                     } else {
                         doc.text =
                             body[..body.floor_char_boundary(PREVIEW.min(body.len()))].to_owned();
@@ -382,14 +291,14 @@ impl Document {
     fn index(&mut self) {
         let mut start = 0;
         let mut stack: Vec<usize> = Vec::new();
-        for (i, raw) in self.text.split_inclusive('\n').enumerate() {
+        'logical: for (i, raw) in self.text.split_inclusive('\n').enumerate() {
             let line = raw.trim_end_matches(['\n', '\r']);
             let mut j = 0;
             loop {
                 if self.lines.len() >= MAX_LINES {
                     self.notice = "行数过多 · 仅展示前 50,000 行";
                     self.text.truncate(start + j);
-                    return;
+                    break 'logical;
                 }
                 let mut end = line.floor_char_boundary((j + VISUAL_LINE_BYTES).min(line.len()));
                 // Include one following scalar to check whether the wrap would
@@ -403,11 +312,17 @@ impl Document {
                 {
                     end = j + last;
                 }
+                let Ok(position) = u32::try_from(start + j) else {
+                    self.notice = "部分预览 · 可另存已接收的响应内容";
+                    self.text.truncate(start + j);
+                    break 'logical;
+                };
                 let columns = columns(&line[j..end]);
                 self.max_width = self.max_width.max(columns as usize);
                 self.lines.push(Line {
-                    span: start + j..start + end,
-                    number: i,
+                    start: position,
+                    len: (end - j) as u16,
+                    number: i as u16,
                     continued: j != 0,
                     columns,
                 });
@@ -442,11 +357,28 @@ impl Document {
             }
             start += raw.len();
         }
+        // Row and fold indexes are immutable from this point on.
+        if (self.lines.capacity() - self.lines.len()) * size_of::<Line>() >= 64 * 1024 {
+            self.lines.shrink_to_fit();
+        }
+        if self.text.capacity() - self.text.len() >= 64 * 1024 {
+            self.text.shrink_to_fit();
+        }
     }
 
-    pub(super) fn json_bytes(&self) -> usize {
-        self.field_bytes
-            + self.fields.capacity() * size_of::<Field>()
+    /// Retained buffers, excluding response bytes and allocator overhead.
+    /// This calculation also runs on tab changes and must stay constant-time.
+    pub(super) fn layout_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.lines.capacity() * size_of::<Line>()
+            + self.hits.capacity() * size_of::<Hit>()
+            + self.matches.capacity() * size_of::<usize>()
+            + self.query.capacity()
+            + self.json_bytes()
+    }
+
+    fn json_bytes(&self) -> usize {
+        self.fields.bytes()
             + self.folds.capacity() * size_of::<Fold>()
             + self
                 .visible
@@ -486,7 +418,7 @@ impl Document {
             format!(
                 "  …  {} 项  {}",
                 fold.count,
-                self.text[self.lines[fold.end].span.clone()].trim_start()
+                self.text[self.lines[fold.end].span()].trim_start()
             )
         })
     }
@@ -550,15 +482,15 @@ impl Document {
     }
 
     fn logical_span(&self, number: usize) -> Option<Range<usize>> {
-        let i = self.lines.partition_point(|line| line.number < number);
-        let j = self.lines.partition_point(|line| line.number <= number);
+        let i = self.lines.partition_point(|line| line.number() < number);
+        let j = self.lines.partition_point(|line| line.number() <= number);
         (i < j).then_some(i..j)
     }
 
     pub(super) fn line_text(&self, logical_line: usize) -> Option<&str> {
         let rows = self.logical_span(logical_line)?;
         self.text
-            .get(self.lines[rows.start].span.start..self.lines[rows.end - 1].span.end)
+            .get(self.lines[rows.start].span().start..self.lines[rows.end - 1].span().end)
     }
 
     pub(super) fn value(&self, logical_line: usize) -> Option<&str> {
@@ -567,14 +499,14 @@ impl Document {
         }
         let rows = self.logical_span(logical_line)?;
         let last = rows.end - 1;
-        let line =
-            self.text[self.lines[rows.start].span.start..self.lines[last].span.end].trim_start();
+        let line = self.text[self.lines[rows.start].span().start..self.lines[last].span().end]
+            .trim_start();
         if line.starts_with(['}', ']']) {
             return None;
         }
         if let Some(i) = self.fold_index(last) {
-            let end = self.lines[self.folds[i].end].span.end;
-            return Some(self.text[self.lines[last].span.end - 1..end].trim_end_matches(','));
+            let end = self.lines[self.folds[i].end].span().end;
+            return Some(self.text[self.lines[last].span().end - 1..end].trim_end_matches(','));
         }
         let line = line.trim_end_matches(',');
         if let Some(quoted) = line.strip_prefix('"') {
@@ -592,13 +524,6 @@ impl Document {
         Some(line)
     }
 
-    pub fn field(&self, logical_line: usize) -> Option<&Field> {
-        self.fields
-            .binary_search_by_key(&logical_line, |v| v.line)
-            .ok()
-            .map(|i| &self.fields[i])
-    }
-
     /// Match the original text so a visual wrap cannot split a search hit.
     /// The small vector of starts is used to navigate logical matches, while
     /// fragments are ordered by display row for clipped painting.
@@ -610,6 +535,15 @@ impl Document {
         self.hits.clear();
         self.matches.clear();
         if needle.is_empty() {
+            // Reuse allocations between keystrokes, but release substantial
+            // search buffers once the reader clears or closes the search.
+            if self.hits.capacity() * size_of::<Hit>()
+                + self.matches.capacity() * size_of::<usize>()
+                >= 64 * 1024
+            {
+                self.hits = Vec::new();
+                self.matches = Vec::new();
+            }
             return true;
         }
         let mut line_idx = 0;
@@ -618,22 +552,23 @@ impl Document {
             while self
                 .lines
                 .get(line_idx)
-                .is_some_and(|line| line.span.end <= start)
+                .is_some_and(|line| line.span().end <= start)
             {
                 line_idx += 1;
             }
             let first = self.hits.len();
             for (i, line) in self.lines.iter().enumerate().skip(line_idx) {
-                if line.span.start >= end {
+                let span = line.span();
+                if span.start >= end {
                     break;
                 }
-                let begin = start.max(line.span.start);
-                let finish = end.min(line.span.end);
+                let begin = start.max(span.start);
+                let finish = end.min(span.end);
                 if finish > begin {
                     self.hits.push(Hit {
-                        line: i,
-                        match_index: self.matches.len(),
-                        span: begin - line.span.start..finish - line.span.start,
+                        line: i as u16,
+                        match_index: self.matches.len() as u16,
+                        span: (begin - span.start) as u16..(finish - span.start) as u16,
                     });
                 }
             }
@@ -667,7 +602,7 @@ mod tests {
         let b = doc
             .lines
             .iter()
-            .position(|l| doc.text[l.span.clone()].contains("\"b\""))
+            .position(|l| doc.text[l.span()].contains("\"b\""))
             .unwrap();
         doc.fold_all();
         assert!(doc.has_folds());
@@ -679,7 +614,7 @@ mod tests {
         doc.toggle(0);
         assert_eq!(doc.visible_count(), 1);
         assert!(doc.search("needle"));
-        let hit = doc.hits[doc.matches[0]].line;
+        let hit = doc.hits[doc.matches[0]].line();
         doc.reveal(hit);
         assert_eq!(doc.visible_index(hit), Some(hit));
         assert_eq!(doc.folded(b), Some(true));
@@ -715,7 +650,7 @@ mod tests {
             assert_eq!(doc.line_text(0), text.lines().next());
             assert_eq!(doc.line_text(1), Some("第二行"));
             assert_eq!(doc.line_text(2), None);
-            assert_eq!(&doc.text[doc.lines[1].span.clone()], g);
+            assert_eq!(&doc.text[doc.lines[1].span()], g);
         }
         let mut doc = json(&format!(r#"{{"{}": [true]}}"#, "z".repeat(900)));
         assert_eq!(doc.folded(2), Some(false));
@@ -746,3 +681,6 @@ mod tests {
         assert_eq!(doc.max_width, full);
     }
 }
+
+#[cfg(test)]
+mod layout_tests;
