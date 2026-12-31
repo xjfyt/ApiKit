@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readQuery, writeQuery, formatJson, renderRequest, requestMarkdown, requestPreview } from '../request.js';
+import {
+  readQuery, writeQuery, formatJson, renderRequest, requestMarkdown, requestPreview, mountRequest,
+  protocolTemplate, protocolFields, protocolPatch,
+} from '../request.js';
 
 const request = url => ({ url, query_state: { disabled: [], notes: {} } });
 
@@ -164,4 +167,137 @@ test('文档省略含身份信息的地址与非结构化样例', () => {
     assert.match(text, /已隐藏含身份信息的地址/);
     assert.match(text, /仅展示有效的 JSON 内容/);
   }
+});
+
+test('执行者可发送并停止已保存的请求，不能保存、编辑或导入', () => {
+  const ctx = editor({ ...protocolTemplate('graphql'), url: 'https://example.test/query' }, { tab: 'body' });
+  ctx.readonly = true;
+  let sent = 0, stopped = 0;
+  ctx.send = () => sent++;
+  ctx.cancel = () => stopped++;
+  const html = renderRequest(ctx);
+  assert.match(html, /可执行/);
+  assert.doesNotMatch(html, /data-send[^>]*disabled|data-protocol|data-format/);
+  assert.match(html, /data-save disabled/);
+  assert.match(html, /data-field="body"[^>]*readonly/);
+  const url = {};
+  const view = { querySelector: k => k === '[data-field=url]' ? url : null };
+  mountRequest({ querySelector: () => view }, ctx);
+  const click = action => view.onclick({ target: { closest: () => ({ dataset: { [action]: '' } }) } });
+  assert.equal(url.onpaste, undefined);
+  click('send');
+  assert.equal(sent, 1);
+  ctx.running = true;
+  click('send');
+  assert.equal(stopped, 1);
+  ctx.running = false;
+  ctx.canRun = false;
+  click('send');
+  click('save');
+  click('protocol');
+  assert.equal(sent, 1);
+});
+
+test('GraphQL 和 MCP HTTP 新建草稿无目标、无凭据，使用独立的 JSON 正文和请求头', () => {
+  for (const kind of ['graphql', 'mcp']) {
+    const req = protocolTemplate(kind);
+    const before = structuredClone(req);
+    assert.equal(req.url, '');
+    assert.equal(req.method, 'POST');
+    assert.equal(req.body_kind, 'json');
+    const headers = Object.fromEntries(req.headers.map(row => [row.key, row.value]));
+    assert.equal(headers['Content-Type'], 'application/json');
+    assert.equal(headers.Accept, kind === 'mcp' ? 'application/json, text/event-stream'
+      : 'application/graphql-response+json, application/json');
+    assert.equal(req.headers.length, 2);
+    assert.match(renderRequest(editor(req, { tab: 'body' })), /data-protocol/);
+    const fields = protocolFields(req);
+    assert.equal(fields.kind, kind);
+    const patch = protocolPatch(req, fields);
+    assert.deepEqual(JSON.parse(patch.body), JSON.parse(req.body));
+    assert.deepEqual(req, before);
+    req.headers[0].value = '';
+    assert.deepEqual(protocolTemplate(kind), before);
+  }
+  assert.throws(() => protocolTemplate('other'));
+});
+
+test('GraphQL 编辑保留变量中的大整数、嵌套字段、转义和重复键，空操作名可省略', () => {
+  const req = protocolTemplate('graphql');
+  req.body = String.raw`{"variables":{"first":9007199254740993,"dup":"a","dup":"b","x":{"query":"\\n"}},"query":"query Price { product { name } }","operationName":"Price"}`;
+  const fields = protocolFields(req);
+  assert.equal(fields.operation, 'Price');
+  assert.match(fields.raw, /9007199254740993/);
+  assert.equal(fields.raw.match(/"dup"/g).length, 2);
+  const changes = { ...fields, query: 'query Filter($sku:String!) {\n product(sku:$sku) { id }\n}', operation: 'Filter' };
+  const next = protocolPatch(req, changes);
+  const body = JSON.parse(next.body);
+  assert.equal(body.query, changes.query);
+  assert.equal(body.operationName, 'Filter');
+  assert.match(next.body, /9007199254740993/);
+  assert.equal(next.body.match(/"dup"/g).length, 2);
+  assert.equal(protocolFields({ ...req, ...next }).raw, fields.raw);
+  assert.ok(!('operationName' in JSON.parse(protocolPatch(req, { ...changes, operation: '' }).body)));
+  for (const edit of [{ query: ' ' }, { operation: '1-X' }, { raw: '[]' }, { raw: '{"sku":' }]) {
+    assert.throws(() => protocolPatch(req, { ...fields, ...edit }));
+  }
+});
+
+test('扩展字段、重复顶级键或不完整的正文保留原始编辑方式', () => {
+  const req = protocolTemplate('graphql');
+  for (const body of ['{"query":"{ a }","extensions":{}}', '{"query":"{ a }","query":"{ b }"}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized","id":1}', '{"query":', '{}', '[]']) {
+    const draft = { ...req, body };
+    assert.equal(protocolFields(draft), undefined);
+    const html = renderRequest(editor(draft, { tab: 'body' }));
+    assert.doesNotMatch(html, /data-protocol/);
+    assert.match(html, /data-field="body"/);
+  }
+});
+
+test('MCP 初始化、通知和调用分别生成消息，保持版本头唯一并防止会话混入初始化', () => {
+  const req = protocolTemplate('mcp');
+  const fields = protocolFields(req);
+  assert.equal(fields.method, 'initialize');
+  assert.equal(fields.version, '2025-11-25');
+  const notify = protocolPatch(req, { ...fields, method: 'notifications/initialized', version: '2025-06-18' });
+  assert.deepEqual(JSON.parse(notify.body), { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notify.headers.find(row => row.key === 'MCP-Protocol-Version').value, '2025-06-18');
+  const second = { ...req, ...notify };
+  assert.equal(protocolFields(second).version, '2025-06-18');
+  const call = { ...fields, method: 'tools/call', raw: '{"name":"example","arguments":{"n":1}}', rpcId: '"demo-2"' };
+  const next = protocolPatch(second, call);
+  assert.deepEqual(JSON.parse(next.body), { jsonrpc: '2.0', id: 'demo-2', method: 'tools/call', params: JSON.parse(call.raw) });
+  assert.equal(next.headers.filter(row => row.key === 'MCP-Protocol-Version').length, 1);
+  assert.equal(protocolFields({ ...req, ...next }).method, 'tools/call');
+  for (const invalid of [{ rpcId: 'null' }, { rpcId: '1.5' }, { raw: '{}' }, { method: 'unknown' }, { version: 'bad' }]) {
+    assert.throws(() => protocolPatch(req, { ...call, ...invalid }));
+  }
+  req.headers.push({ key: 'mcp-session-id', value: 'synthetic', enabled: true });
+  assert.throws(() => protocolPatch(req, fields), /MCP-Session-Id/);
+  assert.match(renderRequest(editor(req, { tab: 'headers' })), /type="password"[^>]*value="synthetic"/);
+  assert.doesNotMatch(requestMarkdown(req), /mcp-session-id|synthetic/);
+});
+
+test('修改 MCP 地址后停用旧会话，保留其他请求头及停用的版本备注', () => {
+  const req = protocolTemplate('mcp');
+  req.url = 'https://example.test/mcp';
+  const session = { key: 'MCP-Session-Id', value: 'synthetic', enabled: true };
+  const disabled = { key: 'MCP-Protocol-Version', value: '2025-03-26', description: '兼容', enabled: false };
+  req.headers.push(session, disabled);
+  const ctx = editor(req, { tab: 'body' });
+  let changes = 0, notice;
+  ctx.toast = message => { notice = message; };
+  ctx.dirty = () => changes++;
+  const panel = { querySelector: () => null };
+  const view = { querySelector: sel => sel === '.rq-panel' ? panel : null };
+  mountRequest({ querySelector: () => view }, ctx);
+  view.oninput({ target: { dataset: { field: 'url' }, value: 'https://example.test/v2/mcp', closest: () => null } });
+  assert.equal(changes, 1);
+  assert.match(notice, /停用/);
+  assert.equal(session.enabled, false);
+  assert.equal(req.headers[0].enabled, true);
+  const patch = protocolPatch(req, { ...protocolFields(req), method: 'tools/list', raw: '{}', rpcId: '2' });
+  assert.ok(patch.headers.includes(disabled));
+  assert.equal(patch.headers.filter(row => row.enabled && row.key === 'MCP-Protocol-Version').length, 1);
 });

@@ -1,4 +1,4 @@
-import { esc, icon, markdown } from './ui.js';
+import { esc, icon, markdown, uid } from './ui.js';
 
 // Keep the wire URL authoritative, as in apikit_core::http::query. Query metadata
 // records only disabled rows and notes indexed by occurrence of each decoded key.
@@ -154,7 +154,7 @@ function tableRows(req, name) {
 const privateMarker = '{{__APIKIT_PRIVATE__}}';
 function masked(name, row) {
   return row.secret || row.file || name === 'cookies' || row.value === privateMarker ||
-    /(?:token|password|passwd|secret|signature|authorization|cookie|api[-_]?key|session|auth|密码|令牌|密钥)$/i.test(row.key);
+    /(?:token|password|passwd|secret|signature|authorization|cookie|api[-_]?key|session(?:[-_]?id)?|auth|密码|令牌|密钥)$/i.test(row.key);
 }
 
 function tableRow(ctx, name, row, i, empty = false) {
@@ -233,12 +233,190 @@ function bulkRows(name, rows, text) {
   return result;
 }
 
+// Protocol helpers operate only on ordinary POST drafts. Sending and persistence
+// go through the same explicit actions and destination policy as any HTTP request.
+const mcpVersion = '2025-11-25';
+const notification = 'notifications/initialized';
+const mcpPresets = {
+  initialize: { protocolVersion: mcpVersion, capabilities: {}, clientInfo: { name: 'ApiKit', version: '0.1.0' } },
+  [notification]: null,
+  'tools/list': {},
+  'tools/call': { name: '', arguments: {} },
+  'resources/list': {},
+  'resources/read': { uri: '' },
+  'prompts/list': {},
+  'prompts/get': { name: '', arguments: {} },
+};
+const headerIs = (row, name) => row.key.trim().toLowerCase() === name;
+const isObject = item => item !== null && typeof item === 'object' && !Array.isArray(item);
+
+export function protocolTemplate(kind) {
+  const graph = kind === 'graphql';
+  if (!graph && kind !== 'mcp') throw new Error('无法识别请求模板');
+  const payload = graph ? { query: 'query RootType {\n  __typename\n}', variables: {} }
+    : { jsonrpc: '2.0', id: 1, method: 'initialize', params: mcpPresets.initialize };
+  return {
+    name: graph ? 'GraphQL' : 'MCP HTTP', method: 'POST', url: '', body_kind: 'json',
+    body: JSON.stringify(payload, null, 2),
+    headers: [newRow('Content-Type', 'application/json'), newRow('Accept',
+      graph ? 'application/graphql-response+json, application/json' : 'application/json, text/event-stream')],
+  };
+}
+
+// Preserve the exact JSON for the variables/params object (including duplicate
+// member names and large integers). The surrounding envelope must be simple
+// and unambiguous, otherwise leave the raw editor as the sole source of truth.
+export function protocolFields(req) {
+  if (req.method !== 'POST' || req.body_kind !== 'json' || !req.body || req.body.length > 1024 * 1024) return;
+  try {
+    const body = JSON.parse(req.body);
+    if (!isObject(body)) return;
+    const graph = typeof body.query === 'string';
+    const field = graph ? 'variables' : 'params';
+    const keys = graph ? ['operationName', 'query', field] : ['jsonrpc', 'id', 'method', field];
+    if (Object.keys(body).some(key => !keys.includes(key))) return;
+    if (field in body && !isObject(body[field])) return;
+    if (graph) {
+      if ('operationName' in body && typeof body.operationName !== 'string') return;
+    } else if (body.jsonrpc !== '2.0' || !Object.hasOwn(mcpPresets, body.method) || typeof body.method !== 'string'
+      || (body.method === notification ? 'id' in body || field in body
+        : !Number.isSafeInteger(body.id) && typeof body.id !== 'string')) return;
+    const pretty = formatJson(req.body);
+    const members = [...pretty.matchAll(/^  "([^"\\]+)": /gm)];
+    if (members.length !== Object.keys(body).length || new Set(members.map(m => m[1])).size !== members.length
+        || members.some(m => !keys.includes(m[1]))) return;
+    const index = members.findIndex(m => m[1] === field);
+    const raw = index < 0 ? '' : pretty.slice(members[index].index + members[index][0].length,
+      index + 1 < members.length ? members[index+1].index - 2 : -2).replace(/^  /gm, '');
+    if (graph) return { kind: 'graphql', query: body.query, operation: body.operationName || '', raw };
+    const version = req.headers?.find(row => row.enabled && headerIs(row, 'mcp-protocol-version'));
+    return { kind: 'mcp', method: body.method, rpcId: JSON.stringify(body.id) ?? '', raw,
+      version: body.method === 'initialize' ? body.params?.protocolVersion : version?.value || mcpVersion };
+  } catch { /* Incomplete JSON stays editable in the raw view. */ }
+}
+
+function objectParam(text) {
+  try {
+    const data = JSON.parse(text);
+    if (isObject(data)) return data;
+  } catch { /* Only report the field's expected shape, never the raw value. */ }
+  throw new Error('请填写有效的 JSON 对象');
+}
+
+export function protocolPatch(req, fields) {
+  const raw = fields.raw.trim();
+  if (fields.kind === 'graphql') {
+    if (!fields.query.trim()) throw new Error('请填写 GraphQL 查询');
+    const operation = fields.operation.trim();
+    if (operation && !/^[_A-Za-z][_0-9A-Za-z]*$/.test(operation)) throw new Error('操作名只能使用字母、数字和下划线，且不能以数字开头');
+    if (raw) objectParam(raw);
+    const op = operation ? ',"operationName":' + JSON.stringify(operation) : '';
+    const vars = raw ? ',"variables":' + raw : '';
+    return { body: formatJson('{"query":' + JSON.stringify(fields.query) + op + vars + '}') };
+  }
+
+  const { method } = fields;
+  if (fields.kind !== 'mcp' || !Object.hasOwn(mcpPresets, method)) throw new Error('请选择 MCP 方法');
+  const notify = method === notification, init = method === 'initialize';
+  const payload = { jsonrpc: '2.0', method };
+  if (!notify) {
+    let id;
+    try { id = JSON.parse(fields.rpcId); } catch { /* validated below */ }
+    if (!Number.isSafeInteger(id) && !(typeof id === 'string' && id.trim())) {
+      throw new Error('请求 ID 需为安全整数或带双引号的字符串');
+    }
+    payload.id = id;
+  }
+  const params = notify || !raw ? {} : objectParam(raw);
+  if (init && (!isObject(params.capabilities) || !params.clientInfo?.name || !params.clientInfo?.version)) {
+    throw new Error('初始化参数需包含 capabilities 和 clientInfo 中的 name、version');
+  }
+  if (['tools/call', 'prompts/get', 'resources/read'].includes(method)) {
+    const key = method === 'resources/read' ? 'uri' : 'name';
+    if (typeof params[key] !== 'string' || !params[key].trim()) throw new Error('请填写参数 ' + key);
+    if ('arguments' in params && !isObject(params.arguments)) throw new Error('arguments 需为 JSON 对象');
+  }
+  const version = init ? params.protocolVersion : fields.version.trim();
+  if (typeof version !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(version)) throw new Error('请用 YYYY-MM-DD 格式填写协议版本');
+  const headers = (req.headers || []).filter(row => !row.enabled || !headerIs(row, 'mcp-protocol-version'));
+  if (!init) {
+    const previous = req.headers?.find(row => row.enabled && headerIs(row, 'mcp-protocol-version'));
+    headers.push({ ...(previous || newRow('MCP-Protocol-Version')), value: version });
+  }
+  if (init && headers.some(row => row.enabled && headerIs(row, 'mcp-session-id'))) {
+    throw new Error('请先在 Headers 中停用已有的 MCP-Session-Id 再初始化');
+  }
+  const suffix = notify || !raw ? '' : ',"params":' + raw;
+  return { headers, body: formatJson(JSON.stringify(payload).slice(0, -1) + suffix + '}') };
+}
+
+function protocolDialog(fields, apply) {
+  const dialog = document.createElement('dialog');
+  const graph = fields.kind === 'graphql';
+  const title = graph ? 'GraphQL 查询' : 'MCP HTTP 消息';
+  dialog.className = 'cloud-dialog rq-protocol';
+  dialog.setAttribute('aria-label', title);
+  dialog.innerHTML = `<form method="dialog" class="col">
+    <div class="row"><h2>${title}</h2><span class="spacer"></span><button type="button" class="icon-btn" aria-label="取消">${icon('close')}</button></div>
+    ${graph ? `<label class="col">操作名<input name="operation" value="${esc(fields.operation)}" placeholder="可选，多个操作时填写" ${auto}></label>
+        <label class="col">查询语句<textarea name="query" class="mono" rows="7" autofocus ${auto}>${esc(fields.query)}</textarea></label>`
+      : `<div class="row rq-rpc"><label class="col">方法<select name="methodName" autofocus>
+          ${options(Object.keys(mcpPresets).map(key => [key, key]), fields.method)}</select></label>
+        <label class="col">请求 ID<input name="rpcId" value="${esc(fields.rpcId)}" ${auto}></label>
+        <label class="col">协议版本<input name="version" value="${esc(fields.version)}" ${auto}></label></div>`}
+    <label class="col">${graph ? '变量' : '参数'} · JSON<textarea name="raw" class="mono" rows="${graph ? 5 : 9}" placeholder="{}" ${auto}>${esc(fields.raw)}</textarea></label>
+    ${graph ? '' : '<p class="muted">先发送 initialize，核对协议版本，再发送 notifications/initialized。网页会隐藏响应中的 MCP-Session-Id。需要该会话标识时，请在桌面端调试。</p>'}
+    <output role="alert" class="error-text"></output>
+    <div class="row"><span class="muted spacer">应用后请核对请求，再手动发送。</span>
+      <button type="submit" class="btn primary">应用到正文</button></div>
+    </form>`;
+  const form = dialog.querySelector('form');
+  const { methodName, rpcId, version, raw } = form.elements;
+  if (!graph) {
+    const drafts = new Map();
+    let method = fields.method;
+    const toggle = () => {
+      version.parentElement.hidden = method === 'initialize';
+      raw.parentElement.hidden = rpcId.parentElement.hidden = method === notification;
+    };
+    toggle();
+    methodName.onchange = () => {
+      drafts.set(method, raw.value);
+      method = methodName.value;
+      raw.value = drafts.get(method) ?? JSON.stringify(mcpPresets[method], null, 2);
+      if (!rpcId.value || rpcId.value === fields.rpcId) {
+        rpcId.value = JSON.stringify(uid());
+      }
+      toggle();
+    };
+  }
+  dialog.querySelector('button').onclick = () => dialog.close();
+  form.onsubmit = event => {
+    event.preventDefault();
+    try {
+      const input = Object.fromEntries(new FormData(form));
+      apply({ ...input, kind: fields.kind, method: input.methodName });
+      dialog.close();
+    } catch (error) { dialog.querySelector('output').textContent = error.message; }
+  };
+  dialog.onclose = () => dialog.remove();
+  // A response can arrive while editing and replace the whole request pane.
+  // Keep this temporary form alive across that repaint.
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function protocolButton(fields) {
+  return fields ? `<button class="btn small rq-assist" data-protocol="${fields.kind}">${icon('code', 15)}${fields.kind === 'graphql' ? '编辑 GraphQL' : 'MCP 方法'}</button>` : '';
+}
+
 function bodyPanel(ctx) {
   const kind = ctx.request.body_kind || 'none';
   const form = kind === 'multipart' || kind === 'form';
   return `<div class="rq-tools">${choices('body', bodyKinds, kind, ctx.readonly)}
     <span class="spacer"></span>
-    ${kind === 'json' && !ctx.readonly ? `<button class="btn ghost small" data-format>${icon('braces', 14)}格式化</button>` : ''}
+    ${kind === 'json' && !ctx.readonly ? `<span data-assist>${protocolButton(protocolFields(ctx.request))}</span>
+      <button class="btn ghost small" data-format>${icon('braces', 14)}格式化</button>` : ''}
     </div>
     ${kind === 'multipart' || ctx.request.form?.some(row => row.file) ?
       '<p class="rq-note">在线调试不支持 form-data 和文件，请移除文件字段并改用普通表单。</p>' : ''}
@@ -425,7 +603,7 @@ export function renderRequest(ctx) {
       <span class="rq-divider"></span>${icon(req.quick ? 'bolt' : 'api', 14)}
       ${mode === 'debug' ? input(ctx, 'name', '接口名称', req.quick ? '未命名快捷请求' : '未命名接口') : `<span class="truncate">${esc(req.name || '未命名接口')}</span>`}
       <span class="spacer"></span>
-      ${ro ? '<small>只读</small>' : ''}
+      ${ro ? `<small>${ctx.canRun ? '可执行' : '只读'}</small>` : ''}
     </div>
     ${mode === 'doc' ? '' : `<div class="rq-address">
       <div class="rq-location">
@@ -498,7 +676,7 @@ export function mountRequest(root, ctx) {
   const url = view.querySelector('[data-field=url]');
   let query = readQuery(req);
   const send = () => {
-    if (!ctx.canRun || ctx.running || ro) return;
+    if (!ctx.canRun || ctx.running) return;
     if (req.url.trim()) ui.mode = 'debug';
     ctx.send();
   };
@@ -551,6 +729,19 @@ export function mountRequest(root, ctx) {
     const index = Number(line?.dataset.index);
     const table = activeTable();
     if (field) {
+      if (field === 'url' && req.url && req.url !== target.value) {
+        let changed = false;
+        for (const row of req.headers || []) {
+          if (row.enabled && headerIs(row, 'mcp-session-id')) {
+            row.enabled = false;
+            changed = true;
+          }
+        }
+        if (changed) {
+          if (table === 'headers') refresh();
+          ctx.toast('地址已变更，已停用原 MCP 会话头');
+        }
+      }
       if (field === 'quick') req.quick = target.value === 'true';
       else if (target.type === 'number') {
         req[field] = Math.max(0, Math.min(Number(target.max), Math.floor(Number(target.value) || 0)));
@@ -608,6 +799,13 @@ export function mountRequest(root, ctx) {
   view.onchange = ({ target }) => {
     if (target.tagName === 'SELECT' || target.type === 'checkbox') edit(target);
     if (!ro && target.type === 'number') target.value = req[target.dataset.field];
+    if (!ro && ['method', 'body'].includes(target.dataset.field)) {
+      const assist = panel.querySelector('[data-assist]');
+      if (assist) {
+        const fields = protocolFields(req);
+        if (assist.firstElementChild?.dataset.protocol !== fields?.kind) assist.innerHTML = protocolButton(fields);
+      }
+    }
   };
   view.onclick = event => {
     const button = event.target.closest('button');
@@ -630,13 +828,25 @@ export function mountRequest(root, ctx) {
       refresh();
       return;
     }
-    if (ro) return;
-    const name = activeTable();
-    if ('focusKey' in d) return button.closest('[data-index]').querySelector('[data-cell=key]').focus();
     if ('send' in d) {
       if (ctx.running) ctx.cancel();
       else send();
       return;
+    }
+    if (ro) return;
+    const name = activeTable();
+    if ('focusKey' in d) return button.closest('[data-index]').querySelector('[data-cell=key]').focus();
+    if ('protocol' in d) {
+      const current = protocolFields(req);
+      if (!current) return ctx.toast('请先检查请求方法和 JSON 消息结构', 'error');
+      return protocolDialog(current, fields => {
+        if (ctx.request !== req || ctx.readonly) throw new Error('请求已变更，请重新打开编辑器');
+        Object.assign(req, protocolPatch(req, fields));
+        ctx.dirty();
+        if (!root.isConnected) return ctx.redraw();
+        updateBadge('headers', req.headers?.length || 0);
+        refresh();
+      });
     }
     if ('save' in d) return ctx.saveRequest();
     if ('batch' in d) {

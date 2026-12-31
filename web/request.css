@@ -249,3 +249,18 @@
   .rq-panel, .rq-panel > :is(.rq-design,.rq-doc,.rq-settings,.rq-field,.rq-body-text) { animation: rq-in .16s ease-out; }
   @keyframes rq-in { from { opacity: .7; transform: translateY(3px); } }
 }
+.rq-tools [data-assist]:empty { display: none; }
+.rq-tools .rq-assist { color: var(--accent); background: var(--accent-soft); box-shadow: none; border-color: transparent; }
+.rq-tools .rq-assist:hover { border-color: var(--accent); }
+.rq-protocol { width: min(660px, 94vw); }
+.rq-protocol .rq-rpc { flex-wrap: wrap; align-items: start; }
+.rq-protocol .rq-rpc label { flex: 1 1 112px; }
+.rq-protocol .rq-rpc label:first-child { flex: 2 1 195px; }
+.rq-protocol [hidden] { display: none; }
+.rq-protocol textarea { resize: vertical; line-height: 1.6; }
+.rq-protocol h2 { display: flex; align-items: center; gap: 10px; }
+.rq-protocol h2::before { content: ""; width: 4px; height: 17px; border-radius: 4px; background: var(--accent); }
+@container request (max-width: 620px) {
+  .rq-tools:has(.rq-assist) { flex-wrap: wrap; padding-block: 5px; gap: 4px; }
+  .rq-tools:has(.rq-assist) .rq-body { width: 100%; }
+}
