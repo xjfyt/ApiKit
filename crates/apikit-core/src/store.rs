@@ -4,12 +4,15 @@
 
 use crate::{History, Project, Request, Response, now};
 use directories::ProjectDirs;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Row as SqlRow, TransactionBehavior, params, params_from_iter};
+use serde::de::DeserializeOwned;
 use std::{fs, path::Path, time::Duration};
 
 mod privacy;
+mod summary;
 pub(crate) use privacy::redact_for_code;
 pub use privacy::{PRIVATE, has_private, redact, redact_with_models, sanitized, sensitive};
+pub use summary::ProjectSummary;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,36 @@ fn db_error(e: rusqlite::Error) -> String {
 }
 
 struct Database(Connection);
+
+fn decode<T: DeserializeOwned>(
+    row: &SqlRow<'_>,
+    identity: impl FnOnce(&T) -> (&str, u64),
+) -> Result<T, String> {
+    let text = |column| {
+        row.get_ref(column)
+            .map_err(db_error)?
+            .as_str()
+            .map_err(|_| "项目数据不是有效文本".to_string())
+    };
+    let value = serde_json::from_str(text(2)?).map_err(|e| {
+        format!(
+            "项目记录损坏（第 {} 行，第 {} 列），已保留原记录",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let (id, revision) = identity(&value);
+    if id != text(0)? || revision != row.get::<_, u64>(1).map_err(db_error)? {
+        return Err("项目标识或版本不一致，已保留原记录".into());
+    }
+    Ok(value)
+}
+
+fn project_row(row: &SqlRow<'_>, cutoff: u64) -> Result<Project, String> {
+    let mut p = decode(row, |p: &Project| (&p.id, p.revision))?;
+    p.history.retain(|item| item.created >= cutoff);
+    Ok(p)
+}
 
 impl Database {
     fn open(dir: &Path) -> Result<Self, String> {
@@ -102,36 +135,51 @@ impl Database {
         Ok(v)
     }
 
+    fn read_rows(
+        &self,
+        id: Option<&str>,
+        mut visit: impl FnMut(&SqlRow<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Keep the primary-key lookup separate. An optional predicate such as
+        // (?1 IS NULL OR id=?1) also scans unrelated projects on scoped reads.
+        let sql = match id {
+            Some(_) => "SELECT id, revision, document FROM projects WHERE id=?1",
+            None => "SELECT id, revision, document FROM projects ORDER BY rowid",
+        };
+        let mut stmt = self.0.prepare(sql).map_err(db_error)?;
+        let mut rows = stmt.query(params_from_iter(id)).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            visit(row)?;
+        }
+        Ok(())
+    }
+
     fn projects(&self) -> Result<Vec<Project>, String> {
-        let mut stmt = self
-            .0
-            .prepare("SELECT id, revision, document FROM projects ORDER BY rowid")
-            .map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
         let mut projects = Vec::new();
         let cutoff = now().saturating_sub(MAX_AGE);
-        while let Some(r) = rows.next().map_err(db_error)? {
-            let raw = r
-                .get_ref(2)
-                .map_err(db_error)?
-                .as_str()
-                .map_err(|_| "项目数据不是有效文本")?;
-            let mut p: Project = serde_json::from_str(raw).map_err(|e| {
-                format!(
-                    "项目记录损坏（第 {} 行，第 {} 列），已保留原记录",
-                    e.line(),
-                    e.column()
-                )
-            })?;
-            if p.id != r.get::<_, String>(0).map_err(db_error)?
-                || p.revision != r.get::<_, u64>(1).map_err(db_error)?
-            {
-                return Err("项目标识或版本不一致，已保留原记录".into());
-            }
-            p.history.retain(|item| item.created >= cutoff);
-            projects.push(p);
-        }
+        self.read_rows(None, |row| {
+            projects.push(project_row(row, cutoff)?);
+            Ok(())
+        })?;
         Ok(projects)
+    }
+
+    fn load_project(&self, id: &str) -> Result<Option<Project>, String> {
+        let mut project = None;
+        self.read_rows(Some(id), |row| {
+            project = Some(project_row(row, now().saturating_sub(MAX_AGE))?);
+            Ok(())
+        })?;
+        Ok(project)
+    }
+
+    fn project_summaries(&self, id: Option<&str>) -> Result<Vec<ProjectSummary>, String> {
+        let mut summaries = Vec::new();
+        self.read_rows(id, |row| {
+            summaries.push(summary::read(row)?);
+            Ok(())
+        })?;
+        Ok(summaries)
     }
 
     fn save(&mut self, p: &mut Project) -> Result<bool, String> {
@@ -203,6 +251,16 @@ impl Database {
 /// Returns projects in their original creation order. A new database starts empty.
 pub fn load() -> Result<Vec<Project>, String> {
     database()?.projects()
+}
+
+/// Fetch one saved project by primary key. Missing IDs never fall back to another project.
+pub fn load_project(id: &str) -> Result<Option<Project>, String> {
+    database()?.load_project(id)
+}
+
+/// Read the saved project index in creation order, optionally scoped to one ID.
+pub fn project_summaries(id: Option<&str>) -> Result<Vec<ProjectSummary>, String> {
+    database()?.project_summaries(id)
 }
 
 /// Save only if the caller still holds the current revision. Zero means create.

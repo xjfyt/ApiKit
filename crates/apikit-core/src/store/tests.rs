@@ -268,14 +268,110 @@ fn stale_writes_conflict_without_advancing_the_revision() {
     a.save(&mut p).unwrap();
     assert!(b.save(&mut stale).is_err());
     assert_eq!(stale.revision, 0);
-    let mut stale = b.projects().unwrap().remove(0);
+    let mut stale = b.load_project(&p.id).unwrap().unwrap();
     stale.name = "另一窗口".into();
     p.name = "新版本".into();
     a.save(&mut p).unwrap();
     assert!(b.save(&mut stale).unwrap_err().contains("冲突"));
     assert_eq!(stale.revision, 1);
     assert_eq!(p.revision, 2);
+    assert_eq!(b.project_summaries(Some(&p.id)).unwrap()[0].revision, 2);
+    assert_eq!(b.load_project(&p.id).unwrap().as_ref(), Some(&p));
     assert_eq!(b.projects().unwrap(), [p]);
+}
+
+#[test]
+fn scoped_reads_and_saves_never_decode_or_rewrite_unrelated_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.0.execute("INSERT INTO projects VALUES('other', 1, 'broken')", [])
+        .unwrap();
+    let mut p = project();
+    p.id = "local/%'_".into();
+    db.save(&mut p).unwrap();
+    assert!(db.projects().is_err());
+    assert!(db.project_summaries(None).is_err());
+    assert!(db.load_project("other").is_err());
+    assert!(db.project_summaries(Some("other")).is_err());
+    for missing in ["", "local", "%", "local/%", "OTHER"] {
+        assert_eq!(db.load_project(missing).unwrap(), None);
+        assert!(db.project_summaries(Some(missing)).unwrap().is_empty());
+    }
+    let mut selected = db.load_project(&p.id).unwrap().unwrap();
+    assert_eq!(selected, p);
+    selected.name = "新名称".into();
+    db.save(&mut selected).unwrap();
+    let list = db.project_summaries(Some(&p.id)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, selected.name);
+    assert_eq!(list[0].revision, 2);
+    let other: (u64, String) =
+        db.0.query_row(
+            "SELECT revision, document FROM projects WHERE id='other'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(other, (1, "broken".into()));
+}
+
+#[test]
+fn scoped_reads_and_summaries_check_document_identity_and_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    for (id, revision) in [("other", 7), ("target", 6)] {
+        db.0.execute(
+            "INSERT OR REPLACE INTO projects VALUES ('target', 7, ?1)",
+            [json!({"id":id, "revision":revision}).to_string()],
+        )
+        .unwrap();
+        assert!(db.load_project("target").unwrap_err().contains("不一致"));
+        assert!(
+            db.project_summaries(Some("target"))
+                .unwrap_err()
+                .contains("不一致")
+        );
+        assert!(db.project_summaries(None).unwrap_err().contains("不一致"));
+    }
+}
+
+#[test]
+fn project_index_preserves_order_counts_and_environment_label_but_skips_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let doc = json!({
+        "id":"z", "name":"商店", "revision":5, "active_env":"selected",
+        "environments":[{"id":"unused","name":"HIDDEN"},{
+            "id":"selected", "name":"本机", "vars":[{"key":"value","value":"HIDDEN"}]
+        }],
+        "requests":[{"body":"HIDDEN"},{"quick":true}],
+        "scenarios":[{"steps":["HIDDEN"]}],
+        "suites":[{}, {}, {}],
+        "history":[{"created":1},{"created":now()}],
+        "models":{"Entry":{"example":"HIDDEN"}}
+    });
+    db.0.execute(
+        "INSERT INTO projects VALUES ('z', 5, ?1)",
+        [doc.to_string()],
+    )
+    .unwrap();
+    db.0.execute(
+        "INSERT INTO projects VALUES ('a', 7, ?1)",
+        [r#"{"id":"a","revision":7,"name":"旧项目","active_env":"missing"}"#],
+    )
+    .unwrap();
+    let list = db.project_summaries(None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&list).unwrap(),
+        json!([
+            {"id":"z","name":"商店","revision":5,"active_environment":"本机","requests":2,"scenarios":1,"suites":3},
+            {"id":"a","name":"旧项目","revision":7,"active_environment":null,"requests":0,"scenarios":0,"suites":0}
+        ])
+    );
+    assert_eq!(list[..1], db.project_summaries(Some("z")).unwrap());
+    let scoped = db.load_project("z").unwrap().unwrap();
+    assert_eq!(scoped.history.len(), 1);
+    assert_eq!(scoped, db.projects().unwrap()[0]);
 }
 
 #[test]
