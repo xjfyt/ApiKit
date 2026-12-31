@@ -247,3 +247,39 @@ async fn retained_response_is_bounded_and_redirect_is_only_displayed() {
     assert_eq!(received.body.len(), MAX_BYTES);
     assert!(received.truncated);
 }
+
+#[tokio::test]
+async fn repeated_jobs_reserve_the_full_budget_before_sending_even_with_conditions() {
+    let req = example();
+    let mut project = Project {
+        scenarios: vec![Scenario {
+            id: "job".into(),
+            steps: vec![req.id.clone()],
+            data: vec![Vars::default(); 2],
+            options: vec![apikit_core::StepOptions {
+                repeat: 51,
+                variable: "row".into(),
+                op: "exists".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        requests: vec![req],
+        ..Default::default()
+    };
+    let policy = Destinations::parse("").unwrap();
+    let check = || json!({"scenario_id":"job"});
+    let (status, err) = execute(&policy, &project, check()).await.unwrap_err();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.contains("100"));
+    project.requests[0].wait_ms = 500;
+    project.scenarios[0].options[0].repeat = 50;
+    project.scenarios[0].options[0].delay_ms = 400;
+    let (status, err) = execute(&policy, &project, check()).await.unwrap_err();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.contains("90"));
+    project.scenarios[0].options[0].delay_ms = 399;
+    let report = execute(&policy, &project, check()).await.unwrap();
+    assert_eq!(report["passed"], false);
+    assert_eq!(report["steps"][0]["state"], "skip");
+}

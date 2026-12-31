@@ -76,8 +76,14 @@ async fn execute(policy: &Destinations, project: &Project, body: Value) -> Resul
                 .ok_or_else(|| invalid("未找到测试场景，请刷新项目"))?;
             let rows = runner::scenario_data(project, scene).map_err(invalid)?;
             let count = rows.len().max(1).saturating_mul(scene.steps.len());
-            if !(1..=MAX_STEPS).contains(&count) {
-                return Err(invalid("在线场景需有 1 至 100 个步骤（含所有数据行）"));
+            let calls = runner::planned_steps(project, scene).map_err(invalid)?;
+            if !(1..=MAX_STEPS).contains(&count) || !(1..=MAX_STEPS).contains(&calls) {
+                return Err(invalid(
+                    "在线场景的步骤和预计请求均须在 1 至 100 之间（含数据行和重复次数）",
+                ));
+            }
+            if runner::planned_wait_ms(project, scene).map_err(invalid)? >= 90_000 {
+                return Err(invalid("在线场景的预设等待总计须少于 90 秒"));
             }
             // Bound inputs before the core runner evaluates step assignments.
             for req in project
