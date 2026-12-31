@@ -1,4 +1,4 @@
-use crate::{AppState, Error, Result, projects};
+use crate::{AppState, Error, Result, audit, projects};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
@@ -58,14 +58,13 @@ pub(super) fn init(conn: &mut Connection) -> rusqlite::Result<()> {
     let db_id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match (db_id, version) {
-        (DB_ID, 1) => (),
+        (DB_ID, 1 | 2) => (),
         (0, 0)
             if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
                 r.get::<_, bool>(0)
             })? =>
         {
             tx.pragma_update(None, "application_id", DB_ID)?;
-            tx.pragma_update(None, "user_version", 1)?;
         }
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
@@ -100,7 +99,28 @@ pub(super) fn init(conn: &mut Connection) -> rusqlite::Result<()> {
         );
     ",
     )?;
+    if version == 1 {
+        // SQLite cannot widen the existing role CHECK in place. Replace
+        // only the membership table; keep the old rows until the copy has
+        // succeeded, and commit the version change with the migration.
+        tx.execute_batch(
+            "ALTER TABLE project_members RENAME TO members_v1;
+             DROP INDEX IF EXISTS one_project_owner;
+             DROP INDEX IF EXISTS projects_by_member;",
+        )?;
+    }
     projects::init(&tx)?;
+    if version == 1 {
+        tx.execute_batch(
+            "INSERT INTO project_members(project_id,user_id,role)
+             SELECT project_id,user_id,role FROM members_v1;
+             DROP TABLE members_v1;",
+        )?;
+    }
+    audit::init(&tx)?;
+    if version < 2 {
+        tx.pragma_update(None, "user_version", 2)?;
+    }
     tx.commit()
 }
 
@@ -115,5 +135,95 @@ impl AppState {
         tokio::task::spawn_blocking(move || f(&mut conn))
             .await
             .map_err(|_| Error::internal())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_membership_constraints_migrate_without_changing_owners_or_history() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "application_id", DB_ID).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=1;
+             CREATE TABLE users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL);
+             INSERT INTO users VALUES('1','owner'),('2','editor'),('3','reader');
+             CREATE TABLE project_members (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id),
+                role TEXT NOT NULL CHECK(role IN ('owner','editor','viewer')),
+                PRIMARY KEY(project_id,user_id)
+             );
+             CREATE UNIQUE INDEX one_project_owner ON project_members(project_id) WHERE role='owner';
+             CREATE INDEX projects_by_member ON project_members(user_id, role);"
+        ).unwrap();
+        projects::init(&db).unwrap();
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO projects VALUES('sample',1);
+             INSERT INTO project_versions VALUES('sample',1,'name','{}','1',100);
+             INSERT INTO project_members VALUES('sample','1','owner'),('sample','2','editor'),('sample','3','viewer');
+             COMMIT;"
+        ).unwrap();
+        init(&mut db).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM project_members", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE project_members SET role='maintainer' WHERE role='editor'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE project_members SET role='runner' WHERE role='viewer'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            db.execute(
+                "UPDATE project_members SET role='owner' WHERE user_id='2'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "UPDATE project_members SET role='admin' WHERE user_id='2'",
+                []
+            )
+            .is_err()
+        );
+        init(&mut db).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT document FROM project_versions WHERE project_id='sample' AND version=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "{}"
+        );
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
     }
 }

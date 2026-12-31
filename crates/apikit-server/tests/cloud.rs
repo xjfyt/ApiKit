@@ -9,6 +9,11 @@ use std::{path::Path, time::Duration};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+#[path = "cloud/audit.rs"]
+mod audit;
+#[path = "cloud/delta.rs"]
+mod delta;
+
 const PASSWORD: &str = "local-test-password";
 
 fn credentials(name: &str) -> Value {

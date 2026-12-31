@@ -11,6 +11,7 @@ fn history_is_bounded_and_cannot_lose_its_current_revision() {
     )
     .unwrap();
     init(&db).unwrap();
+    audit::init(&db).unwrap();
     let tx = db.transaction().unwrap();
     tx.execute("INSERT INTO projects(id,version) VALUES ('demo',1)", [])
         .unwrap();

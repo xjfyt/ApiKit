@@ -1,4 +1,4 @@
-use crate::{AppState, Error, Result, auth, projects};
+use crate::{AppState, Error, Result, audit, auth, projects};
 use apikit_core::{id, now};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -6,7 +6,7 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, Path, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
     http::{HeaderMap, StatusCode, request::Parts},
     response::Response,
     routing::{get, post, put},
@@ -28,6 +28,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/users", get(list).post(create))
         .route("/api/users/{user_id}", put(update))
+        .route("/api/admin/audit", get(audit_log))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -193,6 +194,7 @@ async fn bootstrap(
                 return Err(initialized());
             }
             let user = insert(&tx, name, hash, true)?;
+            audit::site(&tx, &user.id, "account.bootstrap", None)?;
             let response = auth::issue(&tx, &user, desktop, false)?;
             tx.commit()?;
             Ok(response)
@@ -272,13 +274,33 @@ async fn login(
         .await
 }
 
+async fn audit_log(
+    State(state): State<AppState>,
+    user: User,
+    Query(cursor): Query<audit::Cursor>,
+) -> Result<Json<Value>> {
+    user.require_admin()?;
+    state
+        .db(move |db| {
+            let tx = db.transaction()?;
+            by_id(&tx, &user.id)?.require_admin()?;
+            let page = audit::list(&tx, audit::SITE, cursor)?;
+            tx.commit()?;
+            Ok(page)
+        })
+        .await
+}
+
 async fn list(State(state): State<AppState>, user: User) -> Result<Json<Value>> {
     state
         .db(move |db| {
-            if !user.admin && !projects::is_owner(db, &user.id)? {
+            let tx = db.transaction()?;
+            let current = by_id(&tx, &user.id)?;
+            if current.disabled || !(current.admin || projects::manages_members(&tx, &current.id)?)
+            {
                 return Err(Error::forbidden());
             }
-            let users = db
+            let users = tx
                 .prepare(
                     "SELECT id,username,admin,disabled,password_hash IS NULL
                      FROM users ORDER BY username",
@@ -289,6 +311,7 @@ async fn list(State(state): State<AppState>, user: User) -> Result<Json<Value>> 
                     Ok(record)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.commit()?;
             Ok(Json(json!({"users":users})))
         })
         .await
@@ -307,6 +330,10 @@ async fn create(
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             by_id(&tx, &user.id)?.require_admin()?;
             let created = insert(&tx, name, hash, input.admin)?;
+            audit::site(&tx, &user.id, "account.create", Some(&created.id))?;
+            if created.admin {
+                audit::site(&tx, &user.id, "account.promote", Some(&created.id))?;
+            }
             tx.commit()?;
             Ok(Json(json!({"user":created})))
         })
@@ -341,6 +368,7 @@ async fn update(
                 if changed == 0 {
                     return Err(Error::bad("单点登录账号不提供本地密码"));
                 }
+                audit::site(&tx, &user.id, "account.password", Some(&uid))?;
             }
             let disabled = input.disabled.unwrap_or(target.disabled);
             let admin = input.admin.unwrap_or(target.admin);
@@ -350,6 +378,22 @@ async fn update(
             )?;
             if disabled || admin != target.admin || hash.is_some() {
                 tx.execute("DELETE FROM sessions WHERE user_id=?", [&uid])?;
+            }
+            if disabled != target.disabled {
+                let action = if disabled {
+                    "account.disable"
+                } else {
+                    "account.enable"
+                };
+                audit::site(&tx, &user.id, action, Some(&uid))?;
+            }
+            if admin != target.admin {
+                let action = if admin {
+                    "account.promote"
+                } else {
+                    "account.demote"
+                };
+                audit::site(&tx, &user.id, action, Some(&uid))?;
             }
             let changed = by_id(&tx, &uid)?;
             tx.commit()?;

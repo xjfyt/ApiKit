@@ -1,15 +1,16 @@
 //! Cloud projects have their own IDs. A desktop copy may have a different
 //! embedded project.id, and that ID is never used for authorization or storage.
+mod delta;
 mod members;
 #[cfg(test)]
 mod tests;
 mod tools;
 
-use crate::{AppState, Error, Result, User};
+use crate::{AppState, Error, Result, User, audit};
 use apikit_core::{Project, cloud, id, now};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -43,6 +44,8 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/{id}", get(current).put(update))
+        .route("/api/projects/{id}/delta", get(delta::pull))
+        .route("/api/projects/{id}/audit", get(audit_log))
         .route("/api/projects/{id}/members", get(members::list))
         .route(
             "/api/projects/{id}/members/{user_id}",
@@ -78,7 +81,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS project_members (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             user_id TEXT NOT NULL REFERENCES users(id),
-            role TEXT NOT NULL CHECK(role IN ('owner','editor','viewer')),
+            role TEXT NOT NULL CHECK(role IN ('owner','maintainer','editor','runner','viewer')),
             PRIMARY KEY(project_id, user_id)
         );
         CREATE UNIQUE INDEX IF NOT EXISTS one_project_owner
@@ -88,9 +91,9 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-pub(crate) fn is_owner(conn: &Connection, user_id: &str) -> Result<bool> {
+pub(crate) fn manages_members(conn: &Connection, user_id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM project_members WHERE user_id=? AND role='owner')",
+        "SELECT EXISTS(SELECT 1 FROM project_members WHERE user_id=? AND role IN ('owner','maintainer'))",
         [user_id],
         |r| r.get(0),
     )?)
@@ -98,6 +101,9 @@ pub(crate) fn is_owner(conn: &Connection, user_id: &str) -> Result<bool> {
 
 enum Action {
     Read,
+    Audit,
+    Codegen,
+    Execute,
     CheckEdit,
     Write,
     Manage,
@@ -111,6 +117,24 @@ struct Access {
 }
 
 impl Access {
+    fn record(
+        &self,
+        db: &Connection,
+        action: &'static str,
+        target: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<()> {
+        audit::append(
+            db,
+            &self.id,
+            &self.actor,
+            action,
+            target,
+            Some(self.version),
+            role,
+        )
+    }
+
     fn expect_version(&self, expected: i64) -> Result<()> {
         if self.version != expected {
             return Err(Error::new(
@@ -135,8 +159,10 @@ async fn with_access<T: Send + 'static>(
     state
         .db(move |db| {
             let mode = match action {
-                Action::Read | Action::CheckEdit => TransactionBehavior::Deferred,
-                Action::Write | Action::Manage => TransactionBehavior::Immediate,
+                Action::Read | Action::CheckEdit | Action::Codegen | Action::Audit => {
+                    TransactionBehavior::Deferred
+                }
+                Action::Write | Action::Manage | Action::Execute => TransactionBehavior::Immediate,
             };
             let tx = db.transaction_with_behavior(mode)?;
             let (role, version): (String, i64) = tx
@@ -150,11 +176,19 @@ async fn with_access<T: Send + 'static>(
                 )
                 .optional()?
                 .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "项目不存在或无访问权限"))?;
-            let permitted = match role.as_str() {
-                "owner" => true,
-                "editor" => !matches!(action, Action::Manage),
-                "viewer" => matches!(action, Action::Read),
-                _ => false,
+            let permitted = match action {
+                Action::Audit => role == "owner",
+                Action::Manage => matches!(role.as_str(), "owner" | "maintainer"),
+                Action::Write | Action::CheckEdit => {
+                    matches!(role.as_str(), "owner" | "maintainer" | "editor")
+                }
+                Action::Codegen | Action::Execute => {
+                    matches!(role.as_str(), "owner" | "maintainer" | "editor" | "runner")
+                }
+                Action::Read => matches!(
+                    role.as_str(),
+                    "owner" | "maintainer" | "editor" | "runner" | "viewer"
+                ),
             };
             if !permitted {
                 return Err(Error::forbidden());
@@ -236,6 +270,7 @@ impl Snapshot {
         let project = cloud::snapshot(input).map_err(|msg| Error::bad(&msg))?;
         if project.requests.len() != input.requests.len()
             || project.scenarios.len() != input.scenarios.len()
+            || project.suites.len() != input.suites.len()
         {
             return Err(Error::bad(
                 "项目包含本机、内网或无法共享的请求，请检查地址后再保存",
@@ -256,6 +291,12 @@ impl Snapshot {
 
     fn save(self, db: &Connection, access: Access) -> Result<Document> {
         let Self { project, json } = self;
+        let action = if access.version == 1 {
+            "project.create"
+        } else {
+            "project.update"
+        };
+        access.record(db, action, None, None)?;
         let Access {
             id,
             actor,
@@ -362,6 +403,18 @@ async fn current(
     with_access(state, user, id, Action::Read, |db, access| {
         let version = access.version;
         Document::load(db, access, version).map(Json)
+    })
+    .await
+}
+
+async fn audit_log(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Query(cursor): Query<audit::Cursor>,
+) -> Result<Json<Value>> {
+    with_access(state, user, id, Action::Audit, move |db, access| {
+        audit::list(db, &access.id, cursor)
     })
     .await
 }

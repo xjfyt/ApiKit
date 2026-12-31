@@ -1,4 +1,4 @@
-use crate::{AppState, Error, Result, User};
+use crate::{AppState, Error, Result, User, audit};
 use apikit_core::now;
 use axum::{
     Extension, Json, Router,
@@ -153,6 +153,12 @@ pub(super) fn issue(db: &Connection, user: &User, desktop: bool, secure: bool) -
         "INSERT INTO sessions(hash,user_id,desktop,expires) VALUES (?,?,?,?)",
         params![digest(&token), user.id, desktop, current + ttl],
     )?;
+    let action = if desktop {
+        "session.desktop"
+    } else {
+        "session.web"
+    };
+    audit::site(db, &user.id, action, None)?;
     if desktop {
         return Ok(Json(json!({"user":user,"token":token})).into_response());
     }
@@ -173,7 +179,11 @@ async fn logout(
 ) -> Result<Response> {
     state
         .db(move |db| {
-            db.execute("DELETE FROM sessions WHERE hash=?", [session.hash])?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.execute("DELETE FROM sessions WHERE hash=?", [session.hash])? == 1 {
+                audit::site(&tx, &session.user.id, "session.logout", None)?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -195,10 +205,18 @@ async fn pair(
     let hash = digest(&code);
     state
         .db(move |db| {
-            db.execute(
-                "INSERT OR REPLACE INTO pairs(hash,session_hash,expires) VALUES(?,?,?)",
-                params![hash, session.hash, now() + PAIR_SECONDS],
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let issued = now();
+            let count = tx.execute(
+                "INSERT OR REPLACE INTO pairs(hash,session_hash,expires)
+                 SELECT ?,hash,? FROM sessions WHERE hash=? AND expires>? AND NOT desktop",
+                params![hash, issued + PAIR_SECONDS, session.hash, issued],
             )?;
+            if count != 1 {
+                return Err(Error::unauthorized());
+            }
+            audit::site(&tx, &session.user.id, "pair.create", None)?;
+            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -236,6 +254,7 @@ pub(super) async fn exchange(
                 .optional()?
                 .ok_or_else(Error::unauthorized)?;
             tx.execute("DELETE FROM pairs WHERE hash=?", [hash])?;
+            audit::site(&tx, &user.id, "pair.exchange", None)?;
             let response = issue(&tx, &user, true, state.secure)?;
             tx.commit()?;
             Ok(response)

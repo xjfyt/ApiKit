@@ -1,6 +1,7 @@
 //! Self-hosted workspace sharing. The server owns a dedicated SQLite database
 //! and exposes a finite set of in-binary web assets.
 mod assets;
+mod audit;
 mod auth;
 mod db;
 mod error;

@@ -29,6 +29,25 @@ pub(super) struct Membership {
     role: String,
 }
 
+/// Check the target under the same immediate transaction as the change.
+/// Maintainers cannot change one another, even by overwriting via upsert.
+fn changeable_role(db: &Connection, access: &Access, target: &str) -> Result<Option<String>> {
+    let role = db
+        .query_row(
+            "SELECT role FROM project_members WHERE project_id=? AND user_id=?",
+            params![access.id, target],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if access.actor == target
+        || role.as_deref() == Some("owner")
+        || (access.role != "owner" && role.as_deref() == Some("maintainer"))
+    {
+        return Err(Error::forbidden());
+    }
+    Ok(role)
+}
+
 pub(super) async fn upsert(
     State(state): State<AppState>,
     user: User,
@@ -36,12 +55,16 @@ pub(super) async fn upsert(
     Json(body): Json<Membership>,
 ) -> Result<Json<Value>> {
     with_access(state, user, id, Action::Manage, move |db, access| {
-        if !matches!(body.role.as_str(), "editor" | "viewer") {
-            return Err(Error::bad("成员角色必须是 editor 或 viewer"));
+        if !matches!(
+            body.role.as_str(),
+            "maintainer" | "editor" | "runner" | "viewer"
+        ) {
+            return Err(Error::bad("请选择维护者、编辑者、执行者或只读成员"));
         }
-        if access.actor == target {
+        if body.role == "maintainer" && access.role != "owner" {
             return Err(Error::forbidden());
         }
+        let before = changeable_role(db, &access, &target)?;
         let changed = db.execute(
             "INSERT INTO project_members(project_id,user_id,role)
              SELECT ?,id,? FROM users WHERE id=? AND NOT disabled
@@ -50,6 +73,14 @@ pub(super) async fn upsert(
         )?;
         if changed == 0 {
             return Err(Error::new(StatusCode::NOT_FOUND, "用户不存在或已停用"));
+        }
+        if before.as_ref() != Some(&body.role) {
+            let action = if before.is_some() {
+                "member.role"
+            } else {
+                "member.add"
+            };
+            access.record(db, action, Some(&target), Some(&body.role))?;
         }
         Ok(Json(json!({"ok":true})))
     })
@@ -62,16 +93,13 @@ pub(super) async fn remove(
     Path((id, target)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     with_access(state, user, id, Action::Manage, move |db, access| {
-        if access.actor == target {
-            return Err(Error::forbidden());
-        }
-        if db.execute(
+        let before = changeable_role(db, &access, &target)?
+            .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "项目成员不存在"))?;
+        db.execute(
             "DELETE FROM project_members WHERE project_id=? AND user_id=? AND role!='owner'",
             params![access.id, target],
-        )? == 0
-        {
-            return Err(Error::new(StatusCode::NOT_FOUND, "项目成员不存在"));
-        }
+        )?;
+        access.record(db, "member.remove", Some(&target), Some(&before))?;
         Ok(Json(json!({"ok":true})))
     })
     .await

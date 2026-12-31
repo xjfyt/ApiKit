@@ -1,18 +1,7 @@
-//! These endpoints only read the project. Never hold a transaction across
-//! network activity or run a user-supplied shell command.
+//! These endpoints leave project content untouched. Commit the execution
+//! audit record before doing any network I/O outside the transaction.
 use super::*;
 use apikit_core::{Request, codegen, curl, store};
-
-async fn load(state: AppState, user: User, id: String, expected: Option<i64>) -> Result<Project> {
-    with_access(state, user, id, Action::CheckEdit, move |db, access| {
-        if let Some(expected) = expected {
-            access.expect_version(expected)?;
-        }
-        let version = access.version;
-        Ok(Document::load(db, access, version)?.project)
-    })
-    .await
-}
 
 pub(super) async fn execute(
     State(state): State<AppState>,
@@ -25,7 +14,54 @@ pub(super) async fn execute(
         .and_then(|obj| obj.remove("version"))
         .map(|v| v.as_i64().ok_or_else(|| Error::bad("项目版本无效")))
         .transpose()?;
-    let project = load(state, user, id, expected).await?;
+    let (project, body) = with_access(state, user, id, Action::Execute, move |db, access| {
+        if let Some(version) = expected {
+            access.expect_version(version)?;
+        }
+        // A runner can select an existing definition only. Never merge a
+        // caller's fields (even headers or variables) into a stored request.
+        let (job, value) = body
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.iter().next())
+            .ok_or_else(|| Error::bad("请指定一个调试请求或场景"))?;
+        let runner = access.role == "runner";
+        if runner && !matches!(job.as_str(), "request_id" | "scenario_id") {
+            return Err(Error::forbidden());
+        }
+        if (runner || job == "request_id") && expected.is_none() {
+            return Err(Error::bad("请指定要执行的项目版本"));
+        }
+        let version = access.version;
+        let event = match job.as_str() {
+            "scenario_id" => "execute.scenario",
+            "request" | "request_id" => "execute.request",
+            _ => return Err(Error::bad("未知的执行类型")),
+        };
+        access.record(db, event, None, None)?;
+        let project = Document::load(db, access, version)?.project;
+        let payload = match job.as_str() {
+            "request_id" => {
+                let request = project
+                    .requests
+                    .iter()
+                    .find(|r| !r.id.is_empty() && Some(r.id.as_str()) == value.as_str())
+                    .ok_or_else(|| Error::bad("接口不存在，请刷新项目"))?;
+                json!({"request": request})
+            }
+            "scenario_id"
+                if !project
+                    .scenarios
+                    .iter()
+                    .any(|s| !s.id.is_empty() && Some(s.id.as_str()) == value.as_str()) =>
+            {
+                return Err(Error::bad("场景不存在，请刷新项目"));
+            }
+            _ => body,
+        };
+        Ok((project, payload))
+    })
+    .await?;
     crate::execute::run(&project, body)
         .await
         .map(Json)
@@ -45,7 +81,14 @@ pub(super) async fn codegen(
     Path(id): Path<String>,
     Json(body): Json<Generate>,
 ) -> Result<Json<Value>> {
-    let project = load(state, user, id, body.version).await?;
+    let project = with_access(state, user, id, Action::Codegen, move |db, access| {
+        if let Some(expected) = body.version {
+            access.expect_version(expected)?;
+        }
+        let version = access.version;
+        Ok(Document::load(db, access, version)?.project)
+    })
+    .await?;
     prepare(move || {
         // generate validates the client index, rejects attachments and uses
         // the shared redaction policy. It never reads local files.
