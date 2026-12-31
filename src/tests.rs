@@ -124,7 +124,7 @@ fn workspace_at_desktop_and_minimum_sizes() {
             .rect_of(&A::Snippet(snippets::Action::Select(11)))
             .is_some()
     );
-    for i in 0..5 {
+    for i in 0..6 {
         app.act(A::Nav(3));
         app.act(A::SettingsPage(i));
         snap(&mut g, &mut app, &format!("settings-compact-{i}"));
@@ -343,4 +343,131 @@ fn actual_request_handles_missing_transport_and_keeps_the_editor_available() {
             .preview_text()
             .is_empty()
     );
+}
+
+#[test]
+fn streaming_workspace_renders_models_timings_and_keeps_the_selected_view() {
+    use response::{Action, Page, Section};
+    use std::sync::Mutex;
+    let (rt, mut app) = fixture();
+    let base = demo::start(rt.handle()).unwrap();
+    app.work.projects[0].environments[0].vars[0].value = base;
+    let index = app
+        .work
+        .p()
+        .requests
+        .iter()
+        .position(|req| req.id == "apikit-demo-model-Responses-true")
+        .unwrap();
+    app.act(A::Open(index));
+    app.act(A::Page(1));
+    let t = app.work.t();
+    t.view.begin(None, false);
+    t.running = Some(("live".into(), CancellationToken::new()));
+    let uid = t.uid.clone();
+    let mut g = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    snap(&mut g, &mut app, "model-wait");
+    let frames = Mutex::new(None);
+    let response = rt.block_on(http::execute_live(
+        &app.work.tab().request,
+        &app.work.p().values(),
+        CancellationToken::new(),
+        Default::default(),
+        |frame| {
+            if frame
+                .llm
+                .as_ref()
+                .is_some_and(|m| m.text.contains("45.80") && !m.text.contains("下单前"))
+            {
+                *frames.lock().unwrap() = Some(frame);
+            }
+        },
+    ));
+    let slot = Arc::new(frames);
+    assert!(slot.lock().unwrap().is_some());
+    app.work
+        .event(Event::Progress(
+            uid.clone(),
+            "obsolete".into(),
+            slot.clone(),
+        ))
+        .unwrap();
+    assert!(app.work.tab().response.is_none());
+    app.work
+        .event(Event::Progress(uid.clone(), "live".into(), slot.clone()))
+        .unwrap();
+    assert!(slot.lock().unwrap().is_none());
+    assert!(app.work.p().history.is_empty());
+    assert_eq!(app.work.tab().view.page, Page::Model);
+    snap(&mut g, &mut app, "model-stream");
+    assert!(app.io.hits.rect_of(&A::Resp(Action::Follow)).is_some());
+    app.act(A::Resp(Action::Tab(Page::Raw)));
+    let t = app.work.t();
+    t.view.receive(&response, true);
+    assert_eq!(t.view.page, Page::Raw);
+    assert!(response.llm.as_ref().unwrap().first_token_ms.is_some());
+    t.running = None;
+    t.sent = Some(workbench::Tab::sent_snapshot(&t.request, Vars::new()));
+    t.response = Some(response);
+    app.act(A::Resp(Action::Tab(Page::Model)));
+    snap(&mut g, &mut app, "model");
+    for page in [Page::Model, Page::Timing, Page::Actual, Page::Raw] {
+        let action = A::Resp(Action::Tab(page));
+        let b = app.io.hits.rect_of(&action).unwrap();
+        assert_eq!(
+            app.io.hits.at(b.x + b.w / 2., b.y + b.h / 2.),
+            Some(&action)
+        );
+    }
+    app.act(A::Expand);
+    snap(&mut g, &mut app, "model-expanded");
+    app.act(A::Theme(theme::Mode::Dark));
+    snap(&mut g, &mut app, "model-dark");
+    app.act(A::Expand);
+    app.act(A::Resp(Action::Tab(Page::Timing)));
+    snap(&mut g, &mut app, "time-dark");
+    app.act(A::Theme(theme::Mode::Light));
+    snap(&mut g, &mut app, "time");
+    app.act(A::Resp(Action::Tab(Page::Model)));
+    app.act(A::Resp(Action::Section(Section::Source)));
+    snap(&mut g, &mut app, "model-markdown");
+    g.resize_offscreen(980., 660., 1.);
+    app.act(A::Resp(Action::Section(Section::Answer)));
+    snap(&mut g, &mut app, "model-small");
+    app.act(A::Resp(Action::Tab(Page::Timing)));
+    snap(&mut g, &mut app, "time-small");
+    app.act(A::Network(network::Action::Open));
+    app.act(A::Network(network::Action::Mode(
+        apikit_core::network::Mode::Custom,
+    )));
+    snap(&mut g, &mut app, "network-small");
+    g.resize_offscreen(1350., 810., 1.);
+    snap(&mut g, &mut app, "network");
+}
+
+#[test]
+fn completed_responses_create_one_comparison_per_tab() {
+    use response::{Action, Page};
+    let (_rt, mut app) = fixture();
+    let t = app.work.t();
+    let sample = |text: &str| apikit_core::Response {
+        status: 200,
+        body: text.into(),
+        size: text.len(),
+        ..Default::default()
+    };
+    let old = sample(r#"{"item":{"title":"笔记本","stock":80,"price":19.9,"old":true}}"#);
+    t.view.begin(Some(&old), false);
+    let new = sample(r#"{"item":{"title":"笔记本","stock":71,"price":16.5,"discount":true}}"#);
+    t.view.receive(&new, true);
+    t.response = Some(new);
+    let mut g = Renderer::offscreen(1350., 810., 1., WHITE, None, None).unwrap();
+    snap(&mut g, &mut app, "has-compare");
+    let action = A::Resp(Action::Tab(Page::Compare));
+    assert!(app.io.hits.rect_of(&action).is_some());
+    app.act(action.clone());
+    snap(&mut g, &mut app, "compare");
+    app.act(A::New);
+    snap(&mut g, &mut app, "blank");
+    assert!(app.io.hits.rect_of(&action).is_none());
 }

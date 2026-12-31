@@ -170,7 +170,7 @@ impl Preview {
 
 // Lightweight lexical highlighting for the generated clients. Keep punctuation,
 // whitespace, escapes and unknown tokens untouched even for mixed-language input.
-fn colors(line: &str, mut emit: impl FnMut(Range<usize>, Color)) {
+pub(crate) fn colors(line: &str, mut emit: impl FnMut(Range<usize>, Color)) {
     let b = line.as_bytes();
     let mut i = 0;
     while i < b.len() {

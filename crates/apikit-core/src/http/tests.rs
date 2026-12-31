@@ -260,6 +260,14 @@ async fn redirect_keeps_same_origin_and_obeys_cookie_scope() {
     let r = execute(&req, &Vars::new(), CancellationToken::new()).await;
     assert_eq!(r.status, 204, "{}", r.error);
     assert_eq!(r.final_url, format!("{base}/next"));
+    assert_eq!(r.timing.redirects, 1);
+    assert!(r.timing.redirect_ms <= r.head_ms);
+    assert_eq!(r.timing.connections, 2);
+    assert_eq!(r.timing.reused, Some(false));
+    assert!(r.timing.dns_ms.is_none());
+    assert!(r.timing.connect_ms.is_some());
+    assert!(r.timing.first_byte_ms.is_none());
+    assert_eq!(r.timing.read_ms, Some(r.elapsed_ms - r.head_ms));
     let wire = seen.await.unwrap();
     let next = String::from_utf8_lossy(&wire[1]);
     assert!(next.starts_with("GET /next "));
@@ -316,29 +324,36 @@ async fn invalid_inputs_never_reach_local_service() {
 }
 
 #[tokio::test]
-async fn body_timeout_and_cancellation_drop_inflight_body() {
+async fn timeout_and_cancellation_stop_the_transfer_without_losing_received_bytes() {
     for cancel in [true, false] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let req = Request {
             url: format!("http://{}", listener.local_addr().unwrap()),
-            timeout_ms: if cancel { 3000 } else { 150 },
+            timeout_ms: if cancel { 3000 } else { 500 },
             ..Request::new()
         };
         let token = CancellationToken::new();
-        let switch = token.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            read_get(&mut stream).await;
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-length: 100\r\n\r\nabc")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-length: 100\r\n\r\ndata: abc\n\n")
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if cancel {
-                switch.cancel();
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::future::pending::<()>().await;
         });
-        let r = execute(&req, &Vars::new(), token).await;
+        let r = execute_live(
+            &req,
+            &Vars::new(),
+            token.clone(),
+            Arc::default(),
+            |partial| {
+                if cancel && partial.body.ends_with("\n\n") {
+                    token.cancel();
+                }
+            },
+        )
+        .await;
         server.abort();
         assert!(
             r.error.contains(if cancel { "取消" } else { "超时" }),
@@ -346,6 +361,12 @@ async fn body_timeout_and_cancellation_drop_inflight_body() {
             r.error
         );
         assert!(r.checks.is_empty());
+        assert!(r.truncated);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, "data: abc\n\n");
+        assert_eq!(r.bytes, r.body.as_bytes());
+        assert_eq!(r.timing.read_ms, Some(r.elapsed_ms - r.head_ms));
+        assert!(r.llm.is_none());
     }
 }
 
@@ -397,8 +418,8 @@ async fn auth_and_secrets_are_separate_from_the_summary() {
         ..Request::new()
     };
     let vars = Vars::new();
-    let pool = client().await.unwrap();
     let target = resolve_url(&req.url, &vars).unwrap();
+    let pool = &crate::network::client(&target).await.unwrap();
     let jar = Jar::default();
     let built = request::build(pool, &req, &vars, &jar, &Method::POST, &target, true)
         .await
@@ -432,4 +453,210 @@ fn oversized_text_preview_never_discards_downloaded_bytes() {
     assert!(r.truncated);
     assert_eq!(r.body.len(), MAX_TEXT);
     assert_eq!(r.bytes.len(), MAX_TEXT + 1);
+}
+
+async fn read_get(stream: &mut tokio::net::TcpStream) {
+    let mut header = vec![];
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(stream.read_u8().await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn observes_real_dns_and_connection_reuse_without_cross_request_leakage() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let req = Request {
+        url: format!(
+            "http://localhost:{}/",
+            listener.local_addr().unwrap().port()
+        ),
+        timeout_ms: 5000,
+        ..Request::new()
+    };
+    let server = tokio::spawn(async move {
+        // Both requests have to arrive on this one socket. There is no
+        // separate timing probe or warmup request.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for _ in 0..2 {
+            read_get(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+    });
+    let (ip, other) = wire(vec![OK]).await;
+    let literal = Request {
+        url: ip,
+        ..Request::new()
+    };
+    let vars = Vars::new();
+    let (first, separate) = tokio::join!(
+        execute(&req, &vars, CancellationToken::new()),
+        execute(&literal, &vars, CancellationToken::new())
+    );
+    assert_eq!(first.body, "ok", "{}", first.error);
+    assert_eq!(first.timing.reused, Some(false));
+    assert_eq!(first.timing.connections, 1);
+    assert!(first.timing.dns_ms.is_some());
+    assert!(first.timing.dns_ms <= first.timing.connect_ms);
+    assert!(first.timing.connect_ms.unwrap() <= first.head_ms);
+    assert_eq!(separate.status, 204);
+    assert_eq!(separate.timing.connections, 1);
+    assert_eq!(separate.timing.dns_ms, None);
+    let second = execute(&req, &vars, CancellationToken::new()).await;
+    assert_eq!(second.body, "ok", "{}", second.error);
+    assert_eq!(second.timing.reused, Some(true));
+    assert_eq!(second.timing.connections, 0);
+    assert_eq!(second.timing.connect_ms, None);
+    assert_eq!(second.timing.dns_ms, None);
+    server.await.unwrap();
+    other.await.unwrap();
+}
+
+const SSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn publishes_visible_tokens_before_eof_and_preserves_raw_stream() {
+    const START: &str = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n";
+    const END: &str = "data: [DONE]\n\n";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let req = Request {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        timeout_ms: 5000,
+        ..Request::new()
+    };
+    let next = Arc::new(tokio::sync::Notify::new());
+    let proceed = next.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_get(&mut stream).await;
+        stream.write_all(SSE.as_bytes()).await.unwrap();
+        stream.write_all(START.as_bytes()).await.unwrap();
+        // Wait for the application to receive each preview. This would
+        // deadlock a transport that buffered everything until the end.
+        proceed.notified().await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
+        let split = TEXT.find('你').unwrap() + 1;
+        let (a, b) = TEXT.as_bytes().split_at(split);
+        stream.write_all(a).await.unwrap();
+        tokio::task::yield_now().await;
+        stream.write_all(b).await.unwrap();
+        proceed.notified().await;
+        stream.write_all(END.as_bytes()).await.unwrap();
+    });
+    let previews = std::sync::Mutex::new(Vec::new());
+    let done = execute_live(
+        &req,
+        &Vars::new(),
+        CancellationToken::new(),
+        Arc::default(),
+        |resp| {
+            let ready = resp.llm.as_ref().is_some_and(|out| !out.text.is_empty());
+            let mut frames = previews.lock().unwrap();
+            if (resp.llm.is_some() && frames.iter().all(|r: &Response| r.llm.is_none())) || ready {
+                next.notify_one();
+            }
+            frames.push(resp);
+        },
+    )
+    .await;
+    assert_eq!(done.error, "");
+    server.await.unwrap();
+    let frames = previews.into_inner().unwrap();
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.bytes.is_empty() && !f.body.contains('\u{fffd}'))
+    );
+    let mut decoded = frames.iter().filter_map(|f| f.llm.as_ref());
+    assert_eq!(decoded.next().unwrap().first_token_ms, None);
+    let word = decoded.find(|o| o.text == "你好").unwrap();
+    assert!(!word.complete);
+    let complete = done.llm.unwrap();
+    assert!(complete.complete);
+    assert_eq!(complete.text, "你好");
+    assert_eq!(word.first_token_ms, complete.first_token_ms);
+    let first = done.timing.first_byte_ms.unwrap();
+    let token = complete.first_token_ms.unwrap();
+    assert!(done.head_ms <= first && first < token && token <= done.elapsed_ms);
+    assert_eq!(done.timing.read_ms, Some(done.elapsed_ms - done.head_ms));
+    assert_eq!(done.body, format!("{START}{TEXT}{END}"));
+    assert_eq!(done.bytes, done.body.as_bytes());
+}
+
+#[tokio::test]
+async fn cancelled_responses_stream_retains_partial_text_and_raw_frame() {
+    const DELTA: &str = "event: response.output_text.delta\ndata: {\"delta\":\"part\"}\n\n";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let req = Request {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        timeout_ms: 3000,
+        ..Request::new()
+    };
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_get(&mut stream).await;
+        stream.write_all(SSE.as_bytes()).await.unwrap();
+        stream.write_all(DELTA.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let cancel = CancellationToken::new();
+    let response = execute_live(
+        &req,
+        &Vars::new(),
+        cancel.clone(),
+        Arc::default(),
+        |preview| {
+            if preview.llm.is_some() {
+                cancel.cancel();
+            }
+        },
+    )
+    .await;
+    server.abort();
+    assert_eq!(response.status, 200);
+    assert!(response.error.contains("取消"));
+    assert!(response.truncated);
+    assert_eq!(response.body, DELTA);
+    assert_eq!(response.size, DELTA.len());
+    let llm = response.llm.unwrap();
+    assert!(!llm.complete);
+    assert_eq!(llm.text, "part");
+    assert!(llm.first_token_ms.is_some());
+    assert_eq!(
+        response.timing.read_ms,
+        Some(response.elapsed_ms - response.head_ms)
+    );
+}
+
+#[tokio::test]
+async fn nonstream_message_retains_body_without_guessing_first_token() {
+    let (url, server) = wire(vec![concat!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
+        r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"hello"}]}"#
+    )])
+    .await;
+    let req = Request {
+        url,
+        ..Request::new()
+    };
+    let done = execute_live(
+        &req,
+        &Vars::new(),
+        CancellationToken::new(),
+        Arc::default(),
+        |_| {
+            panic!("ordinary JSON does not need streamed previews");
+        },
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(done.error, "");
+    assert!(done.body.contains("\"role\":\"assistant\""));
+    let output = done.llm.unwrap();
+    assert!(!output.streaming);
+    assert_eq!(output.first_token_ms, None);
+    assert_eq!(output.text, "hello");
 }

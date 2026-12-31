@@ -10,6 +10,7 @@ use apikit_core::{
     codegen::{self, CLIENTS},
 };
 use preview::Preview;
+pub(crate) use preview::colors;
 use winit::keyboard::NamedKey;
 
 #[derive(Debug, Clone, PartialEq)]

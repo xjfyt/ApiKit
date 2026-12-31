@@ -2,49 +2,38 @@
 //! Reuse connections, never credentials: session data lives outside the client.
 mod jar;
 mod query;
+mod receive;
 mod request;
 mod template;
 #[cfg(test)]
 mod tests;
+mod timing;
 
 pub use jar::Jar;
 pub use query::{edit_url, query_rows, request_query, set_query, set_request_query};
 pub use template::resolve;
 pub(crate) use template::{json as resolve_json, prepare, url as resolve_url};
+pub use timing::Timing;
 
 use crate::{Request, Response, Row, Vars, runner, store};
-use reqwest::{
-    Client, Method, Url,
-    header::{CONTENT_TYPE, LOCATION},
-};
+use receive::{Progress, Receiver};
+use reqwest::{Client, Method, Url, header::LOCATION};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
-static CLIENT: OnceCell<Client> = OnceCell::const_new();
 
-async fn client() -> Result<&'static Client, String> {
-    CLIENT
-        .get_or_try_init(|| async {
-            // Opening native certificate stores can block, especially on Windows.
-            tokio::task::spawn_blocking(|| {
-                Client::builder()
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .pool_idle_timeout(Duration::from_secs(60))
-                    .pool_max_idle_per_host(4)
-                    .build()
-            })
-            .await
-            .map_err(|_| "网络服务启动失败")?
-            .map_err(|_| "网络服务初始化失败，请检查系统证书".to_owned())
-        })
-        .await
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .dns_resolver(Arc::new(timing::SystemResolver))
+        .connector_layer(timing::ConnectLayer)
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4)
 }
 
 /// Send a single isolated request without carrying cookies between invocations.
@@ -58,6 +47,29 @@ pub async fn execute_step(
     vars: &Vars,
     cancel: CancellationToken,
     jar: Arc<Jar>,
+) -> Response {
+    execute_checked(req, vars, cancel, jar, None).await
+}
+
+/// Execute a request and publish bounded, coalesced event-stream previews.
+/// Only the final response owns the downloaded bytes and assertion results.
+/// The callback runs on the I/O task and should replace any pending preview.
+pub async fn execute_live(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+    progress: impl Fn(Response) + Send + Sync,
+) -> Response {
+    execute_checked(req, vars, cancel, jar, Some(&progress)).await
+}
+
+async fn execute_checked(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+    progress: Option<&Progress<'_>>,
 ) -> Response {
     if cancel.is_cancelled() {
         return Response {
@@ -90,7 +102,7 @@ pub async fn execute_step(
             };
         }
     }
-    let mut out = execute_prepared(req, vars, cancel, jar).await;
+    let mut out = transfer(req, vars, cancel, jar, progress).await;
     if out.error.is_empty() && !req.rules.is_empty() {
         out.checks = runner::evaluate(&out, &req.rules, vars).0;
     }
@@ -105,36 +117,44 @@ pub(crate) async fn execute_prepared(
     cancel: CancellationToken,
     jar: Arc<Jar>,
 ) -> Response {
-    let start = Instant::now();
-    let mut out = Response::default();
+    transfer(req, vars, cancel, jar, None).await
+}
+
+async fn transfer(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+    progress: Option<&Progress<'_>>,
+) -> Response {
+    let mut receiver = Receiver::new(progress);
     let timeout = Duration::from_millis(if req.timeout_ms == 0 {
         30000
     } else {
         req.timeout_ms.min(86400000)
     });
-    let run = async {
-        if req.wait_ms != 0 {
-            if req.wait_ms > 86400000 {
-                return Err("等待时间不能超过一天".into());
+    let result = timing::track(async {
+        let run = async {
+            if req.wait_ms != 0 {
+                if req.wait_ms > 86400000 {
+                    return Err("等待时间不能超过一天".into());
+                }
+                tokio::time::sleep(Duration::from_millis(req.wait_ms)).await;
             }
-            tokio::time::sleep(Duration::from_millis(req.wait_ms)).await;
-        }
-        tokio::time::timeout(timeout, send(req, vars, &jar, &mut out))
-            .await
-            .map_err(|_| format!("请求超时（{} ms）", timeout.as_millis()))??;
-        Ok::<(), String>(())
-    };
-    let result = tokio::select! {
-        biased;
-        ()=cancel.cancelled()=>Err("请求已取消".to_owned()),
-        result=run=>result,
-    };
-    if let Err(message) = result {
-        out.error = message;
-        out.elapsed_ms = millis(start);
-        out.truncated = out.truncated || out.status != 0;
-    }
-    out
+            tokio::time::timeout(timeout, send(req, vars, &jar, &mut receiver))
+                .await
+                .map_err(|_| format!("请求超时（{} ms）", timeout.as_millis()))?
+        };
+        let result = tokio::select! {
+            biased;
+            ()=cancel.cancelled()=>Err("请求已取消".to_owned()),
+            result=run=>result,
+        };
+        timing::capture(&mut receiver.out.timing, receiver.out.status != 0);
+        result
+    })
+    .await;
+    receiver.finish(result.err())
 }
 
 fn millis(start: Instant) -> u64 {
@@ -192,22 +212,31 @@ fn next_url(
     Ok(Some(next))
 }
 
-async fn send(req: &Request, vars: &Vars, jar: &Jar, out: &mut Response) -> Result<(), String> {
+async fn send(
+    req: &Request,
+    vars: &Vars,
+    jar: &Jar,
+    receiver: &mut Receiver<'_>,
+) -> Result<(), String> {
     let mut url = resolve_url(&req.url, vars)?;
     let mut method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| "请求方法无效")?;
-    let pool = client().await?;
+    let pool = crate::network::client(&url).await?;
     let mut with_body = true;
-    let start = Instant::now();
+    let out = &mut receiver.out;
     for hop in 0..=5 {
-        let msg = request::build(pool, req, vars, jar, &method, &url, with_body).await?;
+        let msg = request::build(&pool, req, vars, jar, &method, &url, with_body).await?;
         out.final_url = request::visible_url(&url, req);
         let summary = request::summary(&msg, req, with_body, &out.final_url);
         if hop > 0 {
             out.actual.push_str("\n\n");
         }
         out.actual.push_str(&summary);
-        let mut resp = pool.execute(msg).await.map_err(network_error)?;
+        // One clock for all hops. Explicit waits and local validation do not
+        // inflate reception times, even on cancellation before the first send.
+        let start = *receiver.start.get_or_insert_with(Instant::now);
+        let resp = pool.execute(msg).await.map_err(network_error)?;
+        let head_ms = millis(start);
         jar.update(&url, resp.headers());
         let status = resp.status().as_u16();
         if req.follow
@@ -225,10 +254,13 @@ async fn send(req: &Request, vars: &Vars, jar: &Jar, out: &mut Response) -> Resu
                 return Err("重定向需要重新上传附件，已停止，请手动检查目标地址".into());
             }
             url = next;
+            out.timing.redirects += 1;
+            out.timing.redirect_ms = millis(start);
             continue;
         }
         out.status = status;
-        out.head_ms = millis(start);
+        timing::capture(&mut out.timing, true);
+        out.head_ms = head_ms;
         out.headers = resp
             .headers()
             .iter()
@@ -238,25 +270,7 @@ async fn send(req: &Request, vars: &Vars, jar: &Jar, out: &mut Response) -> Resu
                 row
             })
             .collect();
-        let ct = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        while let Some(chunk) = resp.chunk().await.map_err(network_error)? {
-            let remaining = MAX_BYTES - out.bytes.len();
-            out.bytes
-                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            out.size = out.bytes.len();
-            if chunk.len() > remaining {
-                out.truncated = true;
-                break;
-            }
-        }
-        out.elapsed_ms = millis(start);
-        decode(out, &ct);
-        return Ok(());
+        return receiver.read(resp).await;
     }
     Err("重定向循环".into())
 }

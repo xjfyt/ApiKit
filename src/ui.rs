@@ -38,6 +38,7 @@ pub enum F {
     Req(request::Field),
     Auto(automation::Field),
     Env(environment::Field),
+    Network(crate::network::Field),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum A {
@@ -50,6 +51,7 @@ pub enum A {
     Req(request::Action),
     Auto(automation::Action),
     Env(environment::Action),
+    Network(crate::network::Action),
     Resp(response::Action),
     Select(Vec<(String, A)>),
     Copy(String),
@@ -112,6 +114,7 @@ pub struct Focus {
 }
 #[derive(Default)]
 pub struct Interact {
+    pub json_preview: Option<Box<Editor>>,
     pub hits: HitMap<A>,
     pub focus: Option<Focus>,
     pub pending: Option<(F, Option<(f32, f32)>)>,

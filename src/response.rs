@@ -1,7 +1,12 @@
 //! Response tabs share a bounded, lazily materialized document. Scrolling and
 //! hover never reparse the full response and only lay out visible lines.
+mod bar;
+mod compare;
 mod document;
+mod markdown;
+mod model;
 mod paint;
+mod timing;
 
 use crate::ui::*;
 use apikit_core::{Request, Response};
@@ -16,6 +21,9 @@ pub enum Page {
     Cookies,
     Actual,
     Checks,
+    Model,
+    Timing,
+    Compare,
 }
 
 #[derive(Default)]
@@ -31,11 +39,31 @@ pub struct Viewer {
     selected: Option<usize>,
     current: usize,
     jump: bool,
+    baseline: Option<compare::Baseline>,
+    comparison: compare::Compare,
+    markdown: markdown::Markdown,
+    section: Section,
+    detached: bool,
+    manual_page: bool,
+    prefer_code: bool,
+    started: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Answer,
+    Source,
+    Reasoning,
+    Tools,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Tab(Page),
+    Section(Section),
+    Follow,
+    Top,
     Details,
     Search,
     Move(bool),
@@ -46,6 +74,63 @@ pub enum Action {
 }
 
 impl Viewer {
+    pub fn begin(&mut self, previous: Option<&Response>, draft: bool) {
+        // Retain at most one bounded comparison, only in this tab and in RAM.
+        let baseline = previous
+            .and_then(compare::Baseline::capture)
+            .or_else(|| self.baseline.take());
+        *self = Self {
+            baseline,
+            prefer_code: draft || self.page == Page::Actual,
+            started: Some(std::time::Instant::now()),
+            ..Self::default()
+        };
+    }
+
+    pub fn receive(&mut self, res: &Response, finished: bool) {
+        if finished {
+            self.started = None;
+        }
+        let auto = if res.llm.is_some() {
+            Page::Model
+        } else if finished && self.prefer_code {
+            Page::Actual
+        } else {
+            Page::Pretty
+        };
+        if !self.manual_page && self.page != auto || self.page == Page::Model && res.llm.is_none() {
+            self.page = auto;
+            self.invalidate();
+        }
+        // Preserve the scroll position and tab chosen during streaming.
+        self.document = None;
+        self.selected = None;
+        if finished
+            && self.page == Page::Model
+            && self.section == Section::Answer
+            && let Some(m) = &res.llm
+            && m.text.is_empty()
+        {
+            if !m.tools.is_empty() {
+                self.section = Section::Tools;
+            } else if !m.reasoning.is_empty() {
+                self.section = Section::Reasoning;
+            }
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f32, dy: f32) {
+        if dy < 0. && self.page == Page::Model {
+            self.detached = true;
+        }
+        self.offset += dy;
+        self.horizontal += dx;
+    }
+
+    pub fn waiting_ms(&self) -> u64 {
+        self.started.map_or(0, |at| at.elapsed().as_millis() as u64)
+    }
+
     fn invalidate(&mut self) {
         self.document = None;
         self.current = 0;
@@ -109,11 +194,28 @@ pub fn apply(
 ) -> Result<(), String> {
     match action {
         Action::Tab(page) => {
+            viewer.manual_page = true;
             if viewer.page != page {
                 viewer.page = page;
+                viewer.search = false;
+                viewer.find.clear();
                 viewer.revealed = false;
                 viewer.invalidate();
             }
+        }
+        Action::Section(section) => {
+            viewer.section = section;
+            viewer.search = false;
+            viewer.find.clear();
+            viewer.detached = false;
+            viewer.invalidate();
+        }
+        Action::Follow => {
+            viewer.detached = !viewer.detached;
+        }
+        Action::Top => {
+            viewer.offset = 0.;
+            viewer.detached = true;
         }
         Action::Details => {
             if viewer.search {
@@ -129,7 +231,11 @@ pub fn apply(
             viewer.invalidate();
         }
         Action::Search => {
+            viewer.manual_page = true;
             viewer.search = !viewer.search;
+            if viewer.page == Page::Model {
+                viewer.invalidate();
+            }
             if !viewer.search {
                 viewer.find.clear();
                 viewer.current = 0;
@@ -144,12 +250,21 @@ pub fn apply(
             }
         }
         Action::Copy => {
-            let text = &viewer.document.as_ref().ok_or("暂无可复制的内容")?.text;
+            let summary;
+            let text = match (viewer.page, resp) {
+                (Page::Model, Some(res)) => model::source(res, viewer.section),
+                (Page::Timing, Some(res)) => {
+                    summary = timing::text(res);
+                    &summary
+                }
+                (Page::Compare, _) => viewer.comparison.text(),
+                _ => &viewer.document.as_ref().ok_or("暂无可复制的内容")?.text,
+            };
             if text.is_empty() {
                 return Err("当前视图为空".into());
             }
             arboard::Clipboard::new()
-                .and_then(|mut cb| cb.set_text(text.as_str()))
+                .and_then(|mut cb| cb.set_text(text))
                 .map_err(|_| "暂时无法写入剪贴板")?;
         }
         Action::Save => save(resp, req)?,
@@ -175,188 +290,6 @@ fn status(n: u16) -> String {
         Some(reason) => format!("{n} {reason}"),
         None => n.to_string(),
     }
-}
-
-fn heading(
-    ui: &mut Ui<'_, '_>,
-    area: Rect,
-    resp: Option<&Response>,
-    example: bool,
-    running: bool,
-    unified: bool,
-    actual: bool,
-) {
-    let y = area.y + 4.;
-    let mut end = area.right() - 13.;
-    if !unified {
-        ui.text(r(area.x + 18., y, 84., 38.), "返回响应", 15., INK, true);
-    }
-    let mut tool = |icon: &str, a: A, tip: &str| {
-        end -= 31.;
-        ui.tool(r(end, y + 4., 30., 30.), icon, a, tip);
-    };
-    tool("expand", A::Expand, "展开 / 恢复响应区");
-    if !running && (resp.is_some() || example) {
-        tool("download", A::Resp(Action::Save), "另存原始响应正文");
-        tool(
-            "copy",
-            A::Resp(Action::Copy),
-            if actual {
-                "复制实际请求摘要"
-            } else {
-                "复制当前视图"
-            },
-        );
-        tool(
-            "search",
-            A::Resp(Action::Search),
-            if actual {
-                "在请求摘要中查找"
-            } else {
-                "在响应中查找"
-            },
-        );
-        if resp.is_some() && !actual && unified && area.w < 870. {
-            tool("code", A::CodeSent, "查看请求代码");
-        } else if resp.is_some() && !actual {
-            end -= 104.;
-            ui.button(
-                r(end, y + 4., 96., 30.),
-                "请求代码",
-                "code",
-                false,
-                A::CodeSent,
-            );
-        }
-    }
-    let (label, color) = if running {
-        ("请求中".into(), ACCENT)
-    } else if let Some(res) = resp {
-        if res.status != 0 {
-            let color = match res.status {
-                200..=299 => GREEN,
-                300..=399 => BLUE,
-                _ => RED,
-            };
-            (status(res.status), color)
-        } else if res.error.contains("取消") {
-            ("已取消".into(), MUTED)
-        } else {
-            ("发送失败".into(), RED)
-        }
-    } else if example {
-        ("响应示例".into(), ACCENT)
-    } else {
-        return;
-    };
-    let mut x = if unified {
-        (end - 219.).max(area.x + if area.w < 850. { 383. } else { 451. })
-    } else {
-        area.x + 99.
-    };
-    let bw = (ui.width(&label, 12.5) + 22.).min((end - x - 12.).max(46.));
-    let badge = r(x, y + 7.5, bw, 23.);
-    ui.fill(badge, color.alpha(0.10), 11.5);
-    ui.center(badge, &label, 12.5, color, true);
-    x += bw + 16.;
-    if let Some(res) = resp.filter(|_| !running) {
-        for (icon, text) in [
-            ("clock", format!("{} ms", res.elapsed_ms)),
-            ("box", bytes(res.size)),
-        ] {
-            let w = ui.width(&text, 12.6) + 26.;
-            if x + w > end - 4. {
-                break;
-            }
-            ui.icon(r(x, y + 11.5, 15., 15.), icon, SOFT);
-            ui.text(r(x + 20., y, w - 17., 38.), &text, 12.6, MUTED, false);
-            if icon == "clock" && ui.hover(r(x, y, w, 38.)) && res.status != 0 {
-                ui.io.hint = format!("收到响应头 {} ms   总计 {} ms", res.head_ms, res.elapsed_ms);
-            }
-            x += w + 8.;
-        }
-        if res.truncated && x + 54. < end {
-            ui.text(r(x, y, 54., 38.), "已截断", 12., RED, true);
-        }
-    }
-}
-
-fn tabs(
-    ui: &mut Ui<'_, '_>,
-    area: Rect,
-    viewer: &Viewer,
-    resp: Option<&Response>,
-    req: &Request,
-    unified: bool,
-) {
-    let mut x = area.x + 18.;
-    let y = area.y + if unified { 8. } else { 42. };
-    let counts = resp.map_or_else(
-        || {
-            if req.rules.is_empty() {
-                "断言".into()
-            } else {
-                format!("断言  {}", req.rules.len())
-            }
-        },
-        |v| {
-            if v.checks.is_empty() {
-                "断言".into()
-            } else {
-                let passed = v.checks.iter().filter(|c| c.passed).count();
-                format!("断言  {passed}/{}", v.checks.len())
-            }
-        },
-    );
-    let small = area.w < 850.;
-    for (page, label) in [
-        (Page::Pretty, "格式化"),
-        (Page::Raw, "原文"),
-        (Page::Headers, "Headers"),
-        (Page::Cookies, "Cookies"),
-        (Page::Actual, "实际请求"),
-        (Page::Checks, counts.as_str()),
-    ] {
-        let active = viewer.page == page;
-        let size = if small { 12.4 } else { 13.4 };
-        let width = ui.width(label, size) + 5.;
-        let b = r(x - 2., y, width, 30.);
-        let hover = ui.hover(b);
-        let failed =
-            page == Page::Checks && resp.is_some_and(|v| v.checks.iter().any(|c| !c.passed));
-        let text = if active || hover {
-            ACCENT
-        } else if failed {
-            RED
-        } else {
-            MUTED
-        };
-        ui.center(b, label, size, text, active);
-        ui.hit(b.inset(-5., -2.), A::Resp(Action::Tab(page)));
-        if active {
-            let line = ui.slide("response-tab", r(b.x, y + 31., width, 2.5));
-            ui.fill(line, ACCENT, 1.25);
-        }
-        x += width + if small { 8. } else { 17. };
-    }
-    if matches!(viewer.page, Page::Headers | Page::Cookies) && resp.is_some() {
-        ui.tool(
-            r(
-                if unified { x - 6. } else { area.right() - 45. },
-                y,
-                28.,
-                28.,
-            ),
-            if viewer.revealed { "eye_off" } else { "eye" },
-            A::Resp(Action::Reveal),
-            if viewer.revealed {
-                "隐藏私密字段"
-            } else {
-                "显示私密字段"
-            },
-        );
-    }
-    ui.line(area.x, y + 34., area.w);
 }
 
 fn searchbar(ui: &mut Ui<'_, '_>, area: Rect, viewer: &Viewer) {
@@ -446,19 +379,9 @@ pub fn draw(
 ) {
     let clip = ui.clip;
     ui.clip = clip.intersect(area);
-    let example = resp.is_none() && !req.example.is_empty();
-    let unified = area.w >= 698. && !running && (resp.is_some() || example);
-    heading(
-        ui,
-        area,
-        resp,
-        example,
-        running,
-        unified,
-        viewer.page == Page::Actual,
-    );
-    if running || resp.is_none() && !example {
-        let body = r(area.x, area.y + 42., area.w, area.h - 42.);
+    let mut y = bar::draw(ui, area, viewer, resp, req, running);
+    if resp.is_none() && (running || req.example.is_empty()) {
+        let body = r(area.x, y, area.w, area.bottom() - y);
         if running {
             placeholder(ui, body, "正在等待响应…", "clock");
         } else {
@@ -467,12 +390,57 @@ pub fn draw(
         ui.clip = clip;
         return;
     }
-    tabs(ui, area, viewer, resp, req, unified);
-    let mut y = area.y
-        + if unified { 43. } else { 77. }
-        + 6. * (1. - ui.io.motion.show(crate::motion::Part::Response));
+    y += 6. * (1. - ui.io.motion.show(crate::motion::Part::Response));
+    let below = |top: f32| {
+        r(
+            area.x + 5.,
+            top,
+            area.w - 10.,
+            (area.bottom() - top - 4.).max(0.),
+        )
+    };
+    if let Some(res) = resp {
+        match viewer.page {
+            Page::Model if res.llm.is_some() => {
+                y = model::header(ui, below(y), viewer, res, running);
+                if !viewer.search && matches!(viewer.section, Section::Answer | Section::Reasoning)
+                {
+                    let body = r(
+                        area.x + 18.,
+                        y,
+                        area.w - 32.,
+                        (area.bottom() - y - 4.).max(0.),
+                    );
+                    model::draw(ui, body, viewer, res, running);
+                    ui.clip = clip;
+                    return;
+                }
+            }
+            Page::Timing if !viewer.search => {
+                timing::draw(ui, below(y), res, &mut viewer.offset, running);
+                ui.clip = clip;
+                return;
+            }
+            Page::Compare
+                if !viewer.search
+                    && let Some(base) = &viewer.baseline =>
+            {
+                viewer
+                    .comparison
+                    .draw(ui, below(y), base, res, &mut viewer.offset);
+                ui.clip = clip;
+                return;
+            }
+            _ => {}
+        }
+    }
     if viewer.document.is_none() {
-        viewer.document = Some(Document::new(viewer.page, resp, req, viewer.revealed));
+        viewer.document = Some(match (viewer.page, resp) {
+            (Page::Model, Some(res)) => Document::plain(model::source(res, viewer.section)),
+            (Page::Timing, Some(res)) => Document::plain(&timing::text(res)),
+            (Page::Compare, _) => Document::plain(viewer.comparison.text()),
+            _ => Document::new(viewer.page, resp, req, viewer.revealed),
+        });
     }
     if let Some(doc) = viewer.document.as_mut()
         && doc.search(if viewer.search { &viewer.find } else { "" })
@@ -498,7 +466,7 @@ pub fn draw(
         return;
     }
     let doc = viewer.document.as_ref().expect("initialized document");
-    let error = resp.filter(|v| !v.error.is_empty());
+    let error = resp.filter(|v| !v.error.is_empty() && viewer.page != Page::Model);
     let notice = error.map_or(doc.notice, |v| v.error.as_str());
     if !notice.is_empty() {
         let tone = if error.is_some() { RED } else { MUTED };
@@ -530,6 +498,9 @@ pub fn draw(
             placeholder(ui, body, msg, "file");
         }
     } else {
+        if running && viewer.page == Page::Model && !viewer.detached && !viewer.search {
+            viewer.offset = f32::MAX;
+        }
         paint::rows(ui, body, viewer);
     }
     ui.clip = clip;

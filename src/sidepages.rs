@@ -257,12 +257,13 @@ fn history_row(ui: &mut Ui<'_, '_>, b: Rect, idx: usize, h: &History) {
 
 const SETTING_HEIGHT: f32 = 64.;
 const GROUP_TITLE: f32 = 40.;
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 6] = [
     ("基本设置", "sliders"),
     ("环境与会话", "globe"),
     ("项目数据", "database"),
     ("外观与布局", "sun"),
     ("快捷键", "terminal"),
+    ("代理与证书", "lock"),
 ];
 
 /// The outer frame and glass material are shared with the request sidebar.
@@ -373,6 +374,8 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     let content = r(left, body.y, width, body.h);
     if page == 4 {
         shortcuts(ui, content, &mut w.settings_y);
+    } else if page == 5 {
+        crate::network::draw(ui, content, w);
     } else {
         let env = p.environments.iter().find(|e| e.id == p.active_env);
         let current = env.map_or("未选择", |e| e.name.as_str());
@@ -393,7 +396,10 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
             p.history.len()
         );
         let reports = format!("已保留 {} 份运行报告，最多保留最近 100 份", p.reports.len());
-        let variables = format!("{} 个环境，私密变量仅在本次会话可用", p.environments.len());
+        let variables = format!(
+            "{} 个环境，私密值可手动存入系统钥匙串",
+            p.environments.len()
+        );
         use Control::{Button, Current, Empty, Theme, Toggle};
         match page {
             0 => groups(

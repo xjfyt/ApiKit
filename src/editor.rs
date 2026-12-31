@@ -5,6 +5,8 @@ use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use winit::keyboard::NamedKey;
 
+mod json;
+mod syntax;
 mod view;
 use view::View;
 
@@ -46,6 +48,7 @@ pub struct Editor {
     pub preedit: String,
     reveal: bool,
     view: View,
+    json: Option<Box<json::Json>>,
 }
 
 // Newline offsets are indexed once. A one-byte halo around edits handles
@@ -109,6 +112,7 @@ impl Editor {
             preedit: String::new(),
             reveal: false,
             view: View::default(),
+            json: None,
         }
     }
 
@@ -142,6 +146,7 @@ impl Editor {
     }
 
     fn set_head(&mut self, pos: usize, extend: bool) {
+        self.expand_at(pos);
         self.selection.head = pos;
         if !extend {
             self.selection.anchor = pos;
@@ -155,6 +160,11 @@ impl Editor {
         let begin = range.start.saturating_sub(1);
         let first = self.row(begin) + 1;
         let after = self.row(range.end + 1) + 1;
+        let old_len = self.starts.len();
+        let affected = self
+            .json
+            .as_ref()
+            .map(|_| self.row(range.start)..=self.row(range.end));
         let end = range.start + replacement.len();
         self.value.replace_range(range.clone(), replacement);
         if range.len() != replacement.len() {
@@ -165,6 +175,9 @@ impl Editor {
         let halo = begin..(end + 1).min(self.value.len());
         self.starts
             .splice(first..after, breaks(self.value.as_bytes(), halo));
+        if let Some(affected) = affected {
+            self.invalidate_json(affected, old_len);
+        }
         self.view.invalidate();
         self.reveal = true;
         self.goal_column = None;
@@ -263,7 +276,11 @@ impl Editor {
     fn vertical(&mut self, delta: isize, extend: bool) {
         let head = self.selection.head;
         let from = self.row(head);
-        let to = from.saturating_add_signed(delta).min(self.starts.len() - 1);
+        let to = self.logical_row(
+            self.visual_row(from)
+                .saturating_add_signed(delta)
+                .min(self.visible_lines() - 1),
+        );
         if from == to {
             self.set_head(if delta < 0 { 0 } else { self.value.len() }, extend);
             return;
@@ -292,6 +309,9 @@ impl Editor {
     pub fn key(&mut self, key: &NamedKey, shift: bool, cmd: bool, multi: bool) {
         use NamedKey::*;
         if !self.preedit.is_empty() {
+            return;
+        }
+        if multi && self.is_json() && !cmd && self.json_key(key, shift) {
             return;
         }
         let selected = self.selection.range();

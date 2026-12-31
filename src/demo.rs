@@ -3,7 +3,7 @@
 //! Writes are previews. Repeating a test always starts with identical data.
 
 use apikit_core::{Environment, Project, Request, Row, Rule, Scenario, Vars, id};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::{
     Request as IncomingRequest, Response as OutgoingResponse,
     body::{Bytes, Incoming},
@@ -14,6 +14,11 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, runtime::Handle, sync::Semaphore, time::timeout};
+
+mod models;
+pub use models::add_model_examples;
+
+type Reply = OutgoingResponse<BoxBody<Bytes, Infallible>>;
 
 pub const DEMO_ID: &str = "apikit-demo-shop";
 pub const DEMO_ENV_ID: &str = "apikit-demo-loopback";
@@ -193,7 +198,7 @@ pub fn project(base: &str) -> Project {
             Row::new("expectedTotal", "3980"),
         ],
     };
-    Project {
+    let mut project = Project {
         id: DEMO_ID.into(),
         name: "示例商店".into(),
         folders: vec![CATALOG.into(), ORDERS.into(), PRICING.into()],
@@ -202,7 +207,9 @@ pub fn project(base: &str) -> Project {
         environments: vec![env],
         scenarios: vec![scenario],
         ..Project::default()
-    }
+    };
+    add_model_examples(&mut project);
+    project
 }
 
 // Allow the request body editor to use either JSON numbers or quoted templates.
@@ -272,20 +279,17 @@ fn route(method: &str, path: &str, query: &str, body: &Value) -> (u16, Value) {
     }
 }
 
-fn reply(status: u16, payload: Value) -> OutgoingResponse<Full<Bytes>> {
+fn reply(status: u16, payload: Value) -> Reply {
     OutgoingResponse::builder()
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
         .header("Cache-Control", "no-store")
         .header("X-ApiKit-Demo", "shop")
-        .body(Full::new(Bytes::from(payload.to_string())))
+        .body(Full::new(Bytes::from(payload.to_string())).boxed())
         .expect("static response headers")
 }
 
-async fn handle(
-    req: IncomingRequest<Incoming>,
-    host: &str,
-) -> Result<OutgoingResponse<Full<Bytes>>, Infallible> {
+async fn handle(req: IncomingRequest<Incoming>, host: &str) -> Result<Reply, Infallible> {
     let (parts, body) = req.into_parts();
     if parts.headers.get("host").and_then(|h| h.to_str().ok()) != Some(host) {
         return Ok(reply(400, json!({"error":"请使用示例服务的本机地址"})));
@@ -294,6 +298,11 @@ async fn handle(
         return Ok(reply(413, json!({"error":"示例请求过大或不完整"})));
     };
     let body = serde_json::from_slice(&data.to_bytes()).unwrap_or(Value::Null);
+    if parts.method == hyper::Method::POST
+        && let Some(protocol) = models::Protocol::for_path(parts.uri.path())
+    {
+        return Ok(protocol.serve(&body).await);
+    }
     let (status, value) = route(
         parts.method.as_str(),
         parts.uri.path(),
@@ -364,26 +373,45 @@ mod tests {
         let base = start(&Handle::current()).unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let p = project(&base);
-        for req in &p.requests {
-            let result = http::execute(req, &p.values(), CancellationToken::new()).await;
-            assert!(result.error.is_empty(), "{}: {}", req.name, result.error);
-            assert!(
-                (200..300).contains(&result.status),
-                "{}: {}",
-                req.name,
-                result.body
-            );
-            assert!(
-                result.checks.iter().all(|c| c.passed),
-                "{}: {:?}",
-                req.name,
-                result.checks
-            );
-            if !req.example.is_empty() {
-                assert_eq!(
-                    serde_json::from_str::<Value>(&req.example).unwrap(),
-                    serde_json::from_str::<Value>(&result.body).unwrap()
+        // Replay the paced streams concurrently while respecting the server's
+        // connection limit. Each task still uses its own isolated cookie jar.
+        for batch in p.requests.chunks(8) {
+            let mut jobs = tokio::task::JoinSet::new();
+            for req in batch {
+                let req = req.clone();
+                let vars = p.values();
+                jobs.spawn(async move {
+                    let result = http::execute(&req, &vars, CancellationToken::new()).await;
+                    (req, result)
+                });
+            }
+            for (req, result) in jobs.join_all().await {
+                assert!(result.error.is_empty(), "{}: {}", req.name, result.error);
+                assert!(
+                    (200..300).contains(&result.status),
+                    "{}: {}",
+                    req.name,
+                    result.body
                 );
+                assert!(
+                    result.checks.iter().all(|c| c.passed),
+                    "{}: {:?}",
+                    req.name,
+                    result.checks
+                );
+                if !req.example.is_empty() {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&req.example).unwrap(),
+                        serde_json::from_str::<Value>(&result.body).unwrap()
+                    );
+                }
+                if req.url.starts_with("{{baseUrl}}/v1/") {
+                    let output = result.llm.unwrap();
+                    assert!(output.complete && output.error.is_empty(), "{}", req.name);
+                    assert_eq!(output.streaming, output.first_token_ms.is_some());
+                } else {
+                    assert!(result.llm.is_none());
+                }
             }
         }
     }

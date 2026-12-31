@@ -5,6 +5,8 @@ use folio_render::{Color, Faux, FontKind, Frame, Rect};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod json;
+
 const INK: Color = Color::hex(0x17243c);
 const ACCENT: Color = Color::hex(0x7356e5);
 const SELECTION: Color = Color::hex(0xddd7ff);
@@ -166,12 +168,27 @@ impl View {
 }
 
 impl Editor {
+    pub fn gutter_hit(&self, x: f32) -> bool {
+        self.is_json() && x < self.view.spec.rect.x
+    }
+
     pub fn click(&mut self, x: f32, y: f32, shift: bool) {
         if self.view.lines.is_empty() {
             self.view.pending = Some((x, y, shift));
         } else {
             let mut byte = self.view.hit(x, y);
             let rect = self.view.spec.rect;
+            if !shift && self.is_json() {
+                if y >= rect.bottom()
+                    && let Some((pos, _)) = self.syntax().error()
+                {
+                    self.set_head(snap_right(&self.value, pos), false);
+                    return;
+                }
+                if self.gutter_hit(x) && self.toggle_fold(self.row(byte)) {
+                    return;
+                }
+            }
             // Extend beyond the visible region during a drag. The next redraw
             // scrolls the new insertion point into view without moving the anchor.
             if shift {
@@ -223,7 +240,7 @@ impl Editor {
         view.invalidate();
         let selected = self.selection.range();
         for i in first..=last {
-            let range = self.line(i);
+            let range = self.line(self.logical_row(i));
             let row = Row::shape(
                 f,
                 &s,
@@ -251,6 +268,13 @@ impl Editor {
         if rect.w <= 0. || rect.h <= 0. {
             return (rect.x, rect.y);
         }
+        let outer = rect;
+        let json = self.is_json() && !masked && multi;
+        let rect = if json {
+            self.json_content_rect(outer)
+        } else {
+            outer
+        };
         let mut spec = Spec {
             rect,
             size,
@@ -266,8 +290,10 @@ impl Editor {
         } else {
             self.selection.head
         };
-        let caret_line = self.row(pos);
-        let total = self.starts.len() as f32 * line_height;
+        let caret_row = self.row(pos);
+        let caret_line = self.visual_row(caret_row);
+        let count = self.visible_lines();
+        let total = count as f32 * line_height;
         let view = &mut self.view;
         let reveal = self.reveal
             || (view.spec.rect.w == 0. && view.pending.is_none())
@@ -277,7 +303,7 @@ impl Editor {
         if reveal {
             let top = caret_line as f32 * line_height;
             view.y = view.y.min(top).max(top + line_height - rect.h);
-            let column = pos - self.starts[caret_line];
+            let column = pos - self.starts[caret_row];
             if (spec.skip > 0 && column < spec.skip + spec.limit() / 4)
                 || column > spec.skip + spec.limit() * 3 / 4
             {
@@ -288,12 +314,12 @@ impl Editor {
         view.y = view.y.clamp(0., (total - rect.h).max(0.));
         let first = (view.y / line_height).floor() as usize;
         let last = ((view.y + rect.h) / line_height).ceil() as usize;
-        let first = first.min(self.starts.len() - 1);
-        let last = last.saturating_sub(1).clamp(first, self.starts.len() - 1);
+        let first = first.min(count - 1);
+        let last = last.saturating_sub(1).clamp(first, count - 1);
         self.layout(f, spec, first, last);
         if let Some((x, y, shift)) = self.view.pending.take() {
             self.click(x, y, shift);
-            return self.draw(f, rect, size, multi, masked, caret_visible);
+            return self.draw(f, outer, size, multi, masked, caret_visible);
         }
         let view = &mut self.view;
         if !reveal {
@@ -338,18 +364,19 @@ impl Editor {
             .fold(caret_x, f32::max);
         view.x = view.x.clamp(0., (max_width - rect.w + 2.).max(0.));
         self.reveal = false;
+        let view = &self.view;
+        if json {
+            self.json_gutter(f, outer);
+        }
         let left = rect.x - view.x;
         let caret_height = (size * 1.23).min(line_height).min(rect.h);
         let inset = (line_height - caret_height) * 0.5;
         for line in &view.lines {
             let y = rect.y + line.index as f32 * line_height - view.y;
             if !composing && !selected.is_empty() {
-                let start = self.starts[line.index];
-                let next = self
-                    .starts
-                    .get(line.index + 1)
-                    .copied()
-                    .unwrap_or(usize::MAX);
+                let row = self.logical_row(line.index);
+                let start = self.starts[row];
+                let next = self.starts.get(row + 1).copied().unwrap_or(usize::MAX);
                 if selected.start < next && selected.end > start {
                     let x = left + line.position(selected.start);
                     let mut x2 = left + line.position(selected.end);
@@ -366,15 +393,19 @@ impl Editor {
                     }
                 }
             }
-            f.text(
-                spec.font(),
-                size,
-                left,
-                y + line_height * 0.5 + size * 0.348,
-                &line.text,
-                crate::theme::paint(INK),
-                rect,
-            );
+            if json && !composing {
+                self.json_line(f, line, left, y);
+            } else {
+                f.text(
+                    spec.font(),
+                    size,
+                    left,
+                    y + line_height * 0.5 + size * 0.348,
+                    &line.text,
+                    crate::theme::paint(INK),
+                    rect,
+                );
+            }
             if let Some((a, b)) = line.composition {
                 f.rect_clipped(
                     Rect::new(left + a, y + line_height - inset - 1., b - a, 1.),

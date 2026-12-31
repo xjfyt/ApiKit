@@ -211,6 +211,9 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         u.fill(b, INK.alpha(0.92), 8.);
         u.center(b, &s, 12., WHITE, false);
     }
+    if !io.fields.contains(&F::Req(request::Field::Body)) {
+        io.json_preview = None;
+    }
 }
 fn top(u: &mut Ui, w: &Work, width: f32) {
     u.hit(r(0., 0., width, TITLE_HEIGHT), A::Drag);
@@ -345,6 +348,32 @@ fn rail(u: &mut Ui, w: &Work, area: Rect) {
         u.hit(slot, A::Nav(i));
     }
 }
+// Preserve the order of named folders, imported implicit folders, and
+// original request indices without scanning the entire project per folder.
+fn request_groups<'a>(
+    project: &'a apikit_core::Project,
+    query: &str,
+) -> indexmap::IndexMap<&'a str, Vec<usize>> {
+    let mut groups = indexmap::IndexMap::<&str, Vec<usize>>::with_capacity(project.folders.len());
+    for name in &project.folders {
+        groups.entry(name).or_default();
+    }
+    for (i, req) in project.requests.iter().enumerate() {
+        let group = groups.entry(&req.folder).or_default();
+        if query.is_empty()
+            || [&req.name, &req.url, &req.method]
+                .iter()
+                .any(|s| s.to_lowercase().contains(query))
+        {
+            group.push(i);
+        }
+    }
+    if groups.is_empty() {
+        groups.insert("", Vec::new());
+    }
+    groups
+}
+
 fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
     u.glass(b, 20.);
     let auto = w.nav == 1;
@@ -483,28 +512,7 @@ fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
         }
     } else {
         let p = w.p();
-        let mut groups: Vec<&str> = p.folders.iter().map(String::as_str).collect();
-        for req in &p.requests {
-            if !groups.contains(&req.folder.as_str()) {
-                groups.push(&req.folder)
-            }
-        }
-        if groups.is_empty() {
-            groups.push("")
-        }
-        for group in groups {
-            let items: Vec<_> = p
-                .requests
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    t.folder == group
-                        && (q.is_empty()
-                            || t.name.to_lowercase().contains(&q)
-                            || t.url.to_lowercase().contains(&q)
-                            || t.method.to_lowercase().contains(&q))
-                })
-                .collect();
+        for (group, items) in request_groups(p, &q) {
             if !q.is_empty() && items.is_empty() {
                 continue;
             }
@@ -525,7 +533,8 @@ fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
             if !open {
                 continue;
             }
-            for (i, req) in items {
+            for i in items {
+                let req = &p.requests[i];
                 let row = r(area.x + 2., y, area.w - 4., 33.);
                 if row.bottom() >= area.y && y < area.bottom() {
                     let on = req.id == w.tab().request.id;
@@ -920,6 +929,11 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         // even if the normal response pane has been dragged nearly shut.
         let min_response = if t.draft.is_some() {
             230.
+        } else if matches!(
+            t.view.page,
+            response::Page::Model | response::Page::Timing | response::Page::Compare
+        ) {
+            244.
         } else if t.view.page == response::Page::Actual && t.sent.is_some() {
             if t.view.search || t.view.details {
                 342.
@@ -1019,16 +1033,19 @@ fn footer(u: &mut Ui, w: &Work, b: Rect) {
             A::Select(vec![("清空当前环境 Cookie".into(), A::ClearJar)]),
             105.,
         ),
-        ("globe", "直连".into(), A::Page(7), 68.),
+        (
+            "globe",
+            w.network.label().into(),
+            A::Network(crate::network::Action::Open),
+            88.,
+        ),
     ] {
         idx -= width;
         let area = r(idx, b.y + 3., width, 27.);
-        if icon != "globe" {
-            if u.hover(area) {
-                u.fill(area, PALE, 9.)
-            }
-            u.hit(area, act)
+        if u.hover(area) {
+            u.fill(area, PALE, 9.)
         }
+        u.hit(area, act);
         u.icon(r(idx + 8., b.y + 9., 15., 15.), icon, SOFT);
         u.text(
             r(idx + 29., b.y, width - 30., b.h),
@@ -1087,4 +1104,31 @@ fn popup(u: &mut Ui, p: &mut Popup) {
     }
     u.scrollbar(u.clip, total, p.offset);
     u.clip = bounds;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_groups;
+    use apikit_core::{Project, Request};
+    #[test]
+    fn search_keeps_the_original_index_and_implicit_folders_in_first_seen_order() {
+        let p = Project {
+            folders: vec!["库存".into(), "订单".into(), "空".into()],
+            requests: (0..5000)
+                .map(|i| Request {
+                    folder: ["订单", "新增 B", "库存", "新增 A"][i % 4].into(),
+                    name: format!("SKU-{i:04}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let groups = request_groups(&p, "");
+        assert_eq!(
+            groups.keys().copied().collect::<Vec<_>>(),
+            ["库存", "订单", "空", "新增 B", "新增 A"]
+        );
+        assert_eq!(groups["订单"].len(), 1250);
+        assert_eq!(request_groups(&p, "sku-4999")["新增 A"], [4999]);
+    }
 }

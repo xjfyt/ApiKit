@@ -8,6 +8,7 @@ mod environment;
 mod icons;
 mod motion;
 mod native;
+mod network;
 mod snippets;
 mod theme;
 use motion::Part;
@@ -73,6 +74,7 @@ struct App {
     io: Interact,
     modifiers: ModifiersState,
     hovered: Instant,
+    next_request_tick: Option<Instant>,
     drag: Option<A>,
     failure: Option<String>,
     due: Option<Instant>,
@@ -91,6 +93,7 @@ impl App {
             },
             modifiers: Default::default(),
             hovered: Instant::now(),
+            next_request_tick: None,
             drag: None,
             failure: None,
             due: None,
@@ -125,6 +128,7 @@ impl App {
                     .click
                     .as_ref()
                     .is_some_and(|(t, k)| k == &field && t.elapsed() < Duration::from_millis(370))
+                    && !v.editor.gutter_hit(self.io.cursor.0)
                 {
                     v.editor.select_all();
                     self.click = None;
@@ -159,7 +163,9 @@ impl App {
             | A::Req(request::Action::BodyKind(_) | request::Action::AuthKind(_)) => {
                 self.io.motion.start(Part::Request)
             }
-            A::Resp(response::Action::Tab(_) | response::Action::Details)
+            A::Resp(
+                response::Action::Tab(_) | response::Action::Details | response::Action::Section(_),
+            )
             | A::CodeDraft
             | A::CloseDraft
             | A::CodeSent
@@ -292,7 +298,9 @@ impl App {
         if self.work.popup.is_some() {
             return;
         }
-        if key == Key::Named(NamedKey::Tab) {
+        if key == Key::Named(NamedKey::Tab)
+            && (cmd || self.io.focus.as_ref().is_none_or(|f| !f.editor.is_json()))
+        {
             let fields = &self.io.fields;
             if !fields.is_empty() {
                 let selected = self
@@ -400,7 +408,9 @@ impl App {
                 }
                 "f" if self.work.nav == 0 => {
                     self.work.t().draft = None;
-                    self.work.t().view.search = true;
+                    if !self.work.tab().view.search {
+                        self.act(A::Resp(response::Action::Search));
+                    }
                     self.io.pending = Some((F::Find, None))
                 }
                 "," => self.act(A::Nav(3)),
@@ -413,13 +423,13 @@ impl App {
                 && n != NamedKey::Space
             {
                 f.editor.key(&n, shift, cmd, f.multi);
-                if matches!(n, NamedKey::Backspace | NamedKey::Delete)
+                if matches!(n, NamedKey::Backspace | NamedKey::Delete | NamedKey::Tab)
                     || n == NamedKey::Enter && f.multi
                 {
                     self.sync()
                 }
             } else if !cmd && let Some(t) = text.filter(|s| !s.chars().any(char::is_control)) {
-                f.editor.insert(t);
+                f.editor.type_text(t);
                 self.sync()
             }
         }
@@ -537,9 +547,7 @@ impl App {
                 {
                     return;
                 }
-                let v = &mut t.view;
-                v.offset += dy;
-                v.horizontal += dx
+                t.view.scroll(dx, dy)
             }
             None if w.nav == 1 => w.auto.offset += dy,
             None => w.settings_y += dy,
@@ -602,7 +610,9 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
         let part = match &event {
             Event::Response(_, uid, _, _, _)
-                if *uid == self.work.tab().uid && self.work.nav == 0 =>
+                if *uid == self.work.tab().uid
+                    && self.work.nav == 0
+                    && self.work.tab().response.is_none() =>
             {
                 Some(Part::Response)
             }
@@ -725,6 +735,19 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let mut next = Vec::new();
+        if self.work.nav == 0
+            && self.work.tab().running.is_some()
+            && self.work.tab().response.is_none()
+        {
+            let at = self.next_request_tick.get_or_insert(now);
+            if *at <= now {
+                *at = now + Duration::from_millis(100);
+                self.redraw();
+            }
+            next.extend(self.next_request_tick);
+        } else {
+            self.next_request_tick = None;
+        }
         if let Some(at) = self.io.motion.next {
             if now >= at {
                 self.io.motion.next = None;

@@ -9,13 +9,14 @@ use apikit_core::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
 
 pub enum Event {
+    Progress(String, String, Arc<Mutex<Option<Response>>>),
     Response(String, String, String, Box<(Request, Vars)>, Box<Response>),
     Report(String, Report),
 }
@@ -89,6 +90,7 @@ struct Session {
     glass: bool,
     theme: theme::Mode,
     motion: Option<bool>,
+    network: apikit_core::network::Config,
     hidden: bool,
     tabs: HashMap<String, (usize, Vec<SavedTab>)>,
 }
@@ -149,6 +151,7 @@ pub struct Work {
     pub extra: String,
     pub import: Option<Project>,
     pub env: environment::State,
+    pub network: crate::network::State,
     pub temp: Project,
     pub toast: Option<(String, Instant)>,
     pub banner: String,
@@ -243,6 +246,7 @@ impl Work {
             rt,
             proxy,
             base,
+            network: crate::network::State::new(session.network.clone(), preview),
             session,
             scene_dirty: false,
             tree_area: Rect::default(),
@@ -264,6 +268,7 @@ impl Work {
                         .any(|r| r.key == "baseUrl" && r.value == w.base)
             })
         {
+            demo::add_model_examples(p);
             // Keep the loopback port discoverable to a separate MCP process.
             store::save(p)?;
         }
@@ -322,6 +327,7 @@ impl Work {
         self.session.glass = self.glass;
         self.session.theme = self.theme;
         self.session.motion = Some(self.motion);
+        self.session.network = self.network.saved().clone();
         let items = self
             .tabs
             .iter()
@@ -463,6 +469,7 @@ impl Work {
                 }
             }
             F::Env(k) => environment::change(k, s, &mut self.env, &mut self.temp),
+            F::Network(k) => self.network.change(*k, s),
             F::Auto(k) => {
                 automation::change(k, s, &mut self.auto, &mut self.projects[self.project]);
                 self.scene_dirty = true;
@@ -470,9 +477,10 @@ impl Work {
         }
     }
     pub fn send(&mut self) -> Result<(), String> {
-        if let Some((_, cancel)) = self.t().running.take() {
+        if let Some((_, cancel)) = &self.tab().running {
             cancel.cancel();
-            self.notice("已取消请求");
+            // Keep the ticket alive so the transport can return partial body,
+            // timings and a final cancelled status to the same tab.
             return Ok(());
         }
         let req = self.tab().request.clone();
@@ -489,9 +497,27 @@ impl Work {
         let Some(proxy) = self.proxy.clone() else {
             return Err("当前未连接桌面窗口".into());
         };
-        self.t().running = Some((ticket.clone(), cancel.clone()));
+        let tab = self.t();
+        tab.view
+            .begin(tab.response.take().as_ref(), tab.draft.is_some());
+        tab.running = Some((ticket.clone(), cancel.clone()));
         self.rt.spawn(async move {
-            let response = http::execute_step(&req, &vars, cancel, jar).await;
+            // A stalled window must not queue an unbounded series of growing
+            // response snapshots. A single wake always consumes the newest one.
+            let slot = Arc::new(Mutex::new(None));
+            let response = http::execute_live(&req, &vars, cancel, jar, |partial| {
+                let Ok(mut pending) = slot.lock() else { return };
+                let wake = pending.replace(partial).is_none();
+                drop(pending);
+                if wake {
+                    let _ = proxy.send_event(Event::Progress(
+                        uid.clone(),
+                        ticket.clone(),
+                        slot.clone(),
+                    ));
+                }
+            })
+            .await;
             let _ = proxy.send_event(Event::Response(
                 pid,
                 uid,
@@ -504,6 +530,18 @@ impl Work {
     }
     pub fn event(&mut self, event: Event) -> Result<(), String> {
         match event {
+            Event::Progress(uid, ticket, slot) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| {
+                    t.uid == uid
+                        && t.running
+                            .as_ref()
+                            .is_some_and(|v| v.0 == ticket && !v.1.is_cancelled())
+                }) && let Some(partial) = slot.lock().ok().and_then(|mut frame| frame.take())
+                {
+                    t.view.receive(&partial, false);
+                    t.response = Some(partial);
+                }
+            }
             Event::Response(pid, uid, ticket, req, resp) => {
                 if pid != self.p().id {
                     return Ok(());
@@ -521,14 +559,11 @@ impl Work {
                 if let Some(old) = t.draft.as_ref().or(t.sent.as_ref()) {
                     snapshot.inherit_preferences(old);
                 }
-                let keep_code = t.draft.take().is_some() || t.view.page == response::Page::Actual;
+                t.draft = None;
                 t.sent = Some(snapshot);
                 t.running = None;
+                t.view.receive(&resp, true);
                 t.response = Some(*resp);
-                t.view = Default::default();
-                if keep_code {
-                    t.view.page = response::Page::Actual;
-                }
                 let history = &mut self.projects[self.project].history;
                 history.insert(0, h);
                 history.truncate(1000);
@@ -595,7 +630,7 @@ impl Work {
         let private = store::save_with_feedback(&mut self.projects[self.project])?;
         self.t().dirty = false;
         self.notice(if private {
-            "已保存 · 私密值仅本次会话可用"
+            "已保存 · 私密值未写入项目"
         } else {
             "已保存到本地"
         });
@@ -688,7 +723,8 @@ impl Work {
                 p.environments = self.temp.environments.clone();
                 p.active_env = self.temp.active_env.clone();
                 self.save_project()?;
-                self.notice("已更新环境 · 私密值仅本次会话可用");
+                let message = self.env.commit(&self.temp);
+                self.notice(message);
             }
             Modal::Close(i) => self.close(i),
             Modal::Delete => {
@@ -757,6 +793,7 @@ impl Work {
         self.extra.clear();
         self.import = None;
         self.temp = Default::default();
+        self.env = Default::default();
         self.banner.clear();
     }
     fn save_as(&mut self) {
@@ -885,7 +922,11 @@ impl Work {
                 automation::apply(a, &mut self.auto, &mut self.projects[self.project])?;
                 self.scene_dirty |= modified;
             }
-            A::Env(a) => environment::apply(a, &mut self.env, &mut self.temp)?,
+            A::Env(a) => {
+                self.banner.clear();
+                environment::apply(a, &mut self.env, &mut self.temp)?;
+            }
+            A::Network(a) => crate::network::apply(self, a)?,
             A::Run => {
                 if let Some(token) = &self.running {
                     token.cancel();
@@ -967,6 +1008,7 @@ impl Work {
             A::Environments => {
                 self.env = Default::default();
                 self.temp = Project {
+                    id: self.p().id.clone(),
                     active_env: self.p().active_env.clone(),
                     environments: self.p().environments.clone(),
                     ..Default::default()
@@ -1039,6 +1081,9 @@ impl Work {
             }
             A::CodeSent => {
                 let t = self.t();
+                if t.running.is_some() {
+                    return Err("请等待当前请求完成".into());
+                }
                 let code = t.sent.as_mut().ok_or("请先发送请求")?;
                 code.ensure_generated();
                 t.draft = None;

@@ -71,7 +71,7 @@ impl Field {
     }
 }
 
-fn path_segment(key: &str) -> String {
+pub(super) fn path_segment(key: &str) -> String {
     if key.is_empty() || !key.chars().all(|c| c == '_' || c.is_alphanumeric()) {
         format!("[{}]", Value::String(key.to_owned()))
     } else {
@@ -160,7 +160,7 @@ fn index_json(
     }
 }
 
-fn is_binary(response: &Response) -> bool {
+pub(super) fn is_binary(response: &Response) -> bool {
     response.headers.iter().any(|h| {
         if !h.key.eq_ignore_ascii_case("Content-Type") {
             return false;
@@ -204,9 +204,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl Document {
+    pub(super) fn plain(text: &str) -> Self {
+        let mut doc = Self {
+            text: text[..text.floor_char_boundary(PREVIEW.min(text.len()))].to_string(),
+            notice: if text.len() > PREVIEW {
+                "部分预览 · 复制可获取完整内容"
+            } else {
+                ""
+            },
+            ..Default::default()
+        };
+        doc.index();
+        doc
+    }
     pub fn new(page: Page, response: Option<&Response>, req: &Request, reveal: bool) -> Self {
         let mut doc = Self::default();
         match page {
+            Page::Model | Page::Compare | Page::Timing => {}
             Page::Pretty | Page::Raw => {
                 if let Some(res) = response.filter(|v| !v.bytes.is_empty() && is_binary(v)) {
                     doc.text = hex(&res.bytes);

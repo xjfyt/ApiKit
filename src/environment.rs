@@ -4,6 +4,9 @@ use crate::ui::*;
 use apikit_core::{Environment, Project, Row, id, store};
 use std::collections::HashSet;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod keychain;
+
 const PAGE: usize = 7;
 const ROW_H: f32 = 39.0;
 
@@ -13,6 +16,23 @@ pub struct State {
     first: usize,
     seen: Option<usize>,
     removing: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    vault: keychain::Draft,
+}
+
+impl State {
+    /// The caller has already saved the filtered project. A system credential
+    /// error must not be presented as a failed (and retryable) project save.
+    pub fn commit(&mut self, _project: &Project) -> String {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(result) = self.vault.commit(_project) {
+            return match result {
+                Ok(summary) => summary,
+                Err(error) => format!("已更新环境，{error}"),
+            };
+        }
+        "已更新环境".into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +45,8 @@ pub enum Action {
     RemoveVar(usize),
     Enable(usize),
     Private(usize),
+    #[cfg(any(windows, target_os = "macos"))]
+    Keychain(keychain::Action),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +92,13 @@ pub fn validate(p: &Project) -> Result<(), String> {
 pub fn apply(action: Action, state: &mut State, p: &mut Project) -> Result<(), String> {
     let current = active(p);
     let confirm = std::mem::take(&mut state.removing);
+    #[cfg(any(windows, target_os = "macos"))]
+    if !matches!(action, Action::Keychain(_)) {
+        state.vault = Default::default();
+    }
     match action {
+        #[cfg(any(windows, target_os = "macos"))]
+        Action::Keychain(a) => return state.vault.apply(a, p),
         Action::Page(next) => {
             if next && state.first + PAGE < p.environments.len() {
                 state.first += PAGE;
@@ -131,8 +159,11 @@ pub fn apply(action: Action, state: &mut State, p: &mut Project) -> Result<(), S
                 }
                 Action::Private(i) => {
                     let row = rows.get_mut(i).ok_or("变量已变更")?;
-                    if store::sensitive(row.key.trim()) || row.value == store::PRIVATE {
-                        return Err("敏感变量会自动隐藏，仅在当前会话中使用".into());
+                    if store::sensitive(row.key.trim()) {
+                        return Err("敏感变量会自动隐藏".into());
+                    }
+                    if masked(row) && !row.value.is_empty() {
+                        return Err("请先清空变量值，再取消私密标记".into());
                     }
                     row.secret = !row.secret;
                 }
@@ -149,6 +180,10 @@ pub fn apply(action: Action, state: &mut State, p: &mut Project) -> Result<(), S
 
 pub fn change(field: &Field, value: String, state: &mut State, p: &mut Project) {
     state.removing = false;
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        state.vault = Default::default();
+    }
     let Some(i) = active(p) else { return };
     let env = &mut p.environments[i];
     match *field {
@@ -228,14 +263,20 @@ pub fn draw(ui: &mut Ui<'_, '_>, area: Rect, state: &mut State, p: &Project) {
         ui.fill(confirm, ACCENT.alpha(0.38), 18.);
         ui.center(confirm, "完成", 14., WHITE, true);
     } else {
-        ui.icon(r(x + 20., bottom + 24., 17., 17.), "lock", MUTED);
-        ui.text(
-            hint,
-            "在请求中使用 {{变量名}}，私密值仅在当前会话中可用。",
-            12.5,
-            MUTED,
-            false,
-        );
+        let (notice, color) = if state.removing && cfg!(any(windows, target_os = "macos")) {
+            ("删除环境会保留钥匙串记录。如需移除，请先忘记并完成。", RED)
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            let tip = state.vault.hint();
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let tip = None;
+            tip.unwrap_or((
+                "在请求中使用 {{变量名}}，私密值默认仅在当前会话中可用。",
+                MUTED,
+            ))
+        };
+        ui.icon(r(x + 20., bottom + 24., 17., 17.), "lock", color);
+        ui.text(hint, notice, 12.5, color, false);
         ui.button(confirm, "完成", "", true, A::Confirm);
     }
     ui.button(
@@ -368,7 +409,14 @@ fn variables(ui: &mut Ui<'_, '_>, area: Rect, state: &mut State, env_i: usize, e
         A::Env(Action::AddVar),
     );
 
-    let table = r(x, y + 78., w, area.h - 78.);
+    #[cfg(any(windows, target_os = "macos"))]
+    state.vault.draw(ui, r(x, area.bottom() - 34., w, 34.));
+    let reserved = if cfg!(any(windows, target_os = "macos")) {
+        44.
+    } else {
+        0.
+    };
+    let table = r(x, y + 78., w, area.h - 78. - reserved);
     let body = r(x + 1., table.y + 32., w - 2., table.h - 33.);
     let key_x = x + 46.;
     let value_x = x + 207.;
@@ -436,7 +484,7 @@ fn variables(ui: &mut Ui<'_, '_>, area: Rect, state: &mut State, env_i: usize, e
             ui.fill(toggle, PALE, 8.);
         }
         let (glyph, tip) = if private {
-            ("eye_off", "私密值，仅当前会话可用")
+            ("eye_off", "私密值不会明文保存在项目中")
         } else {
             ("eye", "标记为私密值")
         };

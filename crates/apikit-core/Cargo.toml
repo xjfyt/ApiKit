@@ -8,7 +8,8 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = {version="1",features=["preserve_order"]}
-reqwest = { version = "0.12", default-features=false, features=["rustls-tls-native-roots","stream","multipart","gzip","brotli","deflate","json"] }
+tower = "0.5"
+reqwest = { version = "0.12", default-features=false, features=["rustls-tls-native-roots","system-proxy","stream","multipart","gzip","brotli","deflate","json"] }
 tokio = { version="1", features=["rt-multi-thread","net","io-util","io-std","macros","sync","time","fs"] }
 tokio-util = {version="0.7",features=["rt","io"]}
 url = "2"

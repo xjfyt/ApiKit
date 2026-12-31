@@ -146,3 +146,47 @@ fn offscreen_visible_field_exposes_an_assertion_action() {
     assert_eq!(rule.expected, "42");
     assert_eq!(rule.op, "eq");
 }
+
+#[test]
+fn stream_repaint_preserves_source_search_and_never_reuses_a_different_transcript() {
+    let mut v = Viewer::default();
+    let mut req = Request::new();
+    let mut r = response("data: delta");
+    r.llm = Some(apikit_core::llm::Output {
+        streaming: true,
+        protocol: "Responses".into(),
+        text: "**你好**".into(),
+        ..Default::default()
+    });
+    v.begin(None, false);
+    v.receive(&r, false);
+    assert_eq!(v.page, Page::Model);
+    v.scroll(0., -1.);
+    assert!(v.detached);
+    apply(Action::Section(Section::Source), &mut v, Some(&r), &mut req).unwrap();
+    apply(Action::Search, &mut v, Some(&r), &mut req).unwrap();
+    v.find = "世界".into();
+    r.llm.as_mut().unwrap().text.push_str("，世界");
+    v.receive(&r, true);
+    assert!(v.search);
+    assert_eq!(model::source(&r, v.section), "**你好**，世界");
+    v.begin(Some(&r), false);
+    assert!(!v.search);
+    v.receive(&response("ordinary"), true);
+    assert_eq!(v.page, Page::Pretty);
+}
+
+#[test]
+fn tool_only_results_do_not_land_on_an_empty_answer() {
+    let mut v = Viewer::default();
+    let mut r = response("{}");
+    r.llm = Some(apikit_core::llm::Output {
+        tools: "weather({})".into(),
+        complete: true,
+        ..Default::default()
+    });
+    v.begin(None, false);
+    v.receive(&r, true);
+    assert_eq!(v.section, Section::Tools);
+    assert_eq!(model::source(&r, v.section), "weather({})");
+}

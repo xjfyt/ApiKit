@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::Editor;
 
 const KINDS: [(&str, &str, f32); 7] = [
     ("none", "none", 53.),
@@ -185,8 +186,72 @@ pub(super) fn height(req: &Request, w: f32, h: f32) -> f32 {
     }
 }
 
+// Keep the gutter and token positions identical on both sides of a click.
+// The passive first-page preview only reads a bounded prefix. Focus always
+// creates an editor from the complete body, regardless of the preview limit.
+fn json_editor(ui: &mut Ui<'_, '_>, area: Rect, value: &str) {
+    let field = F::Req(Field::Body);
+    ui.hit(area, A::Focus(field.clone()));
+    ui.io.fields.push(field.clone());
+    if ui.io.pending.as_ref().is_some_and(|(key, _)| key == &field) {
+        ui.io.json_preview = None;
+        let mut editor = Editor::json(value.to_owned(), false, false);
+        if let Some((_, Some((x, y)))) = ui.io.pending.take() {
+            editor.click(x, y, false);
+        }
+        ui.io.focus = Some(Focus {
+            field: field.clone(),
+            editor,
+            multi: true,
+            secret: false,
+            caret: (area.x, area.y),
+        });
+    }
+    let focused = ui.io.focus.as_ref().is_some_and(|v| v.field == field);
+    ui.fill(
+        area,
+        if focused {
+            WHITE.alpha(0.66)
+        } else {
+            PAPER.alpha(0.7)
+        },
+        8.,
+    );
+    let border = if focused {
+        ACCENT.alpha(0.57)
+    } else if ui.hover(area) {
+        ACCENT.alpha(0.35)
+    } else {
+        LINE
+    };
+    ui.border(area, border, 8.);
+    let inner = area.inset(8., 7.);
+    ui.f.within(ui.clip, |f| {
+        if let Some(focus) = ui.io.focus.as_mut().filter(|v| v.field == field) {
+            focus.caret = focus.editor.draw(f, inner, 13., true, false, ui.io.active);
+        } else {
+            let n = value.floor_char_boundary(value.len().min(16 * 1024));
+            let preview =
+                Editor::json_preview(&mut ui.io.json_preview, &value[..n], n < value.len());
+            preview.draw(f, inner, 13., true, false, false);
+        }
+    });
+    if value.is_empty() && (!focused || ui.io.focus.as_ref().unwrap().editor.preedit.is_empty()) {
+        ui.mono(
+            r(inner.x + 46., inner.y, inner.w - 46., 20.),
+            r#"{ "name": "{{name}}" }"#,
+            13.,
+            SOFT,
+            false,
+        );
+    }
+}
+
 pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
     let active = req.body_kind.as_str();
+    if active != "json" {
+        ui.io.json_preview = None;
+    }
     let controls = toolbar(area.w, active, |mut rect, kind, label| {
         rect.x += area.x;
         rect.y += area.y;
@@ -267,6 +332,8 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
                     false,
                 );
                 ui.hit(btn, A::Req(Action::Format));
+                json_editor(ui, inner, &req.body);
+                return;
             }
             edit_box(
                 ui,
@@ -274,7 +341,6 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
                 Field::Body,
                 &req.body,
                 match active {
-                    "json" => r#"{ "name": "{{name}}" }"#,
                     "xml" => "<item>{{name}}</item>",
                     _ => "输入请求正文",
                 },
@@ -288,6 +354,42 @@ pub(super) fn draw(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_keyboard_edits_flow_to_the_draft_and_tab_stays_inside_body() {
+        use crate::{App, Key, ModifiersState, NamedKey, Renderer, Work};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut app = App::new(Work::new(runtime.handle().clone(), None, true).unwrap());
+        app.work.t().request.body_kind = "json".into();
+        app.work.t().request.body.clear();
+        app.act(A::Page(1));
+        let mut surface = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+        surface.draw(|f| crate::view::paint(f, &mut app.io, &mut app.work));
+        let field = F::Req(Field::Body);
+        let area = app.io.hits.rect_of(&A::Focus(field.clone())).unwrap();
+        assert!(app.io.json_preview.is_some());
+        app.io.cursor = (area.x + 72., area.y + 15.);
+        app.act(A::Focus(field.clone()));
+        surface.draw(|f| crate::view::paint(f, &mut app.io, &mut app.work));
+        assert!(app.io.json_preview.is_none());
+        app.key(Key::Character("{".into()), Some("{"), false);
+        app.key(Key::Named(NamedKey::Enter), None, false);
+        app.key(Key::Named(NamedKey::Tab), None, false);
+        assert_eq!(app.work.tab().request.body, "{\n    \n}");
+        assert!(app.io.pending.is_none());
+        app.modifiers = ModifiersState::SHIFT;
+        app.key(Key::Named(NamedKey::Tab), None, false);
+        assert_eq!(app.work.tab().request.body, "{\n  \n}");
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SUPER;
+        app.key(Key::Character("z".into()), None, false);
+        assert_eq!(app.work.tab().request.body, "{\n    \n}");
+        app.act(A::Page(0));
+        surface.draw(|f| crate::view::paint(f, &mut app.io, &mut app.work));
+        assert!(app.io.json_preview.is_none());
+    }
+
     #[test]
     fn formatting_is_lexically_lossless() {
         let mut req = Request::new();

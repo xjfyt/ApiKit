@@ -68,7 +68,22 @@ record!(Check {
     actual: String,
     expected: String
 });
-record!(Response{status:u16,elapsed_ms:u64,head_ms:u64,size:usize,headers:Vec<Row>,body:String,bytes:Vec<u8>,truncated:bool,actual:String,final_url:String,checks:Vec<Check>,error:String});
+record!(Response{
+    status: u16,
+    elapsed_ms: u64,
+    head_ms: u64,
+    timing: http::Timing,
+    llm: Option<llm::Output>,
+    size: usize,
+    headers: Vec<Row>,
+    body: String,
+    bytes: Vec<u8>,
+    truncated: bool,
+    actual: String,
+    final_url: String,
+    checks: Vec<Check>,
+    error: String
+});
 record!(Scenario{id:String,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool});
 record!(StepResult{row:usize,step:usize,name:String,request_id:String,state:String,status:u16,elapsed_ms:u64,checks:Vec<Check>,error:String});
 record!(Report{id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
@@ -104,6 +119,8 @@ pub mod codegen;
 pub mod curl;
 pub mod http;
 pub mod import;
+pub mod llm;
 pub mod mcp;
+pub mod network;
 pub mod runner;
 pub mod store;

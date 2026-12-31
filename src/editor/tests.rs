@@ -168,3 +168,162 @@ fn masked_fields_paint_only_bullets_including_preedit() {
     };
     assert_eq!(render(&mut r, "a1🙌", "汉字"), render(&mut r, "xyz", "AB"));
 }
+
+fn json_editor(text: &str) -> Editor {
+    Editor::json(text.to_owned(), false, false)
+}
+
+#[test]
+fn json_pairs_completion_is_undoable_and_never_rewrites_paste() {
+    let mut ed = json_editor("");
+    ed.type_text("{");
+    assert_eq!(ed.text(), "{}");
+    assert_eq!(ed.selection.head, 1);
+    ed.key(&Enter, false, false, true);
+    assert_eq!(ed.text(), "{\n  \n}");
+    ed.undo();
+    assert_eq!(ed.selection.head, 1);
+    ed.redo();
+    assert_eq!(ed.selection.head, 4);
+    for key in ["\"", "名字", "\"", ":", " ", "\"", "张三", "\""] {
+        ed.type_text(key);
+    }
+    assert_eq!(ed.text(), "{\n  \"名字\": \"张三\"\n}");
+    assert_eq!(ed.syntax().error(), None);
+    ed.select_all();
+    ed.insert("{");
+    assert_eq!(ed.text(), "{");
+    ed.insert("}");
+    ed.key(&ArrowLeft, false, false, true);
+    ed.key(&Backspace, false, false, true);
+    assert_eq!(ed.text(), "");
+    ed.undo();
+    assert_eq!(ed.text(), "{}");
+    ed.redo();
+    assert_eq!(ed.text(), "");
+}
+
+#[test]
+fn json_template_and_string_input_preserve_escaped_quotes() {
+    let mut ed = json_editor("");
+    for key in [
+        "{", "\"", "姓名", "\"", ":", "\"", "{", "{", "姓名", "}", "}", "\"", ",", "\"", "n", "\"",
+        ":", "{", "{", "qty", "}", "}", "}",
+    ] {
+        ed.type_text(key);
+    }
+    assert_eq!(ed.text(), r#"{"姓名":"{{姓名}}","n":{{qty}}}"#);
+    assert_eq!(ed.syntax().error(), None);
+
+    let mut ed = json_editor("");
+    for key in ["\"", "拼音", "\\", "\"", "🙂"] {
+        ed.type_text(key);
+    }
+    ed.key(&Enter, false, false, true);
+    ed.type_text("\"");
+    assert_eq!(ed.text(), r#""拼音\"🙂\n""#);
+    assert_eq!(ed.selection.head, ed.text().len());
+    assert_eq!(ed.syntax().error(), None);
+}
+
+#[test]
+fn json_tab_shifts_complete_lines_in_one_undo_step_preserving_crlf() {
+    let text = "{\r\n  \"🧑‍💻\": [\r\n    1\r\n  ]\r\n}";
+    let mut ed = json_editor(text);
+    ed.set_head(ed.starts[3], false);
+    ed.set_head(ed.starts[1], true);
+    ed.key(&Tab, false, false, true);
+    assert_eq!(ed.text(), "{\r\n    \"🧑‍💻\": [\r\n      1\r\n  ]\r\n}");
+    ed.key(&Tab, true, false, true);
+    assert_eq!(ed.text(), text);
+    ed.undo();
+    ed.undo();
+    assert_eq!(ed.selected(), "  \"🧑‍💻\": [\r\n    1\r\n");
+    ed.set_head(ed.line(1).end, false);
+    ed.key(&Enter, false, false, true);
+    assert!(ed.text().contains("[\r\n    \r\n"));
+}
+
+#[test]
+fn json_fold_uses_visual_rows_but_keeps_original_selection_bytes() {
+    let text = "{\n  \"数组\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}";
+    let mut ed = json_editor(text);
+    let mut renderer = surface();
+    let rect = Rect::new(10., 10., 290., 140.);
+    ed.click(40., 40., false); // first click in the gutter on the array
+    renderer.draw(|f| {
+        ed.draw(f, rect, 13., true, false, true);
+    });
+    assert!(ed.folded(1));
+    assert_eq!(ed.visible_lines(), 5);
+    ed.key(&ArrowDown, false, false, true);
+    assert_eq!(ed.row(ed.selection.head), 4);
+    ed.click(58., 80., false);
+    assert_eq!(ed.row(ed.selection.head), 5);
+    ed.select_all();
+    assert_eq!(ed.selected(), text);
+    ed.set_head(ed.starts[3], false);
+    assert_eq!(ed.visible_lines(), 7);
+    assert_eq!(ed.text(), text);
+    assert!(ed.toggle_fold(1));
+    assert!(ed.toggle_fold(0));
+    assert_eq!(ed.visible_lines(), 2);
+    assert!(ed.toggle_fold(0));
+    assert_eq!(ed.visible_lines(), 7);
+}
+
+#[test]
+fn json_error_click_scrolls_to_invalid_line_without_mutation() {
+    let mut ed = json_editor(&format!("[\n{}  错误\n]", "  1,\n".repeat(450)));
+    let p = ed.syntax().error().unwrap().0;
+    let mut renderer = surface();
+    let rect = Rect::new(6., 6., 300., 145.);
+    ed.click(245., 145., false);
+    renderer.draw(|f| {
+        ed.draw(f, rect, 13., true, false, true);
+    });
+    assert_eq!(ed.selection.head, p);
+    assert!(ed.undo.is_empty());
+    assert!(ed.view.page_lines() >= 4);
+    assert_eq!(ed.row(p), 451);
+}
+
+#[test]
+fn json_large_body_keeps_literal_editing_and_navigation() {
+    let mut ed = json_editor(&".".repeat(syntax::MAX_BYTES + 1));
+    ed.type_text("[");
+    assert!(ed.text().ends_with("["));
+    ed.key(&Home, false, false, true);
+    ed.insert("中文");
+    ed.key(&End, false, false, true);
+    let mut renderer = surface();
+    renderer.draw(|f| {
+        ed.draw(f, Rect::new(0., 0., 315., 100.), 13., true, false, true);
+    });
+    assert_eq!(ed.selection.head, ed.text().len());
+}
+
+#[test]
+fn json_folds_track_line_insertions_and_reset_when_quotes_change() {
+    let mut ed = json_editor("{\n  \"rows\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}");
+    assert!(ed.toggle_fold(1));
+    ed.set_head(1, false);
+    ed.insert("\n");
+    assert!(ed.folded(2));
+    ed.undo();
+    assert!(ed.folded(1));
+    ed.insert("\"");
+    assert!(!ed.folded(1));
+}
+
+#[test]
+fn json_passive_preview_never_reports_a_prefix_as_invalid() {
+    let mut cache = None;
+    let partial = Editor::json_preview(&mut cache, "[\"中文\", ", true);
+    assert!(partial.diagnostic().is_none());
+    let whole = Editor::json_preview(&mut cache, "[\"中文\", ", false);
+    assert!(whole.diagnostic().is_some());
+    assert_eq!(whole.error_column(whole.value.len()), 8);
+    let valid = Editor::json_preview(&mut cache, "[\"中文\"]", false);
+    assert!(valid.diagnostic().is_none());
+}
