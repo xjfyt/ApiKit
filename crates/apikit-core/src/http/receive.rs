@@ -143,7 +143,9 @@ impl<'a> Receiver<'a> {
 
     pub fn finish(mut self, error: Option<String>) -> Response {
         let out = &mut self.out;
-        out.elapsed_ms = self.start.map_or(0, millis);
+        // Capture once so both precisions agree at millisecond boundaries.
+        out.elapsed_us = self.start.map(|start| start.elapsed().as_micros() as u64);
+        out.elapsed_ms = out.elapsed_us.unwrap_or_default() / 1000;
         if let Some(message) = error {
             out.error = message;
             out.truncated |= out.status != 0;

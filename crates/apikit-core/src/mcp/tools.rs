@@ -302,13 +302,13 @@ pub(super) fn report(r: &Report) -> Value {
             json!({
                 "row":step.row.saturating_add(1),"step":step.step.saturating_add(1),"request_id":step.request_id,
                 "iteration":step.iteration.saturating_add(1),
-                "state":step.state,"status":step.status,"elapsed_ms":step.elapsed_ms,
+                "state":step.state,"status":step.status,"elapsed_ms":step.elapsed_ms,"elapsed_us":step.elapsed_us,
                 "failed_checks":failed(&step.checks)
             })
         })
         .collect::<Vec<_>>();
     json!({"id":r.id,"scene_id":r.scene_id,"suite_id":r.suite_id,"run_id":r.run_id,
-      "created":r.created,"passed":r.passed,"steps":steps,
+      "created":r.created,"passed":r.passed,"duration_us":r.duration_us,"steps":steps,
       "total":r.steps.len(),"truncated":steps.len()!=r.steps.len()})
 }
 

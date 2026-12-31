@@ -71,6 +71,7 @@ record!(Check {
 record!(Response{
     status: u16,
     elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")] elapsed_us: Option<u64>,
     head_ms: u64,
     timing: http::Timing,
     llm: Option<llm::Output>,
@@ -98,8 +99,30 @@ record!(StepOptions {
 });
 record!(Suite{id:String,name:String,scene_ids:Vec<String>,stop_on_fail:bool});
 record!(Scenario{id:String,#[serde(skip_serializing_if = "Vec::is_empty")] options:Vec<StepOptions>,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool,dataset_id:String,folder:String});
-record!(StepResult{iteration:usize,row:usize,step:usize,name:String,request_id:String,state:String,status:u16,elapsed_ms:u64,checks:Vec<Check>,error:String});
-record!(Report{id:String,suite_id:String,run_id:String,scene_id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
+record!(StepResult {
+    iteration: usize,
+    row: usize,
+    step: usize,
+    name: String,
+    request_id: String,
+    state: String,
+    status: u16,
+    elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")] elapsed_us: Option<u64>,
+    checks: Vec<Check>,
+    error: String
+});
+record!(Report {
+    id: String,
+    suite_id: String,
+    run_id: String,
+    scene_id: String,
+    name: String,
+    created: u64,
+    #[serde(skip_serializing_if = "Option::is_none")] duration_us: Option<u64>,
+    steps: Vec<StepResult>,
+    passed: bool
+});
 record!(Environment{id:String,name:String,vars:Vec<Row>});
 impl Environment {
     pub fn values(&self) -> Vars {

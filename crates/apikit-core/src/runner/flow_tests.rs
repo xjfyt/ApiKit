@@ -199,6 +199,7 @@ async fn repeated_steps_enter_once_refresh_local_assignments_and_isolate_capture
     let start = tokio::time::Instant::now();
     let report = trace(&project, &scene, &network).await;
     assert!(start.elapsed() >= Duration::from_millis(10));
+    assert!(report.duration_us.unwrap() >= 10_000);
     assert_eq!(states(&report), ["pass", "pass", "pass", "skip", "skip"]);
     assert!(report.passed);
     assert_eq!(report.steps[1].iteration, 1);

@@ -198,6 +198,7 @@ pub async fn run_with(
     cancel: CancellationToken,
     transport: &impl Transport,
 ) -> Report {
+    let started = std::time::Instant::now();
     let mut report = Report {
         id: id(),
         name: scene.name.clone(),
@@ -302,6 +303,8 @@ pub async fn run_with(
             }
         }
     }
+    // Includes the waits actually taken, even when a run was interrupted.
+    report.duration_us = Some(started.elapsed().as_micros() as u64);
     report.passed = report.steps.iter().any(|s| s.state == "pass")
         && report
             .steps
@@ -401,6 +404,7 @@ async fn run_step(
     }
     let response = transport.execute(req, vars, cancel.clone(), jar).await;
     result.elapsed_ms = response.elapsed_ms;
+    result.elapsed_us = response.elapsed_us;
     result.status = response.status;
     if cancel.is_cancelled() {
         result.state = "cancelled".into();
