@@ -4,7 +4,10 @@
 > - `src/main.rs` — 命令行分发
 > - `crates/apikit-core/src/mcp.rs` — stdio 传输、版本协商和取消
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具注册、参数、授权和结果摘要
+> - `crates/apikit-core/src/mcp/tools/inspect.rs` — 结构摘要、离线校验和场景预检
 > - `crates/apikit-core/src/mcp/tests.rs` — 协议和本机联调测试
+> - `crates/apikit-core/src/mcp/tests/inspect.rs` — 只读工具权限、脱敏、场景开销及无网络调用验证
+> - `crates/apikit-core/src/store/summary.rs` — 项目列表摘要
 > - `crates/apikit-core/src/runner/plan.rs` — 分支、循环、重复次数和等待时间预检
 > - `crates/apikit-core/src/contract.rs` — 响应结构校验
 > - `src/scheduler/batch.rs` — 本机套件运行与报告计时
@@ -30,7 +33,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 }
 ```
 
-默认提供六个只读工具。先在客户端调用 `list_projects` 查找项目 ID 和版本。如果没有项目，在桌面端保存一个项目，或者在允许写入的独立测试目录中创建项目。
+默认提供九个只读工具。先在客户端调用 `list_projects` 查找项目 ID 和版本。如果没有项目，在桌面端保存一个项目，或者在允许写入的独立测试目录中创建项目。
 
 要使用配套技能，把仓库的 [skills/apikit](../../skills/apikit/SKILL.md) 目录复制到客户端的技能目录。例如 Codex 可以使用 `$CODEX_HOME/skills/apikit`，未配置 `CODEX_HOME` 时使用当前用户目录下的 `.codex/skills/apikit`。技能与 MCP 连接分别配置。示例指令为「使用 $apikit 查看本地项目，汇总报价校验最近一次运行的失败步骤，不要重跑」。
 
@@ -59,13 +62,16 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 ## 三、可用工具
 
-连接后先查看 `tools/list` 返回的工具及其参数。默认可见 6 个只读工具，允许写入和运行且未限定单个项目时共 12 个。
+连接后先查看 `tools/list` 返回的工具及其参数。默认可见 9 个只读工具，允许写入和运行且未限定单个项目时共 15 个。限定项目后，`list_projects` 只读取该项目摘要。按项目 ID 调用工具时只载入对应项目，其他项目的损坏记录不会阻断本次读取。
 
 | 工具 | 参数与行为 |
 | --- | --- |
 | `list_projects` | 列出项目 ID、名称、当前已保存环境、请求数、场景数、套件数 `suites` 与 `revision`。 |
 | `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。`has_request_schema` 和 `has_response_schema` 表示是否填写了请求和响应结构，`validate_response` 表示是否启用响应校验。省略结构原文和示例。 |
 | `list_scenarios` | 用 `project_id` 取得场景、执行摘要和套件列表。每个套件包含 `id`、`name`、有序的 `scene_ids` 和 `stop_on_fail`。 |
+| `get_request_contract` | 用 `project_id`、`request_id` 查看请求和响应的字段路径、类型、必填标记以及响应校验开关。 |
+| `validate_example` | 用 `project_id`、`request_id`、`side` 和 `example` 离线校验脱敏 JSON 样例。 |
+| `plan_scenario` | 用 `project_id`、`scenario_id` 查看分支、循环、每行开销、总量和当前权限限制。 |
 | `list_reports` / `get_report` | 列出本地报告。用 `scene_id` 定位场景，按 `suite_id` 和 `run_id` 归组套件报告。将 `project_id`、`report_id` 传给 `get_report` 查阅计时及前 500 条步骤结果的状态、耗时和失败断言序号。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
 | `create_project` | 仅在允许写入、未限定单个项目时可用。用 `name` 新建空项目。 |
@@ -93,7 +99,27 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 `run_request` 的 `response_valid` 为 `true` 表示响应结构匹配，为 `false` 表示校验未通过，为 `null` 表示本次没有执行结构校验。结构校验排在普通断言后，计入断言总数 `checks`。例如，状态码断言通过但结构校验失败时，可能得到 `{"status":200,"response_valid":false,"checks":2,"failed_checks":[2]}`。其中 `failed_checks` 列出失败断言的序号。
 
-## 四、执行前核对场景
+## 四、离线核对请求与响应
+
+`get_request_contract`、`validate_example` 和 `plan_scenario` 都返回本次读取的 `revision`。三者都可以传入 `revision`，版本不一致时返回工具错误。建议先用 `list_projects` 获取版本，后续检查都带上它。三个工具不发送请求，不保存样例、历史或报告。
+
+例如，先向 `get_request_contract` 传入项目和请求 ID，查看 `request` 或 `response` 中的 `defined` 与 `fields`。路径 `$` 表示根节点，`$.items[*].qty` 表示数组元素的数量字段。`type` 为声明类型，未声明时为 `null`。`required` 表示上级对象是否要求该字段，`nullable` 记录同名标记。每侧最多列出 128 个节点，含根节点。常见凭据名、只写字段、密码格式、无法安全展示的名称及复杂组合结构会省略，省略或超限时 `partial` 为真。摘要不包含模型名、示例、默认值和枚举值。
+
+如需检查请求样例，将以下参数传给 `validate_example`。替换为实际的 ID 和版本，检查响应时将 `side` 改为 `response`。
+
+```json
+{
+  "project_id": "<项目 ID>",
+  "request_id": "<请求 ID>",
+  "revision": 1,
+  "side": "request",
+  "example": "{\"items\":[{\"qty\":2}]}"
+}
+```
+
+`example` 必须是完整的 JSON 文本，按 UTF-8 计最多 256 KiB，不展开变量。校验使用桌面端相同的结构规则及项目内模型，不受自动响应校验开关影响。未填写所选结构时返回工具错误。校验不通过时 `valid` 为假。只有首个失败路径也出现在公开摘要中时才返回 `field`，否则该项为 `null`。遇到无效 JSON、定义异常或无法定位的失败，请在桌面端核对。
+
+## 五、执行前核对场景
 
 先调用 `list_scenarios`。场景中的 `steps` 按顺序列出请求 ID，`execution` 按相同顺序给出每一步的设置。套件列表仅供查询，`run_scenario` 每次只运行指定场景，不会连带运行套件中的其他场景。
 
@@ -108,9 +134,19 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 例如，两行数据各执行两轮，每轮第一步执行三次，第二步按条件执行一次，第三步停用。共访问 2 × 2 × 3 = 12 个位置，计划发送 2 × 2 × (3 + 1) = 16 次请求。若只在第一步每次等待 250 毫秒，`planned_wait_ms` 为 3,000。实际发送次数可能因条件、失败或取消而减少。`skip` 也会占一条报告记录。
 
+再用 `plan_scenario` 检查指定场景。预检只计算上限，不判断条件是否成立，不返回条件、数据行的原文或目标地址。
+
+| 预检字段 | 如何核对 |
+| --- | --- |
+| `steps`、`step_count`、`truncated` | 按设计顺序最多展示前 100 步，序号从 1 开始。截断时总数和总开销仍按完整场景计算。 |
+| `steps[].branch`、`loop`、`rounds` | 分支分别标为 `always`、`if` 或 `else`。循环用首末步骤序号表示，含两端。未循环时范围为 `null`，轮数为 1。 |
+| `steps[].max_calls_per_row`、`wait_ms_per_row` | 单步每行最大请求数和配置等待毫秒数，包含重复及循环，停用步骤两项均为 0。 |
+| `per_row` | 每行的位置数 `positions`、请求数上限 `max_calls` 和等待毫秒数 `wait_ms`。上例每行分别为 6、8 和 1,500。 |
+| `within_limits`、`run_enabled`、`requests_allowed` | 分别表示总量合规、配置了允许来源、所有启用步骤均符合来源及请求限制。未启用联网或总量超限时最后一项为 `null`。三者均为真也不代表实际发送已获用户授权或一定成功。 |
+
 任一计划值为 `null` 时，请在桌面端核对数据绑定、步骤配置和接口引用。MCP 要求 `planned_positions` 和 `planned_steps` 各为 1 至 100，`planned_wait_ms` 小于 120,000。所有可能执行的请求均需符合来源和文件限制，包括有条件的步骤。实际发送前仍需核对项目版本和目标来源。
 
-## 五、读取套件报告
+## 六、读取套件报告
 
 用 `list_reports` 找到同一次套件运行的报告，再用 `get_report` 查看详情。早期报告可能缺少关联标识。单独运行的场景和早期报告中的套件计时、并发字段可能为 `null`。
 
@@ -124,7 +160,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 例如两个场景同时开始，各用 2 秒，整轮套件也只需约 2 秒。统计整轮耗时时直接读取 `suite_duration_us`。缺失时不要用各场景耗时之和代替。
 
-## 六、边界与排障
+## 七、边界与排障
 
 排障时先核对连接是否已初始化，再检查工具可见性与项目版本。
 

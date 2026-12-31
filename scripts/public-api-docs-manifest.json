@@ -18,11 +18,12 @@
       "transport": "stdio",
       "stability": "preview",
       "owner": "apikit-core",
-      "sources": ["crates/apikit-core/src/mcp.rs", "crates/apikit-core/src/mcp/tools.rs"],
+      "sources": ["crates/apikit-core/src/mcp.rs", "crates/apikit-core/src/mcp/tools.rs", "crates/apikit-core/src/mcp/tools/inspect.rs"],
       "docs": ["docs/04-modules/04-mcp.md"],
       "protocolVersions": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
       "tools": [
-        "list_projects", "list_requests", "list_scenarios", "list_reports", "get_report", "preview_curl",
+        "list_projects", "list_requests", "list_scenarios", "get_request_contract", "validate_example", "plan_scenario",
+        "list_reports", "get_report", "preview_curl",
         "create_project", "import_curl", "save_request", "create_scenario", "run_request", "run_scenario"
       ]
     },
