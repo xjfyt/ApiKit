@@ -95,3 +95,190 @@ fn report_shortcut_cannot_run_an_unrelated_or_ambiguous_scene() {
     p.scenarios.push(p.scenarios[0].clone());
     assert!(validate(&auto, &p).is_err());
 }
+
+#[test]
+fn sharing_keeps_inline_rows_and_blocks_deletion_until_every_scene_detaches() {
+    let (mut a, mut p) = fixture();
+    change(&Field::Data, "sku\noriginal".into(), &mut a, &mut p);
+    apply(Action::Promote, &mut a, &mut p).unwrap();
+    let id = p.datasets[0].id.clone();
+    assert_eq!(p.scenarios[0].dataset_id, id);
+    assert_eq!(a.page, 3);
+    assert!(validate(&a, &p).is_err());
+    change(&Field::DatasetName, "用例数据".into(), &mut a, &mut p);
+    change(
+        &Field::DatasetRows,
+        "sku\nshared\nother".into(),
+        &mut a,
+        &mut p,
+    );
+    apply(Action::Single(1), &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[1].steps, [p.requests[1].id.clone()]);
+    assert_eq!(p.scenarios[1].folder, "单接口用例");
+    apply(Action::Dataset(0), &mut a, &mut p).unwrap();
+    apply(Action::UseInScene(1), &mut a, &mut p).unwrap();
+    assert_eq!(a.scene, 1);
+    assert!(validate(&a, &p).is_ok());
+    for scene in &p.scenarios {
+        assert_eq!(
+            runner::scenario_data(&p, scene).unwrap()[0]["sku"],
+            "shared"
+        );
+    }
+    apply(Action::Bind(None), &mut a, &mut p).unwrap();
+    apply(Action::Dataset(0), &mut a, &mut p).unwrap();
+    apply(Action::AskDelete, &mut a, &mut p).unwrap();
+    assert!(apply(Action::ConfirmDelete, &mut a, &mut p).is_err());
+    assert_eq!(p.datasets.len(), 1);
+    a.open_scene(0);
+    apply(Action::Bind(None), &mut a, &mut p).unwrap();
+    assert_eq!(
+        runner::scenario_data(&p, &p.scenarios[0]).unwrap()[0]["sku"],
+        "original"
+    );
+    apply(Action::Dataset(0), &mut a, &mut p).unwrap();
+    apply(Action::AskDelete, &mut a, &mut p).unwrap();
+    apply(Action::ConfirmDelete, &mut a, &mut p).unwrap();
+    assert!(p.datasets.is_empty());
+}
+
+#[test]
+fn invalid_shared_drafts_block_binding_and_replay_without_destroying_good_rows() {
+    let (mut a, mut p) = fixture();
+    apply(Action::NewDataset, &mut a, &mut p).unwrap();
+    assert!(apply(Action::UseInScene(0), &mut a, &mut p).is_err());
+    change(
+        &Field::DatasetRows,
+        r#"[{"price":42}]"#.into(),
+        &mut a,
+        &mut p,
+    );
+    apply(Action::UseInScene(0), &mut a, &mut p).unwrap();
+    apply(Action::Dataset(0), &mut a, &mut p).unwrap();
+    change(&Field::DatasetRows, "[".into(), &mut a, &mut p);
+    assert!(apply(Action::ToggleTable, &mut a, &mut p).is_err());
+    assert!(apply(Action::FormatJson, &mut a, &mut p).is_err());
+    a.open_scene(0);
+    assert!(validate_save(&a, &p).is_err());
+    assert!(validate(&a, &p).is_err());
+    assert_eq!(p.datasets[0].rows[0]["price"], "42");
+    apply(Action::Dataset(0), &mut a, &mut p).unwrap();
+    apply(Action::RevertData, &mut a, &mut p).unwrap();
+    apply(Action::Duplicate, &mut a, &mut p).unwrap();
+    assert_ne!(p.datasets[0].id, p.datasets[1].id);
+    assert_eq!(p.datasets[0].rows, p.datasets[1].rows);
+    a.open_scene(0);
+    assert!(validate(&a, &p).is_ok());
+}
+
+#[test]
+fn stable_report_id_survives_rename_and_rejects_reused_names() {
+    let (mut a, mut p) = fixture();
+    p.reports.push(apikit_core::Report {
+        scene_id: p.scenarios[0].id.clone(),
+        name: p.scenarios[0].name.clone(),
+        ..Default::default()
+    });
+    let mut other = p.scenarios[0].clone();
+    other.id = "2".into();
+    p.scenarios.push(other);
+    change(&Field::Name, "新名称".into(), &mut a, &mut p);
+    apply(Action::Page(2), &mut a, &mut p).unwrap();
+    assert_eq!(a.report, 0);
+    assert!(validate(&a, &p).is_ok());
+    a.open_scene(1);
+    a.open_report(0);
+    apply(Action::Page(1), &mut a, &mut p).unwrap();
+    assert_eq!(a.scene, 0);
+    a.open_report(0);
+    p.scenarios.remove(0);
+    assert!(validate(&a, &p).is_err());
+}
+
+#[test]
+fn landing_editor_and_reference_table_work_at_minimum_width() {
+    use crate::{
+        tests::{fixture as desktop, snap},
+        theme,
+    };
+    use folio_render::Renderer;
+    let (_rt, mut app) = desktop();
+    let mut renderer = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.act(A::Nav(1));
+    app.act(A::Theme(theme::Mode::Light));
+    app.act(view(Action::Library));
+    snap(&mut renderer, &mut app, "automation-home");
+    assert!(app.io.hits.rect_of(&A::NewScene).is_some());
+    assert!(app.io.hits.rect_of(&view(Action::NewDataset)).is_some());
+    app.act(view(Action::NewDataset));
+    app.work
+        .change(&F::Auto(Field::DatasetName), "购物车 · 静态数据".into());
+    app.work.change(
+        &F::Auto(Field::DatasetRows),
+        "sku,qty,expectedTotal\nA17,2,3980\nB44,1,1100".into(),
+    );
+    snap(&mut renderer, &mut app, "automation-data");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Focus(F::Auto(Field::DatasetRows)))
+            .is_some()
+    );
+    app.act(view(Action::ToggleTable));
+    app.act(A::Theme(theme::Mode::Dark));
+    snap(&mut renderer, &mut app, "automation-table-dark");
+    assert!(app.io.hits.rect_of(&view(Action::ToggleTable)).is_some());
+    assert!(app.io.hits.rect_of(&view(Action::NewRow)).is_some());
+    let cell = F::Auto(Field::Cell(0, 1));
+    assert!(app.io.hits.rect_of(&A::Focus(cell.clone())).is_some());
+    app.work.change(&cell, "3".into());
+    assert_eq!(
+        app.work.p().datasets[app.work.auto.dataset].rows[0]["qty"],
+        "3"
+    );
+    app.work.change(&cell, "2".into());
+    app.act(view(Action::UseInScene(0)));
+    assert_eq!(app.work.auto.page, 1);
+    snap(&mut renderer, &mut app, "automation-link-dark");
+    assert!(app.io.hits.rect_of(&A::Run).is_some());
+    assert!(app.io.hits.rect_of(&A::Focus(cell)).is_none());
+    app.act(view(Action::Page(0)));
+    snap(&mut renderer, &mut app, "automation-case-dark");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Focus(F::Auto(Field::Folder)))
+            .is_some()
+    );
+    app.act(view(Action::Choose(false)));
+    assert!(app.work.popup.is_some());
+}
+
+#[test]
+fn cells_keep_source_and_row_counts_in_sync_and_ignore_stale_focus() {
+    let (mut auto, mut project) = fixture();
+    apply(Action::Page(1), &mut auto, &mut project).unwrap();
+    change(&Field::Data, "a,b\n1,2".into(), &mut auto, &mut project);
+    apply(Action::ToggleTable, &mut auto, &mut project).unwrap();
+    auto.columns = Some(vec!["a".into(), "b".into()]);
+    change(
+        &Field::Cell(0, 0),
+        "ok\"test".into(),
+        &mut auto,
+        &mut project,
+    );
+    apply(Action::NewRow, &mut auto, &mut project).unwrap();
+    change(&Field::Cell(1, 1), "2".into(), &mut auto, &mut project);
+    let rows = &project.scenarios[0].data;
+    assert_eq!(rows[0]["a"], "ok\"test");
+    assert_eq!(rows[1]["b"], "2");
+    assert_eq!(
+        auto.table_size,
+        Some(serde_json::to_vec(rows).unwrap().len())
+    );
+    assert_eq!(runner::dataset(&grid::as_text(rows)).unwrap(), *rows);
+    apply(Action::Promote, &mut auto, &mut project).unwrap();
+    change(&Field::Cell(0, 0), "stale".into(), &mut auto, &mut project);
+    assert_eq!(project.datasets[0].rows[0]["a"], "ok\"test");
+    assert!(apply(Action::NewRow, &mut auto, &mut project).is_err());
+}
