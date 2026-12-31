@@ -357,7 +357,12 @@ impl Editor {
                         x2 += size * 0.45;
                     }
                     if x2 > x {
-                        f.rect_clipped(Rect::new(x, y, x2 - x, line_height), SELECTION, 2., rect);
+                        f.rect_clipped(
+                            Rect::new(x, y, x2 - x, line_height),
+                            crate::theme::paint(SELECTION),
+                            2.,
+                            rect,
+                        );
                     }
                 }
             }
@@ -367,13 +372,13 @@ impl Editor {
                 left,
                 y + line_height * 0.5 + size * 0.348,
                 &line.text,
-                INK,
+                crate::theme::paint(INK),
                 rect,
             );
             if let Some((a, b)) = line.composition {
                 f.rect_clipped(
                     Rect::new(left + a, y + line_height - inset - 1., b - a, 1.),
-                    ACCENT,
+                    crate::theme::paint(ACCENT),
                     0.,
                     rect,
                 );
@@ -384,7 +389,7 @@ impl Editor {
             let y = rect.y + (rect.h - thumb) * view.y / (total - rect.h);
             f.rect_clipped(
                 Rect::new(rect.right() - 4., y, 3., thumb),
-                INK.alpha(0.23),
+                crate::theme::paint(INK).alpha(0.23),
                 1.5,
                 rect,
             );
@@ -392,7 +397,12 @@ impl Editor {
         let x = left + caret_x;
         let y = rect.y + caret_line as f32 * line_height - view.y + inset;
         if (caret_visible || composing) && (selected.is_empty() || composing) {
-            f.rect_clipped(Rect::new(x, y, 1.55, caret_height), ACCENT, 0.75, rect);
+            f.rect_clipped(
+                Rect::new(x, y, 1.55, caret_height),
+                crate::theme::paint(ACCENT),
+                0.75,
+                rect,
+            );
         }
         (
             x.clamp(rect.x, rect.right()),

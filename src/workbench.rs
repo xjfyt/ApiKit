@@ -2,6 +2,7 @@ use crate::{
     automation::{self, Automation},
     demo, environment, request,
     response::{self, Viewer},
+    snippets, theme,
     ui::*,
 };
 use apikit_core::*;
@@ -15,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
 
 pub enum Event {
-    Response(String, String, String, Box<Request>, Box<Response>),
+    Response(String, String, String, Box<(Request, Vars)>, Box<Response>),
     Report(String, Report),
 }
 pub struct Tab {
@@ -24,6 +25,7 @@ pub struct Tab {
     pub query: Vec<Row>,
     pub page: usize,
     pub response: Option<Response>,
+    pub sent: Option<(Request, Vars)>,
     pub view: Viewer,
     pub scroll: f32,
     pub dirty: bool,
@@ -39,12 +41,18 @@ impl Tab {
             query,
             page: 0,
             response: None,
+            sent: None,
             view: Viewer::default(),
             scroll: 0.,
             dirty: false,
             running: None,
             pinned: false,
         }
+    }
+    pub(crate) fn sent_snapshot(req: &Request, vars: Vars) -> (Request, Vars) {
+        let mut safe = codegen::public_request(req);
+        safe.name.clone_from(&req.name);
+        (safe, vars)
     }
     pub fn name(&self) -> &str {
         if self.request.name.is_empty() {
@@ -61,6 +69,8 @@ struct Session {
     side: f32,
     split: f32,
     glass: bool,
+    theme: theme::Mode,
+    motion: Option<bool>,
     hidden: bool,
     tabs: HashMap<String, (usize, Vec<SavedTab>)>,
 }
@@ -78,6 +88,7 @@ pub enum Modal {
     Project,
     Rename,
     Curl,
+    Code,
     Env,
     Scene,
     Close(usize),
@@ -111,6 +122,11 @@ pub struct Work {
     pub split: f32,
     pub expanded: bool,
     pub glass: bool,
+    pub theme: theme::Mode,
+    pub system_dark: bool,
+    pub motion: bool,
+    pub snippets: snippets::State,
+    pub dialog_y: f32,
     pub popup: Option<Popup>,
     pub modal: Option<Modal>,
     pub entry: String,
@@ -189,6 +205,14 @@ impl Work {
             },
             expanded: false,
             glass: session.side == 0. || session.glass,
+            theme: session.theme,
+            system_dark: false,
+            motion: !preview
+                && session
+                    .motion
+                    .unwrap_or_else(|| !crate::native::reduce_motion()),
+            snippets: Default::default(),
+            dialog_y: 0.,
             popup: None,
             modal: None,
             entry: String::new(),
@@ -279,6 +303,8 @@ impl Work {
         self.session.side = self.sidebar;
         self.session.hidden = self.hidden;
         self.session.glass = self.glass;
+        self.session.theme = self.theme;
+        self.session.motion = Some(self.motion);
         let items = self
             .tabs
             .iter()
@@ -311,7 +337,7 @@ impl Work {
         }
     }
     pub fn show(&mut self, m: Modal, entry: impl Into<String>, extra: impl Into<String>) {
-        self.settings_y = 0.;
+        self.dialog_y = 0.;
         self.modal = Some(m);
         self.entry = entry.into();
         self.extra = extra.into();
@@ -422,6 +448,7 @@ impl Work {
             return Err("请先输入请求地址".into());
         }
         let vars = self.p().values();
+        let public_vars = codegen::public_vars(self.p());
         let jar = self.jars.entry(self.jar_key()).or_default().clone();
         let pid = self.p().id.clone();
         let uid = self.tab().uid.clone();
@@ -437,7 +464,7 @@ impl Work {
                 pid,
                 uid,
                 ticket,
-                Box::new(req),
+                Box::new((req, public_vars)),
                 Box::new(response),
             ));
         });
@@ -456,7 +483,9 @@ impl Work {
                 else {
                     return Ok(());
                 };
+                let (req, public_vars) = *req;
                 let h = store::history(&req, &resp);
+                t.sent = Some(Tab::sent_snapshot(&req, public_vars));
                 t.running = None;
                 t.response = Some(*resp);
                 t.view = Default::default();
@@ -613,6 +642,9 @@ impl Work {
                         .unwrap_or_else(|| "已导入到新标签 · 尚未发送".into()),
                 );
             }
+            Modal::Code => {
+                return self.command(A::Snippet(snippets::Action::Copy), Rect::default());
+            }
             Modal::Env => {
                 environment::validate(&self.temp)?;
                 let p = &mut self.projects[self.project];
@@ -682,6 +714,9 @@ impl Work {
         Ok(())
     }
     pub fn dismiss(&mut self) {
+        if self.modal == Some(Modal::Code) {
+            self.snippets.clear();
+        }
         self.popup = None;
         self.modal = None;
         self.entry.clear();
@@ -954,6 +989,28 @@ impl Work {
                     .map_err(|_| "无法写入剪贴板")?;
                 self.notice("已复制")
             }
+            A::CodeSent => {
+                let (req, vars) = self.tabs[self.active].sent.as_ref().ok_or("请先发送请求")?;
+                self.snippets.open(req, vars.clone(), true);
+                self.show(Modal::Code, "", "");
+            }
+            A::CodeDraft => {
+                let vars = codegen::public_vars(self.p());
+                let (req, vars) = Tab::sent_snapshot(&self.tab().request, vars);
+                self.snippets.open(&req, vars, false);
+                self.show(Modal::Code, "", "");
+            }
+            A::Snippet(a) => {
+                if self.modal != Some(Modal::Code) {
+                    return Ok(());
+                }
+                self.banner.clear();
+                if let Some(msg) = self.snippets.apply(a)? {
+                    self.notice(msg);
+                }
+            }
+            A::Theme(mode) => self.theme = mode,
+            A::ToggleMotion => self.motion = !self.motion,
             A::CopyCurl => {
                 let data = curl::export(&self.tab().request);
                 if data.starts_with('#') {

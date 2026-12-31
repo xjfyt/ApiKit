@@ -55,7 +55,15 @@ fn content(ui: &mut Ui<'_, '_>, area: Rect, text: &str, page: Page, json: bool, 
     let clip = ui.clip.intersect(area);
     let mut emit = |s: &str, c: Color| {
         if pen < clip.right() && !s.is_empty() {
-            pen = ui.f.text(FontKind::Mono, FONT, pen, baseline, s, c, clip);
+            pen = ui.f.text(
+                FontKind::Mono,
+                FONT,
+                pen,
+                baseline,
+                s,
+                crate::theme::paint(c),
+                clip,
+            );
         }
     };
     if json {

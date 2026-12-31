@@ -5,7 +5,11 @@ mod dialogs;
 mod editor;
 mod environment;
 mod icons;
+mod motion;
 mod native;
+mod snippets;
+mod theme;
+use motion::Part;
 mod request;
 mod response;
 mod sidepages;
@@ -67,7 +71,6 @@ struct App {
     work: Work,
     io: Interact,
     modifiers: ModifiersState,
-    typed: Instant,
     hovered: Instant,
     drag: Option<A>,
     failure: Option<String>,
@@ -86,7 +89,6 @@ impl App {
                 ..Default::default()
             },
             modifiers: Default::default(),
-            typed: Instant::now(),
             hovered: Instant::now(),
             drag: None,
             failure: None,
@@ -103,7 +105,6 @@ impl App {
         self.due = Some(Instant::now() + Duration::from_millis(680))
     }
     fn sync(&mut self) {
-        self.typed = Instant::now();
         if let Some(v) = &self.io.focus {
             self.work.change(&v.field, v.editor.text().to_owned());
             if matches!(v.field, F::Url | F::Req(_) | F::Auto(_)) {
@@ -138,12 +139,32 @@ impl App {
                 self.click = Some((Instant::now(), field.clone()));
                 self.io.pending = Some((field, Some(self.io.cursor)))
             }
-            self.typed = Instant::now();
             return;
         }
         self.io.pending = None;
         self.io.focus = None;
         let initial = self.work.modal;
+        let previous = (
+            self.work.nav,
+            self.work.active,
+            self.work.theme,
+            self.work.toast.as_ref().map(|t| t.1),
+        );
+        match a {
+            A::Panel => self.io.motion.start(Part::Sidebar),
+            A::Page(_)
+            | A::Tab(_)
+            | A::Open(_)
+            | A::Req(request::Action::BodyKind(_) | request::Action::AuthKind(_)) => {
+                self.io.motion.start(Part::Request)
+            }
+            A::Resp(response::Action::Tab(_)) | A::Expand => self.io.motion.start(Part::Response),
+            A::Auto(automation::Action::Page(_)) | A::Report(_) | A::Scene(_) => {
+                self.io.motion.start(Part::Page)
+            }
+            A::Snippet(snippets::Action::Select(_)) => self.io.motion.start(Part::Code),
+            _ => {}
+        }
         let focus = match &a {
             A::New => Some(F::Url),
             A::Resp(response::Action::Search) if !self.work.tab().view.search => Some(F::Find),
@@ -151,6 +172,29 @@ impl App {
         };
         if let Err(e) = self.work.command(a, anchor) {
             self.work.tell(e)
+        }
+        if self.work.nav != previous.0 {
+            self.io.motion.start(Part::Page);
+        } else if self.work.active != previous.1 {
+            self.io.motion.start(Part::Request);
+            self.io.motion.start(Part::Response);
+        }
+        if previous.2 != self.work.theme
+            && let Some(window) = &self.window
+        {
+            window.set_theme(self.work.theme.native());
+            if self.work.theme == theme::Mode::System {
+                self.work.system_dark = window.theme() == Some(winit::window::Theme::Dark);
+            }
+        }
+        if self.work.popup.is_some() {
+            self.io.motion.start(Part::Popup);
+        }
+        if self.work.toast.as_ref().map(|t| t.1) != previous.3 {
+            self.io.motion.start(Part::Toast);
+        }
+        if initial != self.work.modal && self.work.modal.is_some() {
+            self.io.motion.start(Part::Sheet);
         }
         if initial != self.work.modal
             && matches!(
@@ -173,7 +217,6 @@ impl App {
         if self.work.modal.is_none() {
             self.schedule()
         }
-        self.typed = Instant::now();
     }
     fn act(&mut self, a: A) {
         self.dispatch(a, Rect::default());
@@ -261,6 +304,14 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
+        if self.work.modal == Some(Modal::Code) {
+            if cmd && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("c")) && !repeat {
+                self.act(A::Snippet(snippets::Action::Copy));
+            } else if let Some(a) = self.work.snippets.key(named) {
+                self.act(A::Snippet(a));
+            }
+            return;
+        }
         if named == Some(NamedKey::Enter) && !repeat {
             if modal && (cmd || self.io.focus.as_ref().is_some_and(|v| !v.multi)) {
                 self.act(A::Confirm);
@@ -315,6 +366,11 @@ impl App {
                 }
                 _ if modal || repeat => {}
                 "i" => self.act(A::Curl),
+                "g" if shift && self.work.nav == 0 => self.act(if self.work.tab().sent.is_some() {
+                    A::CodeSent
+                } else {
+                    A::CodeDraft
+                }),
                 "o" => self.act(A::Import),
                 "s" => self.act(A::Save),
                 "t" | "n" => self.act(A::New),
@@ -334,7 +390,6 @@ impl App {
             return;
         }
         if let Some(f) = &mut self.io.focus {
-            self.typed = Instant::now();
             if let Some(n) = named
                 && n != NamedKey::Space
             {
@@ -361,6 +416,9 @@ impl App {
                 return;
             }
             let h = self.io.hits.at(x, y).cloned().unwrap_or(A::Idle);
+            if let Some(hit) = self.io.hits.hit_rect_at(x, y) {
+                self.io.motion.press(hit);
+            }
             self.io.pressed = Some(h.clone());
             self.drag = Some(h.clone());
             match h {
@@ -422,6 +480,7 @@ impl App {
             _ => {
                 let changed = self.io.hits.hover_changed(Some(old), Some((x, y)));
                 if changed {
+                    self.io.motion.point(self.io.hits.hit_rect_at(x, y));
                     self.hovered = Instant::now()
                 }
                 return changed;
@@ -446,7 +505,8 @@ impl App {
         }
         match w.modal {
             Some(Modal::Env) => w.env.offset += dy,
-            Some(_) => w.settings_y += dy,
+            Some(Modal::Code) => w.snippets.wheel(x, y, dx, dy),
+            Some(_) => w.dialog_y += dy,
             None if w.tree_area.contains(x, y) => w.tree_y += dy,
             None if w.tab_area.contains(x, y) => {
                 w.tab_x += if dx.abs() > dy.abs() { dx } else { dy }
@@ -503,6 +563,8 @@ impl ApplicationHandler<Event> for App {
         };
         match init() {
             Ok((w, g)) => {
+                self.work.system_dark = w.theme() == Some(winit::window::Theme::Dark);
+                w.set_theme(self.work.theme.native());
                 self.window = Some(w);
                 self.graphics = Some(g);
                 self.redraw()
@@ -514,6 +576,18 @@ impl ApplicationHandler<Event> for App {
         }
     }
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        let part = match &event {
+            Event::Response(_, uid, _, _, _)
+                if *uid == self.work.tab().uid && self.work.nav == 0 =>
+            {
+                Some(Part::Response)
+            }
+            Event::Report(..) if self.work.nav == 1 => Some(Part::Page),
+            _ => None,
+        };
+        if let Some(part) = part {
+            self.io.motion.start(part);
+        }
         if let Err(msg) = self.work.event(event) {
             self.work.tell(msg)
         }
@@ -524,6 +598,11 @@ impl ApplicationHandler<Event> for App {
         let s = w.scale_factor();
         match event {
             WindowEvent::CloseRequested => self.close(el),
+            WindowEvent::ThemeChanged(mode) => {
+                if self.work.theme == theme::Mode::System {
+                    self.work.system_dark = mode == winit::window::Theme::Dark;
+                }
+            }
             WindowEvent::Occluded(v) => {
                 if let Some(g) = &mut self.graphics {
                     g.set_occluded(v)
@@ -594,6 +673,12 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::RedrawRequested => {
                 let g = self.graphics.as_mut().unwrap();
                 self.io.timer = self.hovered.elapsed().as_secs_f32();
+                let bg = if self.work.theme.dark(self.work.system_dark) {
+                    Color::hex(0x191e2b)
+                } else {
+                    WHITE
+                };
+                g.set_background(bg.alpha(if cfg!(target_os = "macos") { 0. } else { 1. }));
                 let shown = g.draw(|f| view::paint(f, &mut self.io, &mut self.work));
                 if !shown {
                     w.request_redraw();
@@ -616,6 +701,14 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let mut next = Vec::new();
+        if let Some(at) = self.io.motion.next {
+            if now >= at {
+                self.io.motion.next = None;
+                self.redraw();
+            } else {
+                next.push(at);
+            }
+        }
         if let Some(due) = self.due {
             if now >= due {
                 self.due = None;
@@ -628,6 +721,12 @@ impl ApplicationHandler<Event> for App {
             }
         }
         if let Some((_, at)) = &self.work.toast {
+            let fade = *at + Duration::from_millis(2450);
+            if self.work.motion && now < fade {
+                next.push(fade)
+            } else if self.work.motion && self.io.motion.next.is_none() {
+                self.redraw()
+            }
             let at = *at + Duration::from_millis(2650);
             if now >= at {
                 self.work.toast = None;

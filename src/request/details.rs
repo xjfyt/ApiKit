@@ -143,16 +143,13 @@ pub(super) fn settings(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
         Color::hex(0xcbd1da)
     };
     ui.fill(sw, track, 11.);
+    let knob = ui.slide("follow", r(if req.follow { 19. } else { 2. }, 2., 18., 18.));
     ui.fill(
-        r(
-            sw.x + if req.follow { 19. } else { 2. },
-            sw.y + 2.,
-            18.,
-            18.,
-        ),
-        WHITE,
+        r(sw.x + knob.x, sw.y + knob.y, knob.w, knob.h),
+        Color::hex(0xfefeff),
         9.,
     );
+
     if ui.hover(sw) {
         ui.border(sw.inset(-2., -2.), ACCENT.alpha(0.25), 13.);
     }

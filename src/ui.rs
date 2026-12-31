@@ -1,5 +1,6 @@
 //! Drawing primitives shared by all workbench panels. All geometry is in logical pixels.
 use crate::{automation, editor::Editor, environment, icons, request, response};
+use crate::{snippets, theme};
 use apikit_core::Rule;
 use folio_cpui::HitMap;
 pub use folio_render::{Color, Rect};
@@ -94,6 +95,11 @@ pub enum A {
     ClearFilter,
     TogglePin(usize),
     ClearReports,
+    CodeDraft,
+    CodeSent,
+    Snippet(snippets::Action),
+    Theme(theme::Mode),
+    ToggleMotion,
 }
 pub struct Focus {
     pub field: F,
@@ -113,6 +119,8 @@ pub struct Interact {
     pub pressed: Option<A>,
     pub active: bool,
     pub timer: f32,
+    pub motion: crate::motion::Motion,
+    pub hit_clip: Option<Rect>,
 }
 pub struct Ui<'a, 'b> {
     pub f: &'a mut Frame<'b>,
@@ -121,15 +129,35 @@ pub struct Ui<'a, 'b> {
     pub io: &'a mut Interact,
 }
 impl Ui<'_, '_> {
+    pub fn layer(&mut self, clip: Rect, opacity: f32, draw: impl FnOnce(&mut Ui<'_, '_>)) {
+        let old = self.io.hit_clip;
+        self.io.hit_clip = Some(old.map_or(clip, |b| b.intersect(clip)));
+        self.f.within(clip, |f| {
+            f.with_opacity(opacity, |f| {
+                let mut ui = Ui {
+                    f,
+                    io: self.io,
+                    clip,
+                    mouse: self.mouse,
+                };
+                draw(&mut ui);
+            })
+        });
+        self.io.hit_clip = old;
+    }
+    pub fn slide(&mut self, key: &'static str, target: Rect) -> Rect {
+        self.io.motion.slide(key, target)
+    }
     pub fn fill(&mut self, area: Rect, c: Color, radius: f32) {
-        self.f.rect_clipped(area, c, radius, self.clip)
+        self.f
+            .rect_clipped(area, theme::surface(c), radius, self.clip)
     }
     pub fn border(&mut self, area: Rect, c: Color, radius: f32) {
         self.f.stroke_rounded(
             area.inset(0.5, 0.5),
             radius,
             StrokeStyle::new(1.),
-            c,
+            theme::rim(c),
             self.clip,
         )
     }
@@ -140,7 +168,30 @@ impl Ui<'_, '_> {
         self.clip.contains(self.mouse.0, self.mouse.1) && b.contains(self.mouse.0, self.mouse.1)
     }
     pub fn hit(&mut self, b: Rect, a: A) {
-        self.io.hits.push(b.intersect(self.clip), a)
+        let clip = self
+            .io
+            .hit_clip
+            .map_or(self.clip, |c| self.clip.intersect(c));
+        let hit = b.intersect(clip);
+        if hit.w <= 0. || hit.h <= 0. {
+            return;
+        }
+        // Give list rows, disclosure arrows and table controls a press response too.
+        if b.h <= 66.
+            && !matches!(
+                a,
+                A::Focus(_) | A::Idle | A::Drag | A::ResizeSide | A::ResizeResponse
+            )
+        {
+            let down = self
+                .io
+                .motion
+                .depression(hit, self.io.pressed.as_ref() == Some(&a) && self.hover(b));
+            if down > 0. {
+                self.fill(hit.inset(1., 1.), ACCENT.alpha(0.082 * down), 8.);
+            }
+        }
+        self.io.hits.push(hit, a)
     }
     pub fn width(&mut self, s: &str, size: f32) -> f32 {
         self.f.measure(FontKind::Ui, size, s)
@@ -169,7 +220,8 @@ impl Ui<'_, '_> {
             b.x
         };
         let base = b.y + b.h * 0.5 + size * 0.348;
-        self.f.text_faux(k, fx, size, x, base, t, c, clip);
+        self.f
+            .text_faux(k, fx, size, x, base, t, theme::paint(c), clip);
     }
     pub fn text(&mut self, b: Rect, s: &str, size: f32, c: Color, bold: bool) {
         self.label(b, s, size, c, bold, 0)
@@ -185,7 +237,10 @@ impl Ui<'_, '_> {
             b,
             rad,
             GradientShape::Linear(angle),
-            &[ColorStop::new(top, 0.), ColorStop::new(bottom, 1.)],
+            &[
+                ColorStop::new(theme::glass_top(top), 0.),
+                ColorStop::new(theme::surface(bottom), 1.),
+            ],
             self.clip,
         );
     }
@@ -217,19 +272,21 @@ impl Ui<'_, '_> {
         );
     }
     pub fn icon(&mut self, b: Rect, name: &str, c: Color) {
-        self.f.within(self.clip, |f| icons::draw(f, name, b, c))
+        self.f
+            .within(self.clip, |f| icons::draw(f, name, b, theme::paint(c)))
     }
     pub fn tool(&mut self, b: Rect, name: &str, a: A, tip: &str) {
         let h = self.hover(b);
+        let heat = self.io.motion.heat(b, h);
         if h {
-            self.fill(b, ACCENT.alpha(0.09), 9.);
+            self.fill(b, ACCENT.alpha(0.105 * heat), 9.);
             self.io.hint = tip.into()
         }
-        let s = if h && self.io.pressed.as_ref() == Some(&a) {
-            15.
-        } else {
-            17.
-        };
+        let down = self
+            .io
+            .motion
+            .depression(b, h && self.io.pressed.as_ref() == Some(&a));
+        let s = 17. + heat * 0.6 - down * 2.5;
         self.icon(
             b.inset((b.w - s) / 2., (b.h - s) / 2.),
             name,
@@ -240,11 +297,12 @@ impl Ui<'_, '_> {
     pub fn button(&mut self, b: Rect, label: &str, icon: &str, primary: bool, a: A) {
         let h = self.hover(b);
         let rad = (b.h * 0.48).min(14.);
-        let area = if self.io.pressed.as_ref() == Some(&a) {
-            b.inset(1., 1.)
-        } else {
-            b
-        };
+        let heat = self.io.motion.heat(b, h);
+        let down = self
+            .io
+            .motion
+            .depression(b, self.io.pressed.as_ref() == Some(&a));
+        let area = b.inset(1.6 * down, 1.3 * down);
         if primary {
             self.f.within(self.clip, |f| {
                 f.shadow(
@@ -259,11 +317,7 @@ impl Ui<'_, '_> {
             self.gradient(
                 area,
                 rad,
-                if h {
-                    Color::hex(0x9171ff)
-                } else {
-                    Color::hex(0x8560f6)
-                },
+                Color::hex(0x9776ff).mix(Color::hex(0x8560f6), heat),
                 Color::hex(0x6237dc),
                 160.,
             );
@@ -271,7 +325,7 @@ impl Ui<'_, '_> {
         } else {
             self.glass(area, rad);
             if h {
-                self.fill(area, ACCENT.alpha(0.07), rad)
+                self.fill(area, ACCENT.alpha(0.07 * heat), rad)
             }
         }
         let c = if primary {

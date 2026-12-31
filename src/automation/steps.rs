@@ -236,16 +236,16 @@ pub(super) fn draw(
         },
         11.,
     );
+    let knob = ui.slide(
+        "fail-policy",
+        r(if selected { 17. } else { 2. }, 2., 18., 18.),
+    );
     ui.fill(
-        r(
-            toggle.x + if selected { 17. } else { 2. },
-            toggle.y + 2.,
-            18.,
-            18.,
-        ),
-        WHITE,
+        r(toggle.x + knob.x, toggle.y + knob.y, knob.w, knob.h),
+        Color::hex(0xfefeff),
         9.,
     );
+
     ui.hit(policy, view(Action::StopOnFail));
     if ui.hover(policy) {
         ui.io.hint = "关闭时，当前行失败后继续执行下一行数据".into();

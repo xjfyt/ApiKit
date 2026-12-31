@@ -50,6 +50,37 @@ pub fn icon(_bytes: &[u8]) {
     macos::icon(_bytes);
 }
 
+/// Default for a new profile. An explicit in-app preference takes precedence.
+pub fn reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::reduce_motion()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 1i32;
+        // SAFETY: SPI_GETCLIENTAREAANIMATION requires a writable BOOL pointer.
+        // The storage outlives the call, which neither retains it nor writes
+        // any system settings. Default to normal motion if the query fails.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::from_mut(&mut enabled).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// Hit testing is only needed for the undecorated Windows surface.
 pub fn resize_edge(_window: &Window, _x: f32, _y: f32) -> Option<ResizeDirection> {
     #[cfg(windows)]

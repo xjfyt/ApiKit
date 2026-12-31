@@ -3,9 +3,11 @@ use crate::{
     ui::*,
     workbench::{Popup, Work},
 };
+use crate::{motion::Part, theme};
 use folio_cpui::{TextBasis, box_, hstack, render};
 use folio_render::{ColorStop, FontKind, Frame, GradientShape};
 use std::sync::OnceLock;
+const TITLE_HEIGHT: f32 = 42.;
 
 pub fn logo() -> &'static (Vec<u8>, u32, u32) {
     static LOGO: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
@@ -22,6 +24,10 @@ pub fn logo() -> &'static (Vec<u8>, u32, u32) {
 }
 
 pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
+    io.motion.begin(w.motion);
+    let dark = if w.theme.dark(w.system_dark) { 1. } else { 0. };
+    let tint = io.motion.slide("appearance", r(dark, 0., 0., 0.)).x;
+    let _theme = theme::enter(tint);
     let bounds = frame.bounds();
     let (ww, hh) = (bounds.w, bounds.h);
     io.hits.clear();
@@ -39,7 +45,7 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         io,
     };
     let layer = if cfg!(target_os = "macos") && w.glass {
-        0.68
+        0.68 + tint * 0.20
     } else {
         1.
     };
@@ -49,10 +55,10 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
             0.,
             GradientShape::Linear(134.),
             &[
-                ColorStop::new(Color::hex(0xd5c8ff).alpha(layer), 0.),
-                ColorStop::new(Color::hex(0xd2e2ff).alpha(layer), 0.36),
-                ColorStop::new(Color::hex(0xcdf4ff).alpha(layer), 0.72),
-                ColorStop::new(Color::hex(0xf5dafe).alpha(layer), 1.),
+                ColorStop::new(theme::paint(Color::hex(0xd5c8ff)).alpha(layer), 0.),
+                ColorStop::new(theme::paint(Color::hex(0xd2e2ff)).alpha(layer), 0.36),
+                ColorStop::new(theme::paint(Color::hex(0xcdf4ff)).alpha(layer), 0.72),
+                ColorStop::new(theme::paint(Color::hex(0xf5dafe)).alpha(layer), 1.),
             ],
             bounds,
         );
@@ -60,12 +66,15 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         u.fill(bounds, Color::hex(0xeff1f7), 0.)
     }
     top(&mut u, w, ww);
-    let need_tree = !w.hidden && w.nav < 2;
-    let side = if need_tree {
-        w.sidebar.min(ww - 799.)
+    let width = w.sidebar.min(ww - 799.);
+    let opening = u.io.motion.show(Part::Sidebar);
+    let reveal = if w.hidden { 1. - opening } else { opening };
+    let side = if w.nav < 2 {
+        (width * reveal).round()
     } else {
         0.
     };
+    let need_tree = side > 0.;
     let m = u.f.metrics(FontKind::Ui, 13.);
     let parts = render(
         u.f,
@@ -74,7 +83,7 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
             x_height: m.x_height,
             cap_height: m.cap_height,
         },
-        r(0., 55., ww - 11., hh - 66.),
+        r(0., TITLE_HEIGHT, ww - 11., hh - TITLE_HEIGHT - 11.),
         hstack()
             .w_full()
             .h_full()
@@ -83,15 +92,28 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
             .child(box_().w(side).flex_shrink(0.).hit("tree"))
             .child(box_().flex_1().hit("content")),
     );
-    let nav = parts.rect_of(&"nav").unwrap_or(r(0., 55., 78., hh - 66.));
-    let content =
-        parts
-            .rect_of(&"content")
-            .unwrap_or(r(78. + side, 55., ww - 89. - side, hh - 66.));
+    let nav = parts
+        .rect_of(&"nav")
+        .unwrap_or(r(0., TITLE_HEIGHT, 78., hh - TITLE_HEIGHT - 11.));
+    let mut content = parts.rect_of(&"content").unwrap_or(r(
+        78. + side,
+        TITLE_HEIGHT,
+        ww - 89. - side,
+        hh - TITLE_HEIGHT - 11.,
+    ));
+    let entering = (1. - u.io.motion.show(Part::Page)) * 7.;
+    content.y += entering;
+    content.h -= entering;
     w.content = content;
     rail(&mut u, w, nav);
     if let Some(tr) = parts.rect_of(&"tree").filter(|_| need_tree) {
-        sidebar(&mut u, w, r(tr.x, tr.y, tr.w - 10., tr.h));
+        let card = r(tr.right() - width, tr.y, width - 10., tr.h);
+        if reveal < 1. {
+            u.layer(tr, reveal, |draw| sidebar(draw, w, card));
+            w.tree_area = w.tree_area.intersect(tr);
+        } else {
+            sidebar(&mut u, w, card);
+        }
         let grip = r(tr.right() - 9., tr.y + 5., 8., tr.h - 10.);
         if u.hover(grip) {
             u.fill(grip.inset(3., 14.), ACCENT.alpha(0.5), 1.)
@@ -100,8 +122,18 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     } else {
         w.tree_area = Rect::default()
     }
-    u.glass(content, 20.);
-    u.fill(content, WHITE.alpha(if w.glass { 0.72 } else { 1. }), 20.);
+    // The work area is nearly opaque. Paint one layer instead of compositing
+    // a full gradient underneath two more full-size translucent rectangles.
+    u.f.shadow(
+        content,
+        20.,
+        16.,
+        4.,
+        Color::hex(0x3c4185).alpha(0.08),
+        Some(u.f.covered(content, 20.)),
+    );
+    u.fill(content, WHITE.alpha(if w.glass { 0.965 } else { 1. }), 20.);
+    u.border(content, WHITE.alpha(0.80), 20.);
     let inner = content.inset(1., 1.);
     let body = r(inner.x, inner.y, inner.w, inner.h - 33.);
     u.clip = body;
@@ -125,20 +157,32 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
         if w.popup.is_none() {
             u.mouse = mouse
         }
-        dialogs::draw(&mut u, w);
+        let progress = u.io.motion.show(Part::Sheet);
+        u.layer(bounds, 0.35 + 0.65 * progress, |sheet| {
+            dialogs::draw(sheet, w)
+        });
         u.clip = bounds;
     }
     u.mouse = mouse;
     if let Some(menu) = w.popup.as_mut() {
-        popup(&mut u, menu);
+        let progress = u.io.motion.show(Part::Popup);
+        u.layer(bounds, 0.40 + 0.60 * progress, |popover| {
+            popup(popover, menu)
+        });
     }
     if let Some((s, t)) = &w.toast
         && t.elapsed().as_secs_f32() < 2.65
     {
         let width = (u.width(s, 13.) + 44.).min(ww - 80.);
-        let b = r((ww - width) * 0.5, hh - 93., width, 38.);
-        u.fill(b, INK.alpha(0.93), 16.);
-        u.center(b.inset(12., 0.), s, 13., WHITE, false)
+        let opacity = u.io.motion.toast_opacity(t.elapsed().as_secs_f32());
+        let b = r(
+            (ww - width) * 0.5,
+            hh - 93. + (1. - opacity) * 10.,
+            width,
+            38.,
+        );
+        u.fill(b, INK.alpha(0.93 * opacity), 16.);
+        u.center(b.inset(12., 0.), s, 13., WHITE.alpha(opacity), false)
     } else if !u.io.hint.is_empty()
         && u.io.timer >= 0.45
         && w.popup.is_none()
@@ -161,26 +205,26 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     }
 }
 fn top(u: &mut Ui, w: &Work, width: f32) {
-    u.hit(r(0., 0., width, 55.), A::Drag);
-    let x = if cfg!(target_os = "macos") { 99. } else { 17. };
+    u.hit(r(0., 0., width, TITLE_HEIGHT), A::Drag);
+    let x = if cfg!(target_os = "macos") { 86. } else { 14. };
     let (data, pw, ph) = logo();
-    u.f.pixels_scaled(r(x, 10., 35., 35.), *pw, *ph, data, u.clip);
-    u.text(r(x + 40., 0., 78., 55.), "ApiKit", 19., INK, true);
-    u.fill(r(x + 112., 18., 1., 19.), MUTED.alpha(0.24), 0.);
+    u.f.pixels_scaled(r(x, 7., 28., 28.), *pw, *ph, data, u.clip);
+    u.text(r(x + 34., 0., 61., TITLE_HEIGHT), "ApiKit", 16.5, INK, true);
+    u.fill(r(x + 98., 13., 1., 16.), MUTED.alpha(0.24), 0.);
     let pw = (u.width(&w.p().name, 14.) + 57.).min(224.);
-    let p = r(x + 125., 10., pw, 35.);
+    let p = r(x + 109., 6., pw, 30.);
     if u.hover(p) {
         u.fill(p, WHITE.alpha(0.55), 13.)
     }
-    u.icon(r(p.x + 7., 18.5, 18., 18.), "box", ACCENT);
+    u.icon(r(p.x + 7., 13., 16., 16.), "box", ACCENT);
     u.text(
-        r(p.x + 32., p.y, p.w - 56., 35.),
+        r(p.x + 30., p.y, p.w - 54., p.h),
         &w.p().name,
         14.,
         INK,
         true,
     );
-    u.icon(r(p.right() - 20., 21., 13., 13.), "down", MUTED);
+    u.icon(r(p.right() - 20., 14.5, 13., 13.), "down", MUTED);
     let mut projects: Vec<_> = w
         .projects
         .iter()
@@ -201,19 +245,19 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
     if cfg!(windows) {
         for (i, icon) in ["minus", "maximize", "close"].iter().enumerate() {
             u.tool(
-                r(right + 9. + i as f32 * 43., 9., 41., 36.),
+                r(right + 9. + i as f32 * 43., 4., 41., 34.),
                 icon,
                 A::Window(i as u8),
                 ["最小化", "最大化", "关闭"][i],
             )
         }
     }
-    let env = r(right - 185., 10., 185., 35.);
-    u.glass(env, 17.);
+    let env = r(right - 182., 6., 182., 30.);
+    u.glass(env, 14.);
     if u.hover(env) {
-        u.fill(env, ACCENT.alpha(0.04), 17.)
+        u.fill(env, ACCENT.alpha(0.04), 14.)
     }
-    u.icon(r(env.x + 13., 19., 17., 17.), "globe", ACCENT);
+    u.icon(r(env.x + 12., 13., 16., 16.), "globe", ACCENT);
     let label = w
         .p()
         .environments
@@ -221,9 +265,9 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
         .find(|e| e.id == w.p().active_env)
         .map(|e| e.name.as_str())
         .unwrap_or("选择环境");
-    u.text(r(env.x + 37., 10., 92., 35.), label, 13.3, INK, true);
-    u.icon(r(env.right() - 60., 21., 13., 13.), "down", MUTED);
-    u.fill(r(env.right() - 39., 18., 1., 19.), LINE, 0.);
+    u.text(r(env.x + 35., env.y, 89., env.h), label, 13.3, INK, true);
+    u.icon(r(env.right() - 60., 14.5, 13., 13.), "down", MUTED);
+    u.fill(r(env.right() - 39., 13., 1., 16.), LINE, 0.);
     let mut items: Vec<_> = w
         .p()
         .environments
@@ -233,14 +277,14 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
     items.push(("管理环境…".into(), A::Environments));
     u.hit(env, A::Select(items));
     u.tool(
-        r(env.right() - 34., 13., 29., 29.),
+        r(env.right() - 34., 7., 28., 28.),
         "sliders",
         A::Environments,
         "管理环境",
     );
-    let b = r(env.x - 131., 11., 117., 33.);
+    let b = r(env.x - 125., 6., 115., 30.);
     u.button(b, "导入 cURL", "terminal", false, A::Curl);
-    let b = r(b.x - 114., 11., 104., 33.);
+    let b = r(b.x - 110., 6., 101., 30.);
     if b.x > p.right() + 8. {
         u.button(b, "快捷请求", "bolt", false, A::New)
     }
@@ -248,6 +292,27 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
 fn rail(u: &mut Ui, w: &Work, area: Rect) {
     let b = area.inset(9., 0.);
     u.glass(b, 25.);
+    let slot_at = |i| {
+        r(
+            b.x + 5.,
+            if i == 3 {
+                b.bottom() - 70.
+            } else {
+                b.y + 7. + i as f32 * 70.
+            },
+            b.w - 10.,
+            60.,
+        )
+    };
+    let active = u.slide("rail", slot_at(w.nav));
+    u.gradient(
+        active,
+        20.,
+        Color::hex(0xece6ff),
+        Color::hex(0xded8ff),
+        162.,
+    );
+    u.border(active.inset(0.5, 0.5), WHITE.alpha(0.8), 20.);
     for (i, (icon, name)) in [
         ("api", "接口"),
         ("automation", "测试"),
@@ -257,22 +322,10 @@ fn rail(u: &mut Ui, w: &Work, area: Rect) {
     .iter()
     .enumerate()
     {
-        let slot = r(
-            b.x + 5.,
-            if i == 3 {
-                b.bottom() - 70.
-            } else {
-                b.y + 7. + i as f32 * 70.
-            },
-            b.w - 10.,
-            60.,
-        );
+        let slot = slot_at(i);
         let on = w.nav == i;
         let color = if on { ACCENT } else { MUTED };
-        if on {
-            u.gradient(slot, 20., Color::hex(0xece6ff), Color::hex(0xded8ff), 162.);
-            u.border(slot.inset(0.5, 0.5), WHITE.alpha(0.8), 20.);
-        } else if u.hover(slot) {
+        if !on && u.hover(slot) {
             u.fill(slot, ACCENT.alpha(0.075), 18.)
         }
         u.icon(
@@ -600,8 +653,12 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     let left = x + 12.;
     let clip = r(left, y, tab_end - left - 68., 49.);
     w.tab_area = clip;
-    u.fill(b, Color::hex(0xe9ebff).alpha(0.26), 19.);
-    u.fill(r(x, y + 49., b.w, b.h - 49.), WHITE.alpha(0.84), 0.);
+    u.fill(r(x, y, b.w, 49.), Color::hex(0xe9ebff).alpha(0.26), 19.);
+    u.fill(
+        r(x, y + 22., b.w, 27.),
+        Color::hex(0xe9ebff).alpha(0.08),
+        0.,
+    );
     u.line(x, y + 48., b.w);
     let widths = w
         .tabs
@@ -622,6 +679,18 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     w.tab_x = w.tab_x.clamp(0., (total - clip.w).max(0.));
     let mut xpos = left - w.tab_x;
     u.clip = clip;
+    let selected = u.slide(
+        "request-label",
+        r(
+            widths[..w.active].iter().sum::<f32>() + 1.,
+            7.,
+            widths[w.active] - 6.,
+            34.,
+        ),
+    );
+    let focus = r(xpos + selected.x, y + selected.y, selected.w, selected.h);
+    u.glass(focus, 12.);
+    u.border(focus, ACCENT.alpha(0.17), 12.);
     for (i, (tab, width)) in w.tabs.iter().zip(&widths).enumerate() {
         let on = i == w.active;
         let slot = r(xpos + 1., y + 7., width - 6., 34.);
@@ -629,10 +698,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         if slot.right() < clip.x || slot.x >= clip.right() {
             continue;
         }
-        if on {
-            u.glass(slot, 12.);
-            u.border(slot, ACCENT.alpha(0.17), 12.)
-        } else if u.hover(slot) {
+        if !on && u.hover(slot) {
             u.fill(slot, WHITE.alpha(0.93), 10.)
         }
         u.hit(slot, A::Tab(i));
@@ -665,6 +731,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     let tools = xpos.min(clip.right());
     u.tool(r(tools, y + 10., 30., 29.), "plus", A::New, "新建快捷请求");
     let mut menu = vec![
+        ("生成请求代码".into(), A::CodeDraft),
         ("复制为 cURL".into(), A::CopyCurl),
         ("复制请求".into(), A::Duplicate),
         ("编辑名称和目录".into(), A::SaveAs),
@@ -692,6 +759,25 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     let modes = r(right - 196., y + 9., 181., 30.);
     u.fill(modes, Color::hex(0xe8ebf4), 13.);
     let t = w.tab();
+    let selected = t.page.saturating_sub(7).min(2);
+    let position = u.slide(
+        "mode",
+        r(
+            2. + selected as f32 * 52.,
+            2.,
+            if selected == 2 { 73. } else { 51. },
+            26.,
+        ),
+    );
+    u.glass(
+        r(
+            modes.x + position.x,
+            modes.y + position.y,
+            position.w,
+            position.h,
+        ),
+        11.,
+    );
     for (i, (name, page)) in [("调试", 0), ("设计", 8), ("文档预览", 9)]
         .iter()
         .enumerate()
@@ -703,9 +789,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             26.,
         );
         let on = if i == 0 { t.page < 8 } else { t.page == *page };
-        if on {
-            u.glass(a, 11.)
-        } else if u.hover(a) {
+        if !on && u.hover(a) {
             u.fill(a, WHITE.alpha(0.48), 10.)
         }
         u.center(a, name, 12.3, if on { ACCENT } else { MUTED }, on);
@@ -806,7 +890,9 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
                     u.center(badge, &n.to_string(), 10., c, true);
                 }
                 if on {
-                    u.fill(r(xx + pad, py + 34., a.w - 2. * pad, 2.5), ACCENT, 2.)
+                    let underline =
+                        u.slide("request-tab", r(xx + pad, py + 34., a.w - 2. * pad, 2.5));
+                    u.fill(underline, ACCENT, 2.)
                 }
                 u.hit(a, A::Page(i));
                 xx += a.w;
@@ -815,8 +901,8 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
                 u.tool(
                     r(right - 46., py + 3., 30., 30.),
                     "code",
-                    A::CopyCurl,
-                    "复制为 cURL",
+                    A::CodeDraft,
+                    "从当前草稿生成代码",
                 )
             }
             u.line(x, py + 37., b.w);
@@ -830,9 +916,14 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         };
         split = (top + height).round();
         w.req_area = r(x, top, b.w, split - top - 1.);
-        let a = w.req_area;
+        let mut a = w.req_area;
+        let shift = 6. * (1. - u.io.motion.show(Part::Request));
+        a.y += shift;
+        a.h -= shift;
         let t = w.t();
-        request::draw(u, a, &t.request, &t.query, t.page, &mut t.scroll);
+        u.layer(a, 1. - shift * 0.095, |ui| {
+            request::draw(ui, a, &t.request, &t.query, t.page, &mut t.scroll)
+        });
         let grip = r(x, split - 3., b.w, 9.);
         u.fill(r(x, split, b.w, 5.), Color::hex(0xf1f3f8), 0.);
         u.line(x, split, b.w);
@@ -935,7 +1026,7 @@ fn popup(u: &mut Ui, p: &mut Popup) {
     } else {
         (p.anchor.y - h - 5.).max(9.)
     };
-    let b = r(x, y, width, h);
+    let b = r(x, y - (1. - u.io.motion.show(Part::Popup)) * 6., width, h);
     u.hit(bounds, A::Dismiss);
     u.f.shadow(b, 15., 22., 6., INK.alpha(0.16), Some(u.f.covered(b, 15.)));
     u.fill(b, Color::hex(0xfafbff), 15.);

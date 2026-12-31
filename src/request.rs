@@ -84,9 +84,15 @@ fn check(ui: &mut Ui<'_, '_>, box_r: Rect, enabled: bool, action: Action) {
 
 fn pill(ui: &mut Ui<'_, '_>, rect: Rect, label: &str, selected: bool, action: Action) {
     if selected {
-        ui.glass(rect, rect.h / 2.);
-        ui.fill(rect, ACCENT.alpha(0.075), rect.h / 2.);
-        ui.border(rect, ACCENT.alpha(0.24), rect.h / 2.);
+        let track = if matches!(action, Action::BodyKind(_)) {
+            "body"
+        } else {
+            "auth"
+        };
+        let bg = ui.slide(track, rect);
+        ui.glass(bg, bg.h / 2.);
+        ui.fill(bg, ACCENT.alpha(0.075), bg.h / 2.);
+        ui.border(bg, ACCENT.alpha(0.24), bg.h / 2.);
     } else if ui.hover(rect) {
         ui.fill(rect, PAPER, rect.h / 2.);
     }

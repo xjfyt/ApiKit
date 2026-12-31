@@ -255,12 +255,12 @@ fn section_tabs(
     let associated = associated_scene(auto, project);
     let bar = r(area.x + MARGIN, area.y + 14., 288., 34.);
     ui.fill(bar, Color::hex(0xf0f1f8), 13.);
+    let pill = ui.slide("test-page", r(3. + active as f32 * 94., 3., 94., 28.));
+    ui.glass(r(bar.x + pill.x, bar.y + pill.y, pill.w, pill.h), 10.);
     for (index, label) in ["步骤编排", "测试数据", "运行报告"].into_iter().enumerate() {
         let b = r(bar.x + 3. + index as f32 * 94., bar.y + 3., 94., 28.);
         let selected = active == index;
-        if selected {
-            ui.glass(b, 10.)
-        } else if ui.hover(b) {
+        if !selected && ui.hover(b) {
             ui.fill(b, WHITE.alpha(0.55), 10.)
         }
         ui.center(

@@ -179,6 +179,16 @@ fn heading(ui: &mut Ui<'_, '_>, area: Rect, resp: Option<&Response>, example: bo
         tool("download", A::Resp(Action::Save), "另存原始响应正文");
         tool("copy", A::Resp(Action::Copy), "复制当前视图");
         tool("search", A::Resp(Action::Search), "在响应中查找");
+        if resp.is_some() {
+            end -= 104.;
+            ui.button(
+                r(end, y + 4., 96., 30.),
+                "生成代码",
+                "code",
+                false,
+                A::CodeSent,
+            );
+        }
     }
     let (label, color) = if running {
         ("请求中".into(), ACCENT)
@@ -274,7 +284,8 @@ fn tabs(ui: &mut Ui<'_, '_>, area: Rect, viewer: &Viewer, resp: Option<&Response
         ui.center(b, label, size, text, active);
         ui.hit(b.inset(-5., -2.), A::Resp(Action::Tab(page)));
         if active {
-            ui.fill(r(b.x, y + 31., width, 2.5), ACCENT, 1.25);
+            let line = ui.slide("response-tab", r(b.x, y + 31., width, 2.5));
+            ui.fill(line, ACCENT, 1.25);
         }
         x += width + if small { 8. } else { 17. };
     }
@@ -392,7 +403,7 @@ pub fn draw(
         return;
     }
     tabs(ui, area, viewer, resp, req);
-    let mut y = area.y + 77.;
+    let mut y = area.y + 77. + 6. * (1. - ui.io.motion.show(crate::motion::Part::Response));
     if viewer.document.is_none() {
         viewer.document = Some(Document::new(viewer.page, resp, req, viewer.revealed));
     }

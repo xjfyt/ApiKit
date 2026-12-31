@@ -1,13 +1,13 @@
 # ApiKit 图标
 
-<img src="../assets/ApiKit.png" width="220" alt="白色代码括号与青色斜线叠在紫色玻璃底座上">
+<img src="../assets/ApiKit.png" width="180" alt="蓝色圆角方形底座上的白色代码符号">
 
 [透明底原图](../assets/ApiKit.png) · [工具栏与窗口用图](../assets/toolbar.png)
 
-图标由内置 ImageGen 按下方提示词生成。构建时只需要仓库内的 PNG。工具栏版本缩放到 128 × 128，标题栏按屏幕比例绘制。
+采用简洁的蓝色渐变和粗圆角代码符号，便于在较小的标题栏和 Dock 中识别。通过内置 ImageGen 生成，工具栏资源由原图缩放到 128 × 128。应用运行时仅加载本地 PNG。
 
 ## 生成提示词
 
 ```text
-Use case: logo-brand. Standalone Apple macOS app icon for the developer API client ApiKit, 1:1 square transparent PNG. A single perfectly centered large rounded-square squircle in luminous rich iris purple, periwinkle and indigo tinted liquid glass with an integrated bright cyan lower edge, soft bevel, polished Apple-quality optics. A bold distinctive central frosted WHITE three dimensional glyph combining two opposing angled code brackets < > and a tilted bright cyan glass forward slash /, reading </> as one compact mark. Simple and instantly readable at 24px. White bracket arms are thick with very gently rounded joints. Front-on orthographic, symmetrical, no tilt, no scene, no detached elements, no typography, no word, no border outside icon tile, no extraneous bubbles, no sparkle, no drop shadow outside the tile. Actual transparency in the 5 percent margin around the icon. Refined clean minimal Apple liquid glass icon with punchy contrast.
+Use case: logo-brand. Design ONE native macOS and iOS application icon for ApiKit, a developer API client. Square transparent PNG. An impeccably simple flat vector-like icon similar in visual language to the classic Apple App Store icon. A centered, large rounded superellipse square occupying 91% of image width with perfectly smooth rounded corners. One seamless vertical sky blue to medium rich Apple blue gradient from #23B9FC on top to #0873EE on the bottom. On that tile, draw one minimalist pure-white mark </> representing code: two matching chunky open angle chevrons framing a separate forward slash. Each stroke is a uniform thick white rounded-end bar, visually balanced like the sticks of the Apple App Store icon but clearly a different original CODE symbol, no letter A. Center perfectly on the tile. The symbol occupies 65% of the tile width. The slash is a little taller than the chevrons. Very clear at tiny sizes. No additional detail, NO glass, bevel, gloss, shine, texture, stroke outline, shadow, reflections, dimensional effects, typography or text. No surrounding plate. Margins outside the blue rounded tile must be transparent. Orthographic, front-facing.
 ```

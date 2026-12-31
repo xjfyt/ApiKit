@@ -15,11 +15,12 @@ fn frame(ui: &mut Ui<'_, '_>, width: f32, height: f32) -> Rect {
     ui.clip = bounds;
     ui.io.fields.clear();
     ui.io.hint.clear();
-    ui.fill(bounds, Color::hex(0x182340).alpha(0.25), 0.);
+    let shown = ui.io.motion.show(crate::motion::Part::Sheet);
+    ui.fill(bounds, Color::hex(0x182340).alpha(0.25 * shown), 0.);
     ui.hit(bounds, A::Dismiss);
     let area = r(
         ((bounds.w - width) * 0.5).round(),
-        ((bounds.h - height) * 0.5).round(),
+        ((bounds.h - height) * 0.5 + (1. - shown) * 15.).round(),
         width,
         height,
     );
@@ -367,7 +368,7 @@ fn import_panel(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
         ui,
         r(area.x, area.y + 210., area.w, area.h - 210.),
         message,
-        &mut w.settings_y,
+        &mut w.dialog_y,
         false,
     );
 }
@@ -376,6 +377,13 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     let Some(modal) = w.modal else { return };
     let old = ui.clip;
     let (width, height, title, icon, confirm) = match modal {
+        Modal::Code => (
+            1060_f32.min(old.w - 48.),
+            700_f32.min(old.h - 48.),
+            "",
+            "",
+            "",
+        ),
         Modal::Env => (800., 500., "", "", ""),
         Modal::Save => (468., 330., "保存接口", "save", "保存"),
         Modal::NewFolder => (450., 252., "新建目录", "folder", "创建"),
@@ -394,6 +402,11 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
         Modal::ClearReports => (456., 240., "清空运行报告？", "trash", "清空报告"),
     };
     let area = frame(ui, width, height);
+    if modal == Modal::Code {
+        crate::snippets::draw(ui, area, &mut w.snippets, &w.banner);
+        ui.clip = old;
+        return;
+    }
     if modal == Modal::Env {
         environment::draw(ui, area, &mut w.env, &w.temp);
         if !w.banner.is_empty() {
@@ -471,7 +484,7 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
                     inner.h - if w.banner.is_empty() { 12. } else { 39. },
                 ),
                 &w.extra,
-                &mut w.settings_y,
+                &mut w.dialog_y,
                 true,
             );
         }
@@ -482,11 +495,11 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
                 ui,
                 r(x, y + 63., b, inner.h - 63.),
                 &w.extra,
-                &mut w.settings_y,
+                &mut w.dialog_y,
                 false,
             );
         }
-        Modal::Env => unreachable!(),
+        Modal::Env | Modal::Code => unreachable!(),
         _ => {
             let text = match modal {
                 Modal::Close(i) => format!(

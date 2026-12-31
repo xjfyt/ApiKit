@@ -1,6 +1,6 @@
 //! Project preferences and local request history. History records keep their
 //! original indices through filtering, so reopening a row creates the right draft.
-use crate::{ui::*, workbench::Work};
+use crate::{theme::Mode, ui::*, workbench::Work};
 use apikit_core::History;
 use chrono::{DateTime, Local};
 
@@ -255,184 +255,291 @@ fn history_row(ui: &mut Ui<'_, '_>, b: Rect, idx: usize, h: &History) {
     ui.line(b.x + 10., b.bottom() - 1., b.w - 20.);
 }
 
+const SETTING_HEIGHT: f32 = 55.;
+const GROUP_TITLE: f32 = 33.;
+
+enum Control {
+    Theme(Mode),
+    Toggle(&'static str, bool, A),
+    Button(&'static str, A),
+    Empty,
+}
+
+// The hint is underneath the title so both remain readable on narrow screens.
+struct Setting<'a>(&'static str, Color, &'a str, &'a str, Control);
+
 fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
-    let width = (area.w - 70.).min(940.);
-    let left = area.x + (area.w - width) * 0.5;
-    let right = left + width;
-    let content = 612.;
-    w.settings_y = w.settings_y.clamp(0., (content - area.h).max(0.));
-    let top = area.y + 24. - w.settings_y;
-    let p = w.p();
-    ui.text(r(left, top, width - 145., 32.), "项目设置", 21., INK, true);
+    let width = (area.w - 48.).min(784.);
+    let left = (area.x + (area.w - width) / 2.).round();
+    let head = r(left, area.y + 14., width, 33.);
+    ui.text(head, "设置", 21., INK, true);
     ui.button(
-        r(right - 112., top, 112., 34.),
+        r(head.right() - 108., head.y, 108., head.h),
         "新建项目",
         "plus",
         true,
         A::NewProject,
     );
-    let summary = r(left, top + 52., width, 84.);
-    ui.gradient(
-        summary,
-        16.,
-        Color::hex(0xf1edff),
-        Color::hex(0xeaf6ff),
-        110.,
-    );
-    ui.border(summary, Color::hex(0xe1e1f6), 16.);
-    let mark = r(left + 17., summary.y + 18., 48., 48.);
-    ui.glass(mark, 14.);
-    ui.icon(mark.inset(11., 11.), "layers", ACCENT);
-    let name = folio_cpui::truncate_end(&p.name, width - 240., |s| ui.width(s, 18.));
-    ui.text(
-        r(left + 82., summary.y + 14., width - 232., 29.),
-        &name,
-        18.,
-        INK,
-        true,
-    );
+
+    let p = &w.projects[w.project];
     let stats = format!(
-        "{} 个接口     ·     {} 个场景     ·     {} 个环境",
+        "{} 个接口   ·   {} 个场景   ·   {} 个环境",
         p.requests.len(),
         p.scenarios.len(),
         p.environments.len()
-    );
-    ui.text(
-        r(left + 82., summary.y + 43., width - 232., 25.),
-        &stats,
-        12.7,
-        MUTED,
-        false,
-    );
-    ui.button(
-        r(right - 120., summary.y + 25., 102., 34.),
-        "重命名",
-        "edit",
-        false,
-        A::RenameProject,
     );
     let env = p
         .environments
         .iter()
         .find(|e| e.id == p.active_env)
         .map_or("未选择", |e| e.name.as_str());
+    let environment = format!("当前环境为「{env}」，私密变量仅在本次会话可用");
     let count = w.jars.get(&w.jar_key()).map_or(0, |j| j.len());
-    let items = [
+    let cookies = format!("当前环境有 {count} 条记录，按项目和环境隔离");
+    use Control::{Button, Empty, Theme, Toggle};
+    let groups: [(&str, &[Setting<'_>]); 3] = [
         (
-            "环境与会话",
-            "globe",
-            BLUE,
-            "环境变量",
-            format!("当前环境为「{env}」，私密值仅在本次会话可用。"),
-            "管理环境",
-            A::Environments,
+            "当前项目",
+            &[
+                Setting(
+                    "box",
+                    ACCENT,
+                    &p.name,
+                    &stats,
+                    Button("重命名", A::RenameProject),
+                ),
+                Setting(
+                    "globe",
+                    BLUE,
+                    "环境变量",
+                    &environment,
+                    Button("管理环境", A::Environments),
+                ),
+                Setting(
+                    "cookie",
+                    method_color("POST"),
+                    "会话 Cookie",
+                    &cookies,
+                    if count == 0 {
+                        Empty
+                    } else {
+                        Button("清空会话", A::ClearJar)
+                    },
+                ),
+            ],
         ),
         (
-            "",
-            "cookie",
-            Color::hex(0xc97719),
-            "会话 Cookie",
-            format!("当前环境有 {count} 条，按项目和环境隔离。"),
-            "清空会话",
-            A::ClearJar,
+            "外观与布局",
+            &[
+                Setting("sun", BLUE, "主题", "可随系统外观自动切换", Theme(w.theme)),
+                Setting(
+                    "droplet",
+                    ACCENT,
+                    "液态玻璃",
+                    "为导航栏和工具栏添加半透明材质",
+                    Toggle("glass", w.glass, A::ToggleGlass),
+                ),
+                Setting(
+                    "bolt",
+                    method_color("POST"),
+                    "界面动效",
+                    "点击控件和切换页面时显示过渡动画",
+                    Toggle("motion", w.motion, A::ToggleMotion),
+                ),
+                Setting(
+                    "panel",
+                    MUTED,
+                    "工作台布局",
+                    "恢复侧栏宽度、响应区比例和默认玻璃效果",
+                    Button("恢复默认", A::ResetLayout),
+                ),
+            ],
         ),
         (
             "项目数据",
-            "download",
-            GREEN,
-            "导入与导出",
-            "支持 OpenAPI、Postman 和 ApiKit 项目 JSON。导入会创建新项目。".into(),
-            "导入项目",
-            A::Import,
-        ),
-        (
-            "",
-            "refresh",
-            BLUE,
-            "重新载入",
-            "从本机读取最新项目，未保存的编辑将被丢弃。".into(),
-            "重新载入",
-            A::Reload,
-        ),
-        (
-            "界面",
-            "droplet",
-            ACCENT,
-            "液态玻璃",
-            "在导航栏和工具栏显示半透明材质。".into(),
-            "",
-            A::ToggleGlass,
-        ),
-        (
-            "",
-            "panel",
-            MUTED,
-            "工作台布局",
-            "恢复侧栏宽度、响应区比例和默认玻璃效果。".into(),
-            "恢复默认",
-            A::ResetLayout,
+            &[
+                Setting(
+                    "download",
+                    GREEN,
+                    "导入项目",
+                    "将 OpenAPI、Postman 或 ApiKit 的 JSON 文件导入为新项目",
+                    Button("选择文件", A::Import),
+                ),
+                Setting(
+                    "upload",
+                    BLUE,
+                    "导出项目",
+                    "另存为 ApiKit JSON 文件，排除私密值、历史记录和测试报告",
+                    Button("导出项目", A::Export),
+                ),
+                Setting(
+                    "refresh",
+                    MUTED,
+                    "从本机重新载入",
+                    "读取最新项目数据，未保存的修改会丢失",
+                    Button("重新载入", A::Reload),
+                ),
+            ],
         ),
     ];
-    let mut y = top + 145.;
-    for (section, icon, tint, name, desc, label, act) in items {
-        if !section.is_empty() {
-            ui.text(r(left + 3., y, width, 32.), section, 13., MUTED, true);
-            y += 33.;
-            ui.fill(r(left, y, width, 110.), TINT.alpha(0.64), 14.);
-            ui.border(r(left, y, width, 110.), LINE.alpha(0.88), 14.);
-        } else {
-            ui.line(left + 56., y, width - 74.);
-        }
-        let tile = r(left + 14., y + 12., 31., 31.);
-        ui.fill(tile, tint.alpha(0.1), 9.);
-        ui.icon(tile.inset(6., 6.), icon, tint);
-        let limit = if act == A::Import {
-            right - 233.
-        } else {
-            right - 128.
-        };
-        ui.text(r(left + 58., y, 105., 55.), name, 13.7, INK, true);
-        let description =
-            folio_cpui::truncate_end(&desc, limit - left - 166., |s| ui.width(s, 12.6));
+
+    let body = r(
+        area.x,
+        head.bottom() + 4.,
+        area.w,
+        area.bottom() - head.bottom() - 4.,
+    );
+    let total = groups
+        .iter()
+        .map(|(_, rows)| GROUP_TITLE + SETTING_HEIGHT * rows.len() as f32)
+        .sum::<f32>()
+        + 16.;
+    w.settings_y = w.settings_y.clamp(0., (total - body.h).max(0.));
+    let previous = ui.clip;
+    ui.clip = body.intersect(previous);
+    let mut y = body.y - w.settings_y;
+    for (heading, rows) in groups {
         ui.text(
-            r(left + 162., y, limit - left - 162., 55.),
-            &description,
-            12.6,
+            r(left + 4., y + 2., width, GROUP_TITLE - 2.),
+            heading,
+            13.,
             MUTED,
-            false,
+            true,
         );
-        let bx = r(right - 110., y + 12., 94., 31.);
-        match act {
-            A::ToggleGlass => {
-                let track = r(right - 64., y + 15., 44., 25.);
-                ui.fill(track, if w.glass { ACCENT } else { SOFT.alpha(0.5) }, 12.5);
-                let knob = r(
-                    track.x + if w.glass { 21.5 } else { 2.5 },
-                    track.y + 2.5,
-                    20.,
-                    20.,
-                );
-                ui.fill(knob, WHITE, 10.);
-                if ui.hover(bx) {
-                    ui.border(track.inset(-2., -2.), ACCENT.alpha(0.28), 14.5);
+        y += GROUP_TITLE;
+        let group = r(left, y, width, SETTING_HEIGHT * rows.len() as f32);
+        ui.fill(group, MUTED.alpha(0.045), 14.);
+        ui.border(group, LINE.alpha(0.74), 14.);
+        for (index, row) in rows.iter().enumerate() {
+            let rect = r(left, y, width, SETTING_HEIGHT);
+            if rect.bottom() > body.y && rect.y < body.bottom() {
+                if index > 0 {
+                    ui.line(left + 56., y, width - 72.);
                 }
-                ui.hit(bx, act);
+                setting_row(ui, rect, row);
             }
-            A::Import => {
-                ui.button(r(bx.x - 105., bx.y, bx.w, bx.h), label, "", false, act);
-                ui.button(bx, "导出项目", "", false, A::Export);
-            }
-            A::ClearJar if count == 0 => ui.center(bx, "暂无记录", 12.6, SOFT, false),
-            _ => ui.button(bx, label, "", false, act),
+            y += SETTING_HEIGHT;
         }
-        y += 55.;
     }
-    ui.scrollbar(area.inset(3., 2.), content, w.settings_y);
+    ui.clip = previous;
+    if w.settings_y > 0. {
+        ui.line(left, body.y, width);
+    }
+    ui.scrollbar(body.inset(3., 2.), total, w.settings_y);
+}
+
+fn setting_row(ui: &mut Ui<'_, '_>, row: Rect, setting: &Setting<'_>) {
+    let Setting(icon, color, title, hint, action) = setting;
+    let mark = r(row.x + 14., row.y + 12., 31., 31.);
+    ui.fill(mark, color.alpha(0.11), 9.);
+    ui.icon(mark.inset(6., 6.), icon, *color);
+    let width = match action {
+        Control::Theme(_) => 220.,
+        Control::Toggle(..) => 42.,
+        _ => 94.,
+    };
+    let b = r(row.right() - width - 16., row.y + 12., width, 31.);
+    let x = row.x + 56.;
+    let available = b.x - x - 12.;
+    let title = folio_cpui::truncate_end(title, available, |s| ui.width(s, 14.));
+    let hint = folio_cpui::truncate_end(hint, available, |s| ui.width(s, 12.3));
+    ui.text(r(x, row.y + 6., available, 22.), &title, 14., INK, true);
+    ui.text(r(x, row.y + 28., available, 20.), &hint, 12.3, MUTED, false);
+    match action {
+        Control::Theme(mode) => theme_selector(ui, b, *mode),
+        Control::Toggle(key, on, act) => {
+            let track = b.inset(0., 3.5);
+            ui.fill(track, if *on { ACCENT } else { SOFT.alpha(0.5) }, 12.);
+            let knob = ui.slide(key, r(if *on { 20. } else { 2. }, 2., 20., 20.));
+            ui.fill(
+                r(track.x + knob.x, track.y + knob.y, knob.w, knob.h),
+                Color::hex(0xfefeff),
+                10.,
+            );
+            if ui.hover(row) {
+                ui.border(track.inset(-2., -2.), ACCENT.alpha(0.28), 14.);
+            }
+            ui.hit(row, act.clone());
+        }
+        Control::Button(label, act) => ui.button(b, label, "", false, act.clone()),
+        Control::Empty => ui.center(b, "暂无记录", 12.6, SOFT, false),
+    }
+}
+
+fn theme_selector(ui: &mut Ui<'_, '_>, b: Rect, mode: Mode) {
+    ui.fill(b, MUTED.alpha(0.1), 11.);
+    let cells = [
+        (Mode::System, "跟随系统", r(2., 2., 88., b.h - 4.)),
+        (Mode::Light, "浅色", r(90., 2., 64., b.h - 4.)),
+        (Mode::Dark, "深色", r(154., 2., 64., b.h - 4.)),
+    ];
+    // Animate in local coordinates, so the thumb follows scroll and resize
+    // synchronously. Labels and hit areas always stay in their own segments.
+    let place = |local: Rect| r(b.x + local.x, b.y + local.y, local.w, local.h);
+    if let Some((_, _, local)) = cells.iter().find(|(choice, _, _)| *choice == mode) {
+        let selected = ui.slide("theme", *local);
+        ui.glass(place(selected), 9.);
+    }
+    for (choice, label, local) in cells {
+        let cell = place(local);
+        let selected = mode == choice;
+        if !selected && ui.hover(cell) {
+            ui.fill(cell, ACCENT.alpha(0.07), 9.);
+        }
+        ui.center(
+            cell,
+            label,
+            12.8,
+            if selected { ACCENT } else { MUTED },
+            selected,
+        );
+        ui.hit(cell, A::Theme(choice));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_settings_scrolls_without_moving_the_header_or_mixing_theme_hits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut work = Work::new(rt.handle().clone(), None, true).unwrap();
+        work.nav = 3;
+        let mut io = Interact::default();
+        let mut renderer =
+            folio_render::Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+        let mut paint = |w: &mut Work, io: &mut Interact| {
+            renderer.invalidate();
+            assert!(renderer.draw(|f| crate::view::paint(f, io, w)));
+        };
+        paint(&mut work, &mut io);
+        let header = io.hits.rect_of(&A::NewProject).unwrap();
+        for mode in [Mode::System, Mode::Light, Mode::Dark] {
+            let action = A::Theme(mode);
+            let cell = io.hits.rect_of(&action).unwrap();
+            assert_eq!(
+                io.hits.at(cell.x + cell.w / 2., cell.y + cell.h / 2.),
+                Some(&action)
+            );
+        }
+        assert!(
+            io.hits.rect_of(&A::ToggleGlass).unwrap().bottom()
+                <= io.hits.rect_of(&A::ToggleMotion).unwrap().y
+        );
+        work.settings_y = f32::MAX;
+        paint(&mut work, &mut io);
+        assert!(work.settings_y > 0. && work.settings_y < 660.);
+        assert_eq!(io.hits.rect_of(&A::NewProject).unwrap().y, header.y);
+        assert!(
+            io.hits.rect_of(&A::Import).unwrap().bottom() < io.hits.rect_of(&A::Export).unwrap().y
+        );
+        assert!(
+            io.hits.rect_of(&A::Export).unwrap().bottom() < io.hits.rect_of(&A::Reload).unwrap().y
+        );
+    }
 
     #[test]
     fn search_across_method_path_name_and_status() {

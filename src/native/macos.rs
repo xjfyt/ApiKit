@@ -35,6 +35,20 @@ pub(super) fn icon(bytes: &[u8]) {
     }
 }
 
+pub(super) fn reduce_motion() -> bool {
+    if MainThreadMarker::new().is_none() || !available!(macos = 10.12) {
+        return false;
+    }
+    // SAFETY: This read-only NSWorkspace property is available on macOS
+    // 10.12 and later. Query only on the main thread, outside the paint loop.
+    unsafe {
+        msg_send![
+            &*NSWorkspace::sharedWorkspace(),
+            accessibilityDisplayShouldReduceMotion
+        ]
+    }
+}
+
 pub(super) fn setup(window: &Window) {
     let (Some(mtm), Ok(handle)) = (MainThreadMarker::new(), window.window_handle()) else {
         return;
@@ -98,20 +112,23 @@ define_class!(
                 && win.toolbar().is_none()
             {
                 win.setToolbar(Some(self));
+                if let Some(view) = win.contentView() {
+                    view.setNeedsDisplay(true);
+                }
             }
         }
     }
 );
 
 fn install_toolbar(mtm: MainThreadMarker, win: &NSWindow) {
-    // An empty unified toolbar leaves the traffic lights under AppKit's
-    // layout and accessibility control. Remove it before entering full screen
-    // so the system doesn't put an empty row on top of the CPUI header.
+    // AppKit's compact toolbar centers the standard window buttons in the
+    // 42 pt CPUI header. Leave it empty to pass clicks through to the canvas.
+    // Detach it in full screen to avoid a second toolbar above that header.
     static TOOLBAR_KEY: u8 = 0;
     let key = std::ptr::addr_of!(TOOLBAR_KEY).cast();
     let raw_win = std::ptr::from_ref(win).cast::<AnyObject>();
     win.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
-    win.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    win.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
     // SAFETY: The association key has a unique static address. Only AppKit's
     // main thread installs the toolbar or delivers its NSNotification actions.
     unsafe {

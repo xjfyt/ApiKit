@@ -52,9 +52,35 @@ fn workspace_at_desktop_and_minimum_sizes() {
     let mut g = Renderer::offscreen(1350., 810., 1., WHITE, None, None).unwrap();
     snap(&mut g, &mut app, "start");
     assert!(app.io.hits.rect_of(&A::Send).is_some());
+    let public = apikit_core::codegen::public_vars(app.work.p());
+    app.work.t().sent = Some(workbench::Tab::sent_snapshot(
+        &app.work.tab().request,
+        public,
+    ));
     app.work.t().response = Some(res);
     app.work.t().view = Default::default();
     snap(&mut g, &mut app, "main");
+    assert!(app.io.hits.rect_of(&A::CodeSent).is_some());
+    assert!(app.io.hits.rect_of(&A::CodeDraft).is_some());
+    app.act(A::Theme(theme::Mode::Dark));
+    snap(&mut g, &mut app, "dark");
+    app.act(A::CodeSent);
+    assert_eq!(app.work.modal, Some(Modal::Code));
+    app.act(A::Snippet(snippets::Action::Select(1)));
+    snap(&mut g, &mut app, "code-dark");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Snippet(snippets::Action::Copy))
+            .is_some()
+    );
+    app.key(Key::Named(NamedKey::Escape), None, false);
+    assert!(app.work.modal.is_none());
+    app.act(A::Theme(theme::Mode::Light));
+    app.act(A::CodeDraft);
+    app.act(A::Snippet(snippets::Action::Select(9)));
+    snap(&mut g, &mut app, "code");
+    app.act(A::Dismiss);
     app.act(A::Curl);
     app.work.entry="curl 'https://example.test/api/items?lang=zh' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"sku\":\"A17\",\"qty\":2}'".into();
     snap(&mut g, &mut app, "curl");
@@ -68,9 +94,15 @@ fn workspace_at_desktop_and_minimum_sizes() {
     snap(&mut g, &mut app, "report");
     app.act(A::Nav(3));
     snap(&mut g, &mut app, "settings");
+    app.act(A::Theme(theme::Mode::Dark));
+    snap(&mut g, &mut app, "settings-dark");
+    app.act(A::Theme(theme::Mode::System));
     app.act(A::Nav(0));
     g.resize_offscreen(980., 660., 1.);
     snap(&mut g, &mut app, "compact");
+    app.act(A::CodeSent);
+    snap(&mut g, &mut app, "code-compact");
+    app.act(A::Dismiss);
     assert!(app.io.hits.rect_of(&A::Send).is_some());
     for n in 0..10 {
         app.act(A::Page(n));
@@ -112,10 +144,86 @@ fn late_response_does_not_replace_current_tab() {
         a.work.p().id.clone(),
         t.uid.clone(),
         "old".into(),
-        Box::new(t.request.clone()),
+        Box::new((t.request.clone(), Vars::new())),
         Default::default(),
     );
     a.work.event(ev).unwrap();
     assert!(a.work.tab().response.is_none());
     assert!(a.work.p().history.is_empty());
+}
+
+#[test]
+fn sent_code_uses_original_environment_and_excludes_private_values() {
+    use apikit_core::{Row, codegen};
+    let (_rt, mut app) = fixture();
+    let mut hidden = Row::new("account", "internal-value");
+    hidden.secret = true;
+    app.work.projects[0].environments[0].vars.push(hidden);
+    app.work
+        .t()
+        .request
+        .headers
+        .push(Row::new("X-Account", "{{account}}"));
+    let vars = codegen::public_vars(app.work.p());
+    app.work.t().sent = Some(workbench::Tab::sent_snapshot(&app.work.tab().request, vars));
+    app.work.projects[0].environments[0].vars[0].value = "https://changed.test".into();
+    app.work.change(&F::Url, "{{baseUrl}}/new".into());
+    app.modifiers = ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::SHIFT;
+    app.key(Key::Character("G".into()), None, false);
+    assert_eq!(app.work.modal, Some(Modal::Code));
+    for i in 0..codegen::CLIENTS.len() {
+        app.act(A::Snippet(snippets::Action::Select(i)));
+        let text = app.work.snippets.preview_text();
+        assert!(
+            text.contains("/items/42"),
+            "{}",
+            codegen::CLIENTS[i].language
+        );
+        assert!(!text.contains("changed.test") && !text.contains("internal-value"));
+    }
+    app.act(A::Dismiss);
+    app.act(A::CodeDraft);
+    let text = app.work.snippets.preview_text();
+    assert!(text.contains("changed.test/new") && !text.contains("internal-value"));
+    app.act(A::Dismiss);
+    assert!(app.work.snippets.preview_text().is_empty());
+    assert!(app.work.tab().running.is_none());
+}
+#[test]
+fn dialog_scroll_is_independent_of_settings() {
+    let (_rt, mut app) = fixture();
+    app.act(A::Nav(3));
+    app.work.settings_y = 125.;
+    app.act(A::RenameProject);
+    app.wheel(0., 80.);
+    app.act(A::Dismiss);
+    assert_eq!(app.work.settings_y, 125.);
+}
+
+#[test]
+fn motion_survives_rapid_navigation_and_can_be_disabled() {
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.work.motion = true;
+    for act in [
+        A::Nav(0),
+        A::Page(1),
+        A::Panel,
+        A::Panel,
+        A::Nav(3),
+        A::Theme(theme::Mode::Dark),
+        A::ToggleMotion,
+    ] {
+        app.act(act);
+        g.invalidate();
+        assert!(g.draw(|f| view::paint(f, &mut app.io, &mut app.work)));
+    }
+    assert!(app.io.motion.next.is_none());
+    assert_eq!(app.work.theme, theme::Mode::Dark);
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Theme(theme::Mode::System))
+            .is_some()
+    );
 }

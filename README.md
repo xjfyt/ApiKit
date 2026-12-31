@@ -9,6 +9,10 @@
 
 ![ApiKit 调试本机示例商店中的商品详情，响应状态 200，两个断言通过](docs/images/workbench.png)
 
+在「设置 → 外观与布局」选择跟随系统、浅色或深色，还可以单独开关玻璃效果和界面动效。首次启动时读取系统的减少动态效果偏好。之后，设置会随本机工作区保存。
+
+[深色工作台](docs/images/dark.png) · [纵向设置页](docs/images/settings.png)
+
 ## 第一次运行
 
 需要 Rust 1.97.1 和本机的 C 编译工具链。macOS 使用 Xcode Command Line Tools，Windows 使用 MSVC 与 Windows SDK，参见 [Windows 开发与验收](docs/windows.md)。首次构建需要下载 Cargo 依赖。仓库内包含完整的 [CPUI 源码与资源](docs/cpui.md)，可独立构建。
@@ -41,6 +45,18 @@ cargo run --locked --release
 
 从浏览器复制 Bash 格式的 cURL，直接贴入地址栏或打开「导入 cURL」。程序只解析文本。确认后会创建一份未发送的草稿，本地附件需要手动重新选择。
 
+### 生成客户端代码
+
+发送请求后，在「返回响应」工具栏点击「生成代码」。这里使用发起该次请求时保存的脱敏快照，即使之后切换了环境或修改了参数，也会保留原来的请求目标。在请求编辑区点击 `</>` 可为当前草稿生成代码。这两个入口都不会发出额外请求。
+
+![用上次发送的参数生成 Python 请求](docs/images/code-dark.png)
+
+选择 cURL、Python requests、JavaScript fetch、Node.js axios、Go、Java、C#、Swift、PHP、Rust、Kotlin 或 Ruby。可用 ↑ / ↓ 切换，打开自动换行不影响复制结果。点击「复制代码」或按 ⌘ C / Ctrl C。
+
+- [浅色示例](docs/images/code.png)展示 Rust reqwest。需要自行准备相应客户端依赖。
+- 已标记的私密变量、部分敏感字段、鉴权和 Cookie 会被替换为 `REPLACE_WITH_PRIVATE_VALUE`，会话 Cookie 不会带入。对外分享前仍需检查自定义字段和正文。
+- 示例按初始请求生成，不复现后续跳转、客户端自动添加的头和脚本。附件和超出 512 KiB 限额的请求示例会给出提示。个别语言对重复请求头、特殊方法或 GET 正文存在限制，按面板提示处理。
+
 ### 常用快捷键
 
 使用 macOS 的 ⌘ 或 Windows 的 Ctrl 加下列按键。
@@ -52,6 +68,7 @@ cargo run --locked --release
 | I / O | 导入 cURL / 项目文件 |
 | Enter | 发送或停止请求，在测试页打开运行确认或停止场景 |
 | S / W | 保存 / 关闭当前请求标签 |
+| Shift + G | 打开代码面板，优先使用上次发送的内容，没有响应时使用草稿 |
 | F / B | 查找响应 / 切换侧栏 |
 
 单按 Esc 可关闭弹层，或停止当前正在执行的请求或测试。

@@ -100,6 +100,7 @@ impl Project {
             .unwrap_or_default()
     }
 }
+pub mod codegen;
 pub mod curl;
 pub mod http;
 pub mod import;

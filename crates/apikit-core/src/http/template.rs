@@ -189,7 +189,7 @@ pub(crate) fn url(text: &str, vars: &Vars) -> Result<Url, String> {
     url.set_fragment(None);
     Ok(url)
 }
-pub(super) fn json(text: &str, vars: &Vars) -> Result<String, String> {
+pub(crate) fn json(text: &str, vars: &Vars) -> Result<String, String> {
     let out = Expansion::new(vars).interpolate(text, Kind::Json)?;
     serde_json::from_str::<serde::de::IgnoredAny>(&out)
         .map_err(|err| format!("JSON 格式错误，第 {} 行第 {} 列", err.line(), err.column()))?;

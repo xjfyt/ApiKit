@@ -10,7 +10,7 @@ mod tests;
 pub use jar::Jar;
 pub use query::{edit_url, query_rows, request_query, set_query, set_request_query};
 pub use template::resolve;
-pub(crate) use template::{prepare, url as resolve_url};
+pub(crate) use template::{json as resolve_json, prepare, url as resolve_url};
 
 use crate::{Request, Response, Row, Vars, runner, store};
 use reqwest::{
