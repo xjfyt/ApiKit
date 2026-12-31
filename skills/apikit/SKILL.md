@@ -15,7 +15,7 @@ description: 使用本机 ApiKit MCP 查询已保存的项目、请求、测试�
 
 ## 按用户意图选择操作
 
-- 查看结果时，使用 `list_reports` 和 `get_report`。可用 `suite_id` 和 `run_id` 归组套件报告。报告中的行号、步骤号、迭代号 `iteration` 和失败断言序号从 1 开始。区分跳过、HTTP 状态与断言结果。查询历史不需重跑。
+- 查看结果时，使用 `list_reports` 和 `get_report`。按 `suite_id` 和 `run_id` 归组套件报告。详情中的 `suite_parallelism` 是并发上限，`suite_duration_us` 是整轮微秒数，每轮只取一次。缺失时说明未记录，勿累加各场景耗时代替。报告中的行号、步骤号、迭代号 `iteration` 和失败断言序号从 1 开始。区分跳过、HTTP 状态与断言结果。查询历史不需重跑。
 - 导入前移除私密内容，用 `preview_curl` 查看来源、方法和警告。只有要求保存时才调用 `import_curl`。有警告时给出原因，请在桌面端核对无法等价迁移的部分。不要把凭据填入工具参数。
 - 新增接口时用 `save_request` 提供 `name` 与 `url`。更新时带 `request_id`，只传需要更改的字段。`headers` 会替换整个集合，`expected_status` 会替换状态码断言。`create_scenario` 接受按执行顺序排列的请求 ID。
 - 写入和运行需要当前 `project_id` 与 `revision`。保存成功后采用返回的新版本。发生冲突时重新核对项目和用户意图，不能盲目覆盖。

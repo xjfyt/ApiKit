@@ -17,6 +17,9 @@
 | `src/projects.rs`、`src/sidepages.rs`、`src/resources.rs` | 本机项目列表、项目与全局偏好、模块、文档和模型编辑 |
 | `src/library.rs`、`src/tabs.rs`、`src/palette.rs` | 组织项目内目录、工作标签和搜索命令 |
 | `src/request.rs`、`src/response.rs`、`src/snippets.rs` | 编辑请求、查看返回数据和生成客户端代码 |
+| `src/request/path.rs`、`src/completion.rs`、`src/schema.rs` | 从 URL 派生路径列表，在光标位置补全字段，独立编辑结构草稿 |
+| `src/automation/drag.rs`、`src/automation/report/trend.rs` | 处理步骤拖动，在本机按场景标识查找历史报告 |
+| `src/scheduler/batch.rs` | 限制同时运行的场景数，按编排顺序收集结果，区分套件总耗时和场景合计 |
 | `src/protocol.rs`、`src/realtime.rs` | 组装 GraphQL 和 MCP HTTP 草稿，管理 WebSocket 和 Socket.IO 的独立会话 |
 | `src/automation.rs`、`src/suites.rs`、`src/scheduler.rs`、`src/demo.rs` | 编辑步骤规则和测试套件，调度内存中的执行计划，提供本机示例 |
 | `crates/apikit-core/src/` | 解析、发送和验证请求，执行场景，保存项目并提供 stdio 工具 |

@@ -6,6 +6,7 @@
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具注册、参数、授权和结果摘要
 > - `crates/apikit-core/src/mcp/tests.rs` — 协议和本机联调测试
 > - `crates/apikit-core/src/runner/plan.rs` — 执行条件、重复次数和等待时间预检
+> - `src/scheduler/batch.rs` — 本机套件运行与报告计时
 > - `skills/apikit/SKILL.md` — 外部客户端的操作说明
 >
 > **维护提示** — 协议版本、工具签名、权限、结果字段或运行限制变化时，同步核对对外接口导航和 Skill
@@ -64,7 +65,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | `list_projects` | 列出项目 ID、名称、当前已保存环境、请求数、场景数、套件数 `suites` 与 `revision`。 |
 | `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。 |
 | `list_scenarios` | 用 `project_id` 取得场景、执行摘要和套件列表。每个套件包含 `id`、`name`、有序的 `scene_ids` 和 `stop_on_fail`。 |
-| `list_reports` / `get_report` | 列出本地报告。用 `project_id`、`report_id` 查阅前 500 条步骤结果的状态、耗时和失败断言序号。用 `scene_id` 定位场景，套件报告可按 `suite_id` 和 `run_id` 归组。场景的 `duration_us` 含等待，步骤的 `elapsed_us` 为请求耗时，二者以微秒计。早期报告可能缺少微秒计时和关联标识。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
+| `list_reports` / `get_report` | 列出本地报告。用 `scene_id` 定位场景，按 `suite_id` 和 `run_id` 归组套件报告。将 `project_id`、`report_id` 传给 `get_report` 查阅计时及前 500 条步骤结果的状态、耗时和失败断言序号。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
 | `create_project` | 仅在允许写入、未限定单个项目时可用。用 `name` 新建空项目。 |
 | `import_curl` | 提供 `name`、`curl` 和可选 `folder`，在默认模块中新增未发送的请求。遇到解析警告、附件或识别出的凭据时拒绝保存，需在桌面端核对。 |
@@ -96,7 +97,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | 字段 | 如何核对 |
 | --- | --- |
 | `rows` | 关联静态数据时采用该数据集的行数。绑定缺失、重复或空表时返回 0 并禁止运行。未绑定且无内嵌数据时按 1 行执行。 |
-| `execution` | 每步返回是否停用 `disabled`、是否有条件 `conditional`、每行执行次数 `repeat` 和每次执行前的等待 `delay_ms`。不返回条件变量名或比较值。 |
+| `execution` | 每步返回是否停用 `disabled`、是否有条件 `conditional`、每行执行次数 `repeat` 和每次执行前的等待 `delay_ms`。单条条件和组合条件均标记为 `conditional: true`，不返回条件组内容、变量名或比较值。 |
 | `planned_steps` | 全部数据行的最大请求次数，忽略停用步骤，按条件都满足计算重复次数。 |
 | `planned_wait_ms` | 全部数据行的配置等待时间上限，包含步骤延时和请求本身的前置等待，不包含网络耗时。 |
 
@@ -104,7 +105,20 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 两个上限中任一个为 `null` 时，请在桌面端核对数据绑定、步骤配置和接口引用。MCP 要求数据行数乘以原始步骤数不超过 100，`planned_steps` 为 1 至 100，`planned_wait_ms` 小于 120,000。所有可能执行的请求均需符合来源和文件限制，包括有条件的步骤。实际发送前仍需核对项目版本和目标来源。
 
-## 五、边界与排障
+## 五、读取套件报告
+
+用 `list_reports` 找到同一次套件运行的报告，再用 `get_report` 查看详情。早期报告可能缺少关联标识。单独运行的场景和早期报告中的套件计时、并发字段可能为 `null`。
+
+| 详情字段 | 含义 |
+| --- | --- |
+| `steps[].elapsed_us` | 单次请求耗时，单位为微秒 |
+| `duration_us` | 本场景总耗时，含等待，单位为微秒 |
+| `suite_duration_us` | 整轮套件从开始到结束的微秒数。同一轮的每份报告都记录这个值，统计时只取一次 |
+| `suite_parallelism` | 本轮可同时运行的场景数上限，1 表示串行 |
+
+例如两个场景同时开始，各用 2 秒，整轮套件也只需约 2 秒。统计整轮耗时时直接读取 `suite_duration_us`。缺失时不要用各场景耗时之和代替。
+
+## 六、边界与排障
 
 排障时先核对连接是否已初始化，再检查工具可见性与项目版本。
 

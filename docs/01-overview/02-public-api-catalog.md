@@ -4,6 +4,7 @@
 > - `src/main.rs` — 命令行入口及桌面与 stdio 模式选择
 > - `crates/apikit-core/src/mcp.rs` — 消息协议和连接生命周期
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具发现、权限与调用参数
+> - `crates/apikit-core/src/runner/plan.rs` — 场景步骤条件和执行计划
 > - `skills/apikit/SKILL.md` — 客户端可加载的操作说明
 > - `crates/apikit-server/src/lib.rs` — 协作服务和网页入口
 > - `crates/apikit-server/src/auth.rs` — 会话和桌面配对
@@ -47,7 +48,7 @@
 2. 按 [MCP 接入说明](../04-modules/04-mcp.md) 启动 `apikit --mcp`，完成 `initialize` 后调用 `tools/list`。默认可以看到六个只读工具。
 3. 调用 `list_projects` 核对项目 ID 和版本。用 `list_requests` 返回的 `module_id` 和 `quick` 区分同名接口与快捷请求。空模块 ID 表示默认模块。工具新增请求落在默认模块，修改已有请求保留其模块。写入和联网分别授权。
 4. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和每个场景的执行规则摘要。运行场景前核对 `rows`、`planned_steps` 和 `planned_wait_ms`。总等待含每次执行前的步骤等待和请求等待。MCP 单次场景最多 100 个步骤位置（含所有数据行）和 100 次请求，计划等待须少于 120 秒。
-5. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。
+5. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。`get_report` 的 `suite_duration_us` 为整轮耗时（微秒），`suite_parallelism` 为并发上限。两项可为 `null`。同一轮只统计一次套件耗时。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。
 6. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
 
 ## 四、协作服务接口
@@ -100,6 +101,27 @@
 | `requests`、`modules`、`documents`、`datasets`、`scenarios`、`suites` | `set` 数组包含新增或修改后的完整资源。若有 `order`，只保留所列 ID 并按其顺序重排 |
 | `models`、`model_modules` | `set` 对象存放新增或修改的键值，`remove` 数组列出删除的键 |
 
+场景的 `options` 与 `steps` 按位置对应。单条条件使用 `variable`、`op`、`expected`。组合条件设置 `op` 为 `groups`，顶层 `variable` 和 `expected` 留空。`groups` 包含 1 至 8 组，每组 1 至 8 条条件，组内全部满足、组间任一满足即可。其他模式省略 `groups`。
+
+例如，商品编号为 `A17` 且状态为 `ready`，或者尚无 `status` 变量时执行该步骤。对应的单步设置如下。
+
+```json
+{
+  "op": "groups",
+  "variable": "",
+  "expected": "",
+  "groups": [
+    [
+      { "variable": "sku", "op": "eq", "expected": "A17" },
+      { "variable": "status", "op": "eq", "expected": "ready" }
+    ],
+    [{ "variable": "status", "op": "missing", "expected": "" }]
+  ]
+}
+```
+
+可用运算符为 `eq`、`ne`、`contains`、`exists`、`missing`。变量缺失时仅 `missing` 成立。变量的值含脱敏占位符时，五种判断均不成立。每行进入步骤时判断一次，多个组同时满足也只按 `repeat` 指定的次数执行。
+
 ### 3、审计记录
 
 | 方法与路径 | 读取条件与范围 |
@@ -127,7 +149,9 @@
 | 已保存场景 | `scenario_id`、`version` | 执行者必须提供版本，有写权限者可省略版本 |
 | 临时调试 | `request`、`version` | 需要写权限，版本可省略 |
 
-例如执行版本 7 的既有请求，提交 `{"version":7,"request_id":"item-detail"}`，把 `item-detail` 换成当前项目的请求 ID。网页运行套件时按顺序提交多个场景，沿用同一项目版本。HTTP 场景报告中的 `row`、`step` 和 `iteration` 从 0 开始。场景的 `duration_us` 为含等待的总微秒数。响应与报告中各步骤的 `elapsed_us` 为请求微秒数，兼容字段 `elapsed_ms` 仍向下取整。未执行或没有相应计时时，微秒字段可以缺失。计划请求数计入执行次数和所有数据行，条件步骤按可能执行计算。线上场景的步数和等待上限见[网页执行范围](../03-config/02-cloud.md)。
+例如执行版本 7 的既有请求，提交 `{"version":7,"request_id":"item-detail"}`，把 `item-detail` 换成当前项目的请求 ID。网页运行套件时，浏览器按场景分别调用 `execute`，沿用同一项目版本。默认串行，可在网页为本次运行选择并发 2 至 4 个场景。并发上限由浏览器控制，无需向 `execute` 增加字段。
+
+HTTP 场景报告中的 `row`、`step` 和 `iteration` 从 0 开始。场景的 `duration_us` 为含等待的总微秒数。响应与报告中各步骤的 `elapsed_us` 为请求微秒数，兼容字段 `elapsed_ms` 仍向下取整。未执行或没有相应计时时，微秒字段可以缺失。计划请求数计入执行次数和所有数据行，条件步骤按可能执行计算。线上场景的步数和等待上限见[网页执行范围](../03-config/02-cloud.md)。
 
 服务端仅允许访问 `APIKIT_ONLINE_ORIGINS` 列出的公网来源，留空时关闭在线执行。涉及本机接口、私密变量或本地附件的操作请在桌面完成。调试请求成功送达服务端后，还要核对目标响应的 `status`、`error` 或场景报告的 `passed` 及各步结果。
 
