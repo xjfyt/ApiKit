@@ -2,6 +2,8 @@ use crate::{Project, Report, Request, Row, Rule, Scenario, Vars, curl, http, id,
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+mod inspect;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const RUN_TIMEOUT_MS: u64 = 120_000;
 const MAX_SCENARIO_STEPS: usize = 100;
@@ -72,6 +74,9 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
                     json!({"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]})
                 }
                 "body_kind" => json!({"type":"string","enum":["none","json","text","xml"]}),
+                "side" => json!({"type":"string","enum":["request","response"]}),
+                "example" => json!({"type":"string","maxLength":inspect::MAX_INPUT,
+                    "description":"A redacted JSON document as a string, up to 256 KiB. Never include credentials."}),
                 "expected_status" => json!({"type":"integer","minimum":100,"maximum":599}),
                 _ => json!({"type":"string"}),
             };
@@ -102,6 +107,27 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
         "List scenarios and suites, ordered request IDs, branch and loop flags, rows, planned positions, maximum requests and waits. Condition names and values are omitted.",
         p,
         &[],
+        "read",
+    );
+    register(
+        "get_request_contract",
+        "Read a bounded outline of saved request and response JSON fields, types and required flags. Private fields, annotations and values are omitted. Optional revision must match.",
+        &["project_id", "request_id"],
+        &["revision"],
+        "read",
+    );
+    register(
+        "validate_example",
+        "Check caller-supplied JSON against one saved contract offline. Returns valid and an optional public field path. Does not send, store or expand variables. Optional revision must match.",
+        &["project_id", "request_id", "side", "example"],
+        &["revision"],
+        "read",
+    );
+    register(
+        "plan_scenario",
+        "Preview a saved scenario without sending. Inspect branch and loop structure, per-row and total upper bounds, and MCP limits. No condition values or URLs. Optional revision must match.",
+        &["project_id", "scenario_id"],
+        &["revision"],
         "read",
     );
     register(
@@ -177,7 +203,7 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
         );
         register(
             "run_scenario",
-            "Run a saved scenario with rows, branches, loops and repeats. Check planned_positions, planned_steps and planned_wait_ms using list_scenarios first. Returns a transient report. Can change remote data.",
+            "Run a saved scenario with rows, branches, loops and repeats. Check plan_scenario and its revision first. Returns a transient report. Can change remote data.",
             &["project_id", "revision", "scenario_id"],
             &[],
             "run",
@@ -198,6 +224,9 @@ pub(super) fn valid(schema: &Value, arg: &Value) -> bool {
         match spec["type"].as_str() {
             Some("string") => v.as_str().is_some_and(|v| {
                 (matches!(k.as_str(), "body" | "folder") || !v.trim().is_empty())
+                    && spec["maxLength"]
+                        .as_u64()
+                        .is_none_or(|max| v.len() as u64 <= max)
                     && spec["enum"]
                         .as_array()
                         .is_none_or(|items| items.iter().any(|item| item == v))
@@ -259,30 +288,7 @@ fn scenario_info(
 }
 
 pub(super) fn preflight(project: &Project, scene: &Scenario) -> Result<()> {
-    let rows = runner::scenario_data(project, scene)
-        .map_err(|_| "Scenario dataset is missing, ambiguous or empty.")?
-        .len()
-        .max(1);
-    // Count loop visits even when the steps are disabled. The separate call
-    // bound counts all repeats, including conditional writes.
-    let positions = runner::planned_positions_for_rows(scene, rows)
-        .map_err(|_| "Invalid scenario settings or excessive number of steps.")?;
-    let total = runner::planned_steps(project, scene)
-        .map_err(|_| "Invalid scenario settings or excessive number of steps.")?;
-    if !(1..=MAX_SCENARIO_STEPS).contains(&positions) || !(1..=MAX_SCENARIO_STEPS).contains(&total)
-    {
-        return Err(
-            "MCP requires 1 to 100 possible requests and at most 100 positions across all rows and loops.",
-        );
-    }
-    let wait = runner::planned_wait_ms(project, scene)
-        .map_err(|_| "Invalid scenario wait settings or request reference.")?;
-    if wait >= RUN_TIMEOUT_MS {
-        return Err(
-            "Scenario waits including all rows, loops and repeats must total less than 120 seconds.",
-        );
-    }
-    Ok(())
+    inspect::Budget::new(project, scene, &runner::requests_by_id(project))?.check()
 }
 fn has_files(r: &Request) -> bool {
     r.body_kind.eq_ignore_ascii_case("binary") || r.form.iter().any(|f| f.file)
@@ -353,7 +359,7 @@ fn fixed_url(template: &str, vars: &Vars) -> Result<(String, String)> {
     Ok((origin, url))
 }
 
-pub(super) fn guarded(req: &Request, vars: &Vars, access: &Access) -> Result<Request> {
+fn guarded_url(req: &Request, vars: &Vars, access: &Access) -> Result<String> {
     if has_files(req) {
         return Err("MCP cannot send local files. Use the desktop client.");
     }
@@ -368,6 +374,11 @@ pub(super) fn guarded(req: &Request, vars: &Vars, access: &Access) -> Result<Req
     if !access.origins.contains(&origin) {
         return Err("Request origin not allowed by APIKIT_MCP_ORIGINS.");
     }
+    Ok(url)
+}
+
+pub(super) fn guarded(req: &Request, vars: &Vars, access: &Access) -> Result<Request> {
+    let url = guarded_url(req, vars, access)?;
     let mut req = req.clone();
     req.url = url;
     req.follow = false;
@@ -553,12 +564,12 @@ pub(super) fn modify(p: &mut Project, name: &str, args: &Value) -> Result<Value>
     }
 }
 
-pub(super) fn selected(access: &Access, projects: Vec<Project>, args: &Value) -> Result<Project> {
+pub(super) fn selected<'a>(access: &Access, args: &'a Value) -> Result<&'a str> {
     let key = text(args, "project_id");
-    projects
-        .into_iter()
-        .find(|p| p.id == key && access.project.as_ref().is_none_or(|id| id == key))
-        .ok_or("Project unavailable.")
+    if key.is_empty() || access.project.as_ref().is_some_and(|id| id != key) {
+        return Err("Project unavailable.");
+    }
+    Ok(key)
 }
 pub(super) fn check_revision(project: &Project, args: &Value) -> Result<()> {
     if Some(project.revision) != args["revision"].as_u64() {
@@ -570,9 +581,10 @@ pub(super) fn check_revision(project: &Project, args: &Value) -> Result<()> {
 pub(super) async fn call(
     access: &Access,
     name: &str,
-    args: &Value,
+    arguments: Value,
     cancel: CancellationToken,
 ) -> Result<Value> {
+    let args = &arguments;
     if cancel.is_cancelled() {
         return Err("Cancelled.");
     }
@@ -595,22 +607,46 @@ pub(super) async fn call(
         store::save(&mut p).map_err(|_| "Could not create project.")?;
         return Ok(project_info(&p));
     }
-    let projects = tokio::task::spawn_blocking(store::load)
-        .await
-        .map_err(|_| "Storage unavailable.")?
-        .map_err(|_| "Could not load the saved ApiKit database.")?;
-    if cancel.is_cancelled() {
-        return Err("Cancelled.");
-    }
     if name == "list_projects" {
-        let projects = projects
-            .iter()
-            .filter(|p| access.project.as_ref().is_none_or(|id| *id == p.id))
-            .map(project_info)
-            .collect::<Vec<_>>();
+        let scope = access.project.clone();
+        let projects =
+            tokio::task::spawn_blocking(move || store::project_summaries(scope.as_deref()))
+                .await
+                .map_err(|_| "Storage unavailable.")?
+                .map_err(|_| "Could not load the saved ApiKit database.")?;
         return Ok(json!({"projects":projects}));
     }
-    let mut project = selected(access, projects, args)?;
+    let key = selected(access, args)?.to_owned();
+    let pending = cancel.clone();
+    let load = move || {
+        let project = store::load_project(&key)
+            .map_err(|_| "Could not load the saved ApiKit database.")?
+            .ok_or("Project unavailable.")?;
+        if pending.is_cancelled() {
+            return Err("Cancelled.");
+        }
+        Ok(project)
+    };
+    if matches!(
+        name,
+        "get_request_contract" | "validate_example" | "plan_scenario"
+    ) {
+        // Keep the schema walk and validation on the same blocking worker as
+        // the database read, leaving stdio responsive to pings and cancellation.
+        let (name, access) = (name.to_owned(), access.clone());
+        return tokio::task::spawn_blocking(move || {
+            let project = load()?;
+            if arguments.get("revision").is_some() {
+                check_revision(&project, &arguments)?;
+            }
+            inspect::read(&project, &name, &arguments, &access)
+        })
+        .await
+        .map_err(|_| "Inspection unavailable.")?;
+    }
+    let mut project = tokio::task::spawn_blocking(load)
+        .await
+        .map_err(|_| "Storage unavailable.")??;
     let rev = project.revision;
     match name {
         "list_requests" => {

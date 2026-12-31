@@ -90,10 +90,11 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         }
         let parsed = serde_json::from_slice::<Value>(&frames);
         frames.clear();
-        let Ok(msg) = parsed else {
+        let Ok(mut msg) = parsed else {
             write(&mut out, error(&Value::Null, -32700, "Parse error")).await?;
             continue;
         };
+        let mut params = msg.get_mut("params").map(Value::take).unwrap_or_default();
         let id = &msg["id"];
         let method = msg["method"].as_str();
         if msg["jsonrpc"] != "2.0"
@@ -103,7 +104,6 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             write(&mut out, error(&Value::Null, -32600, "Invalid request")).await?;
             continue;
         }
-        let params = &msg["params"];
         if id.is_null() {
             if method == Some("notifications/cancelled")
                 && let Some((job, _)) = active.get(&params["requestId"])
@@ -132,14 +132,15 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             _ if !ready => error(id, -32002, "Initialize first"),
             "tools/list" => reply(id, json!({"tools":available})),
             "tools/call" => {
+                // Move large bodies and examples into the job without a second copy.
+                let args = params
+                    .get_mut("arguments")
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!({}));
                 let Some(name) = params["name"].as_str() else {
                     write(&mut out, error(id, -32602, "Expected a tool name")).await?;
                     continue;
                 };
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
                 let Some(tool) = available.iter().find(|t| t["name"] == name) else {
                     write(
                         &mut out,
@@ -174,7 +175,7 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                 );
                 let (id, name, access) = (id.clone(), name.to_owned(), access.clone());
                 jobs.spawn(async move {
-                    let result = tools::call(&access, &name, &args, token).await;
+                    let result = tools::call(&access, &name, args, token).await;
                     let response = output(&id, result);
                     (id, response)
                 });

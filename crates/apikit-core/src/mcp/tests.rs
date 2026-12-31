@@ -2,6 +2,8 @@ use super::*;
 use crate::{Project, Report, Request, Row, Scenario, StepOptions, StepResult, Suite, Vars};
 use std::time::Duration;
 
+mod inspect;
+
 fn packet(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
@@ -118,18 +120,8 @@ fn scoped_tools_and_strict_updates() {
         revision: 2,
         ..Default::default()
     };
-    assert!(tools::selected(&access, vec![p.clone()], &args).is_ok());
-    assert!(
-        tools::selected(
-            &access,
-            vec![Project {
-                id: "B".into(),
-                ..Default::default()
-            }],
-            &json!({"project_id":"B"})
-        )
-        .is_err()
-    );
+    assert_eq!(tools::selected(&access, &args), Ok("A"));
+    assert!(tools::selected(&access, &json!({"project_id":"B"})).is_err());
     assert!(tools::check_revision(&p, &json!({"revision":1})).is_err());
     let saved = tools::modify(&mut p, "save_request", &args).unwrap();
     assert_eq!(p.requests[0].rules[0].expected, "204");
@@ -417,6 +409,9 @@ fn isolated_saved_request_and_scenario() {
         tokio::time::timeout(Duration::from_secs(10), contract_roundtrip())
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), inspect::roundtrip())
+            .await
+            .unwrap();
     });
 }
 
@@ -433,7 +428,7 @@ async fn roundtrip() {
         let catalog = tools::schema(&acc);
         let spec = &catalog.iter().find(|r| r["name"] == name).unwrap()["inputSchema"];
         assert!(tools::valid(spec, &args));
-        tools::call(&acc, name, &args, CancellationToken::new()).await
+        tools::call(&acc, name, args, CancellationToken::new()).await
     };
     let p = invoke("create_project", json!({"name":"Sandbox"}))
         .await
@@ -733,7 +728,7 @@ async fn contract_roundtrip() {
         if name.starts_with("run_") {
             args["revision"] = json!(project.revision);
         }
-        let result = tools::call(&access, name, &args, CancellationToken::new())
+        let result = tools::call(&access, name, args, CancellationToken::new())
             .await
             .unwrap();
         assert!(!result.to_string().contains("hidden"));
