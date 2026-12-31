@@ -47,6 +47,7 @@
 | 请求、目录、快捷键、自动化 | [工作台](./02-getting-started/01-workbench.md)、[截图索引](./assets/README.md) |
 | 响应、解析、流式事件、资源控制 | [响应调试](./04-modules/02-responses.md) |
 | 存储、变量、会话、代理与证书 | [本机数据](./03-config/01-local-data.md) |
+| 网页工作台、HTTP 路由、单点登录与项目同步 | [云端协作](./03-config/02-cloud.md)、[接口导航](./01-overview/02-public-api-catalog.md)、[清单](../scripts/public-api-docs-manifest.json) |
 | 命令行、工具参数、鉴权、返回或错误 | [接口导航](./01-overview/02-public-api-catalog.md)、[MCP](./04-modules/04-mcp.md)、[清单](../scripts/public-api-docs-manifest.json)、[技能](../skills/apikit/SKILL.md) |
 | 构建、平台、CI | [验证](./05-maintenance/01-validation.md)、[Windows](./06-build/01-windows.md) |
 
