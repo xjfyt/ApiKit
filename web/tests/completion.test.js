@@ -226,3 +226,108 @@ test('write-only and password names and subtrees cannot resurface via request fa
   for (const marked of ['{"billing":{"c|"}}', '{"pin":{"c|"}}', '{"accessToken":{"c|"}}',
     '{"contacts":[{"restricted":{"c|"}}]}']) assert.deepEqual(labels(marked, options), [], marked);
 });
+
+const ref = key => ({ $ref: '#/components/schemas/' + key });
+function bound(schema, models = {}) {
+  const options = withModel({ unrelated: { type: 'number' }, items: { type: 'boolean' } });
+  options.request = { ...request, request_schema: JSON.stringify(schema) };
+  Object.assign(options.project.models, models);
+  return options;
+}
+
+test('nullable unions prefer the first non-null type for field insertion and value hints', () => {
+  const properties = {
+    count: { type: ['null', 'integer'] },
+    flags: { type: ['array', 'null', 'boolean'], items: { type: ['null', 'boolean'] } },
+    empty: { type: ['null'] },
+  };
+  for (const options of [bound(objectModel(properties)), bound(ref('Order'), { Order: objectModel(properties) }),
+    withModel(properties)]) {
+    assert.equal(insert('{c|}', 'count', options).result, '{"count": 0}');
+    assert.equal(labels('{"count":|}', options)[0], '0');
+    assert.equal(insert('{f|}', 'flags', options).result, '{"flags": []}');
+    assert.equal(labels('{"flags":[|]}', { ...options, manual: true })[0], 'true');
+    assert.equal(labels('{"empty":|}', options)[0], 'null');
+  }
+});
+
+test('request schema controls field and value hints even when unrelated same-module data exists', () => {
+  const options = bound({ properties: { title: { type: 'string', default: 'never-display' },
+    items: { items: objectModel({ available: { type: 'boolean' } }) } } });
+  assert.deepEqual(labels('{"|"}', options), ['title', 'items']);
+  assert.equal(complete('{"i|"}', options)[0].detail, '请求字段 · 数组');
+  assert.equal(insert('{i|}', 'items', options).result, '{"items": []}');
+  assert.equal(labels('{"items": |}', options)[0], '[]');
+  assert.equal(labels('{"items":[|]}', { ...options, manual: true })[0], '{}');
+  assert.deepEqual(labels('{"items":[{"|"}]}', options), ['available']);
+  assert.deepEqual(labels('{"items":{"|"}}', options), []);
+  assert.equal(insert('{"items":[{"a|"}]}', 'available', options).selected, 'true');
+  assert.doesNotMatch(JSON.stringify(complete('{"|"}', options)), /never-display/);
+  options.request.request_schema = JSON.stringify(objectModel({ updated: { type: 'integer' } }));
+  assert.deepEqual(labels('{"|"}', options), ['updated']);
+  options.request.request_schema = '  \n ';
+  assert.deepEqual(labels('{"|"}', options), ['unrelated', 'items', 'sku', 'ref']);
+});
+
+test('project references follow escaped names, aliases and recursive items at the current body path', () => {
+  const options = bound(ref('目录~1树~0'), {
+    '目录/树~': ref('Node'),
+    Node: objectModel({ count: ref('Count'), children: { type: 'array', items: ref('Node') } }),
+    Count: { type: 'integer', example: 123, enum: [1, 2] },
+  });
+  assert.deepEqual(labels('{"|"}', options), ['count', 'children']);
+  assert.deepEqual(labels('{"children":[{"children":[{"|"}]}]}', options), ['count', 'children']);
+  assert.equal(insert('{"children":[{c|}]}', 'count', options).result, '{"children":[{"count": 0}]}');
+  assert.equal(labels('{"count":|}', options)[0], '0');
+  options.project.models.Count = { type: 'boolean' };
+  assert.equal(labels('{"count":|}', options)[0], 'true');
+  delete options.project.models.Count;
+  assert.deepEqual(labels('{"|"}', options), ['children']);
+});
+
+test('invalid, missing or cyclic bindings never fall through to module hints and keep manual templates', () => {
+  const options = bound({}, { A: ref('B'), B: ref('A'), 'A/B': objectModel({ leaked: {} }) });
+  for (const source of ['{', '{}', '[]', 'null', JSON.stringify(ref('missing')), JSON.stringify(ref('A')),
+    JSON.stringify(ref('A/B')), JSON.stringify(ref('A~2B')), JSON.stringify(ref('constructor')),
+    JSON.stringify({ $ref: 'https://example.test/foreign' }),
+    JSON.stringify({ properties: { ignored: { description: 'x'.repeat(256 * 1024) } } })]) {
+    options.request.request_schema = source;
+    assert.deepEqual(labels('{"|"}', options), []);
+    assert.deepEqual(labels('{|}', { ...options, manual: true }), ['新字段']);
+    assert.equal(labels('{"items":|}', options)[0], '""');
+    assert.ok(labels('{"items":|}', options).includes('[]'));
+  }
+});
+
+test('strict objects do not offer an extra field once all declared keys are present', () => {
+  const options = { ...bound(ref('Strict'), {
+    Strict: { ...objectModel({ count: { type: 'integer' } }), additionalProperties: false },
+  }), manual: true };
+  assert.deepEqual(labels('{}|', options), ['count']);
+  assert.deepEqual(labels('{"count":2}|', options), []);
+  assert.deepEqual(labels('{"count":2, |}', options), []);
+});
+
+test('an alias chain is limited to sixteen links per property or array item', () => {
+  const models = Object.fromEntries(Array.from({ length: 16 }, (_, i) => ['M' + i, ref('M' + (i + 1))]));
+  models.M16 = objectModel({ child: ref('M1') });
+  const options = bound(ref('M0'), models);
+  assert.deepEqual(labels('{"|"}', options), []);
+  options.request.request_schema = JSON.stringify(ref('M1'));
+  assert.deepEqual(labels('{"child":{"|"}}', options), ['child']);
+});
+
+test('private annotations are honored on every edge of an explicit reference and its descendants', () => {
+  const branch = objectModel({ concealed: { type: 'integer' } });
+  const options = bound(objectModel({
+    publicId: { type: 'integer' }, server: { ...ref('Public'), readOnly: true },
+    billing: ref('Protected'), code: ref('Pin'), accessToken: ref('Public'),
+    members: { type: 'array', items: ref('Protected') },
+  }), {
+    Public: branch, Protected: { ...ref('Public'), writeOnly: true }, Pin: { ...branch, format: 'Password' },
+  });
+  assert.deepEqual(labels('{"|"}', options), ['publicId', 'members']);
+  for (const marked of ['{"server":{"|"}}', '{"billing":{"|"}}', '{"code":{"|"}}',
+    '{"accessToken":{"|"}}', '{"members":[{"|"}]}']) assert.deepEqual(labels(marked, options), [], marked);
+  assert.equal(labels('{"code":{"concealed":|}}', options)[0], '""');
+});

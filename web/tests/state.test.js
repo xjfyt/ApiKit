@@ -13,6 +13,15 @@ function snapshot(role = 'owner') {
   return { version: 5, id: 'cloud-id', name: '示例', role, project: emptyProject('示例') }
 }
 
+test('新请求默认不校验响应，复制时保留请求和响应结构以及开关', () => {
+  const fresh = draftRequest()
+  assert.equal(fresh.request_schema, '')
+  assert.equal(fresh.validate_response, false)
+  const source = { request_schema: '{"type":"string"}', schema: '{"type":"number"}', validate_response: true }
+  const copy = draftRequest(source)
+  for (const [key, value] of Object.entries(source)) assert.equal(copy[key], value)
+})
+
 test('网页仅通过服务端 /api 路由发送 JSON，并带当前会话的 CSRF 标识', async () => {
   const requests = []
   const api = client({ csrf: 'synthetic' }, async (path, options) => {

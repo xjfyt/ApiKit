@@ -294,7 +294,7 @@ function inspector(root, path) {
     ${extras.length ? `<p class="sch-note">${icon('lock', 14)} 保留原有约束 · ${esc(extras.join('、'))}</p>` : ''}`
 }
 
-export function openSchema({ source = '', example = '', title = 'JSON Schema', readonly, apply }) {
+export function openSchema({ source = '', example = '', exampleLabel = '响应示例', title = 'JSON Schema', readonly, apply }) {
   if (readonly || typeof apply !== 'function') return
   const dialog = document.createElement('dialog')
   dialog.className = 'sch-dialog'
@@ -386,9 +386,9 @@ export function openSchema({ source = '', example = '', title = 'JSON Schema', r
     mode = 'sample'
     main.innerHTML = `<div class="sch-preview">
       <h3>从 JSON 示例生成</h3>
-      <p class="muted">${example.trim() ? '留空时使用当前响应示例，也可以在这里粘贴其他 JSON。' : '粘贴一份 JSON 示例，先预览再替换当前结构。'}仅提取字段名与类型，必填项请手动确认。</p>
+      <p class="muted">${example.trim() ? `留空时使用当前${esc(exampleLabel)}，也可以在这里粘贴其他 JSON。` : '粘贴一份 JSON 示例，先预览再替换当前结构。'}仅提取字段名与类型，必填项请手动确认。</p>
       <textarea class="mono" aria-label="JSON 示例" autocomplete="off" spellcheck="false"
-        placeholder="${example.trim() ? '已提供响应示例' : '{&quot;items&quot;: [{&quot;id&quot;: 1}]}'}"></textarea>
+        placeholder="${example.trim() ? '已提供' + esc(exampleLabel) : '{&quot;items&quot;: [{&quot;id&quot;: 1}]}'}"></textarea>
       </div>`
     actions.innerHTML = buttons('edit', '返回编辑') + buttons('infer', '生成预览', 'eye', 'primary')
     main.querySelector('textarea').focus()

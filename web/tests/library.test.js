@@ -144,6 +144,28 @@ test('模型仍被请求、草稿或其他模型引用时禁止改名，解除�
   assert.deepEqual(project.models, { Inventory: { type: 'object' } });
 });
 
+test('请求体结构及打开的草稿保护转义模型名与嵌套引用，忽略同前缀模型', () => {
+  const { project } = workspace();
+  const id = 'A/B~C';
+  project.models[id] = { type: 'object' };
+  const model = { kind: 'model', id, draft: { name: 'Stock', body: '{}' } };
+  const prefix = '#/components/schemas/A~1B~0C';
+  const schema = ref => JSON.stringify({ properties: { rows: { type: 'array', items: { $ref: ref } } } });
+  function assertReferenced(tabs) {
+    assert.throws(() => updateResource(project, model, tabs), /\$ref/);
+    assert.throws(() => removeResource(project, model, tabs), /\$ref/);
+  }
+  const request = project.requests[0];
+  request.request_schema = schema(prefix + '/properties/id');
+  assertReferenced([]);
+  request.request_schema = schema(prefix).replace('$ref', '\\u0024ref');
+  assertReferenced([]);
+  request.request_schema = schema(prefix + 'Extra');
+  assertReferenced([{ kind: 'request', draft: { ...request, request_schema: schema(prefix) } }]);
+  assert.deepEqual(updateResource(project, model).models.Stock, {});
+  assert.equal(Object.hasOwn(removeResource(project, model).models, id), false);
+});
+
 test('资源树分组展示目录、快捷请求、文档及未记录模块的旧数据模型', () => {
   const html = renderLibrary(workspace());
   for (const label of ['默认模块', '库存', '调整', '更新库存', '快捷请求', '临时连通检查', '数据模型', 'Inventory']) {

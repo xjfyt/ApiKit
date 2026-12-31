@@ -44,7 +44,8 @@ export function draftRequest(partial = {}) {
     method: 'GET', url: '', name: '', quick: false, module_id: '', folder: '', description: '',
     body: '', body_kind: 'none', auth_kind: 'none', auth_key: '', auth_value: '',
     query_state: { disabled: [], notes: {} }, headers: [], cookies: [], form: [],
-    timeout_ms: 30000, follow: false, wait_ms: 0, example: '', schema: '', rules: [], pre: [],
+    timeout_ms: 30000, follow: false, wait_ms: 0, example: '', request_schema: '', schema: '',
+    validate_response: false, rules: [], pre: [],
     ...structuredClone(partial), id: uid(),
   }
 }

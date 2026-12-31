@@ -48,12 +48,13 @@ function referenced(project, tabs, name, replacement) {
     return Object.values(value).some(contains)
   }
   function inText(text) {
-    if (!text?.includes('$')) return false
+    if (typeof text !== 'string' || (!text.includes('$') && !text.includes('\\u0024'))) return false
     try { return contains(JSON.parse(text)) } catch { return false }
   }
+  const inRequest = item => inText(item.request_schema) || inText(item.schema)
   return contains(replacement) || Object.entries(project.models).some(([key, value]) => key !== name && contains(value))
-    || project.requests?.some(item => inText(item.schema))
-    || tabs.some(t => t.kind === 'request' ? inText(t.draft.schema) : t.kind === 'model' && t.id !== name && inText(t.draft.body))
+    || project.requests?.some(inRequest)
+    || tabs.some(t => t.kind === 'request' ? inRequest(t.draft) : t.kind === 'model' && t.id !== name && inText(t.draft.body))
 }
 
 export function updateResource(project, { kind, draft, id }, tabs = []) {

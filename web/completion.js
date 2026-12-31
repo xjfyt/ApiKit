@@ -1,3 +1,6 @@
+import { modelName } from './contract-doc.js';
+import { parseSchema } from './schema.js';
+
 // Keep offsets in UTF-16 code units, as used by selectionStart and setRangeText.
 // Never send a document elsewhere or use response samples as request schemas.
 const limit = 30;
@@ -128,12 +131,61 @@ const templates = [
   ['number', '0', '数字'], ['boolean', 'true', '布尔值'], ['boolean', 'false', '布尔值'], ['null', 'null', '空值'],
 ];
 const template = type => templates.find(([kind]) => kind === (type === 'integer' ? 'number' : type));
-const hiddenModel = node => node?.writeOnly === true || node?.format === 'password';
+const hiddenModel = node => node?.readOnly === true || node?.writeOnly === true ||
+  (typeof node?.format === 'string' && /^password$/i.test(node.format));
+const hasBinding = request => typeof request.request_schema === 'string' && /\S/.test(request.request_schema);
+const parsedSchemas = new WeakMap();
+
+// Cache only the inline structure. Resolve references against the live project
+// on each keystroke so a changed model never needs a request edit to refresh.
+function requestSchema(request) {
+  const source = request.request_schema;
+  if (source.length > 256 * 1024) return null;
+  const previous = parsedSchemas.get(request);
+  if (previous?.source === source) return previous.root;
+  let root;
+  try { root = parseSchema(source); } catch { root = null; }
+  parsedSchemas.set(request, { source, root });
+  return root;
+}
+
+// A cycle without advancing the body path is ambiguous. A recursive tree is
+// fine because every properties/items step starts a fresh chain.
+function resolve(node, models) {
+  const seen = new Set();
+  while (node && typeof node === 'object' && !Array.isArray(node) && !hiddenModel(node)) {
+    if (!Object.hasOwn(node, '$ref')) return node;
+    const name = modelName(node.$ref);
+    if (!name || seen.size >= 16 || seen.has(name) || !Object.hasOwn(models || {}, name)) return null;
+    seen.add(name);
+    node = models[name];
+  }
+  return null;
+}
+
+function modelTemplate(node) {
+  let type = node?.type;
+  if (Array.isArray(type)) type = type.find(t => typeof t === 'string' && t !== 'null') ?? type[0];
+  return template(type ?? (node?.properties ? 'object' : node?.items ? 'array' : null));
+}
+
+function childSchema(node, part) {
+  if (part === null) return node?.items;
+  return Object.hasOwn(node?.properties || {}, part) ? node.properties[part] : null;
+}
 
 // A model contributes only field names and JSON types. Never use examples,
 // descriptions, defaults, enums or references as request data.
 function modelNodes(project, request, path) {
   if (path.some(k => k !== null && !visible(k))) return null;
+  if (hasBinding(request)) {
+    let node = resolve(requestSchema(request), project?.models);
+    for (const part of path) {
+      if (!node) return null;
+      node = resolve(childSchema(node, part), project?.models);
+    }
+    return node ? [node] : null;
+  }
   const nodes = [], modules = project?.model_modules || {};
   let count = 0;
   for (const name in project?.models) {
@@ -144,8 +196,7 @@ function modelNodes(project, request, path) {
     let node = project.models[name];
     for (const part of path) {
       if (hiddenModel(node)) return null;
-      node = part === null ? node?.items
-        : Object.hasOwn(node?.properties || {}, part) ? node.properties[part] : null;
+      node = childSchema(node, part);
       if (!node) break;
     }
     if (hiddenModel(node)) return null;
@@ -157,6 +208,7 @@ function modelNodes(project, request, path) {
 function names(project, request, path, keys, prefix) {
   const results = [], nodes = modelNodes(project, request, path);
   if (!nodes) return results;
+  const bound = hasBinding(request);
   const fields = new Map();
   for (const { properties } of nodes) {
     if (!properties || typeof properties !== 'object' || Array.isArray(properties)) continue;
@@ -165,10 +217,10 @@ function names(project, request, path, keys, prefix) {
       if (!Object.hasOwn(properties, key)) continue;
       if (++count > 512) break;
       if (keys.has(key) || !visible(key) || !key.toLowerCase().startsWith(prefix)) continue;
-      const spec = properties[key];
+      const spec = bound ? resolve(properties[key], project?.models) : properties[key];
       // A restricted field in any matching model also suppresses saved-body hints.
-      if (hiddenModel(spec)) keys.add(key);
-      else if (!fields.has(key) && fields.size < limit) fields.set(key, template(spec?.type) || templates[0]);
+      if (!spec || hiddenModel(spec)) keys.add(key);
+      else if (!fields.has(key) && fields.size < limit) fields.set(key, modelTemplate(spec) || templates[0]);
     }
   }
   for (const [key, model] of fields) {
@@ -176,6 +228,7 @@ function names(project, request, path, keys, prefix) {
     results.push({ key, model });
     keys.add(key);
   }
+  if (bound) return !results.length && nodes[0].additionalProperties === false ? null : results;
   if (results.length === limit || !Array.isArray(project?.requests)) return results;
   let budget = 256 * 1024;
   for (const saved of project.requests.slice(0, 200)) {
@@ -230,12 +283,14 @@ function jsonItems(value, caret, project, request, manual) {
     const path = stack.slice(1, -1).map(frame => frame.key);
     remainingKeys(value, end, top.keys);
     const keys = names(project, request, path, top.keys, prefix);
+    if (!keys) return [];
+    const source = hasBinding(request) ? '请求字段 · ' : '模型 · ';
     const placeholder = !keys.length && manual && !prefix && next !== ':' && !top.keys.has('key');
     if (placeholder) keys.push({ key: 'key' });
     return keys.map(({ key, model }) => {
       const literal = model?.[1] ?? '""';
       const text = JSON.stringify(key) + (next === ':' ? '' : ': ' + literal);
-      const detail = model ? '模型 · ' + model[2] : placeholder ? '字段模板' : '同模块字段';
+      const detail = model ? source + model[2] : placeholder ? '字段模板' : '同模块字段';
       const item = { label: placeholder ? '新字段' : key, detail, text, start, end };
       if (placeholder) return { ...item, selectStart: start + 1, selectEnd: start + 1 + key.length };
       if (next === ':') return item;
@@ -250,8 +305,7 @@ function jsonItems(value, caret, project, request, manual) {
   const items = [];
   const literal = value.slice(start, end);
   const path = stack.slice(1).map(frame => frame.key);
-  const preferred = modelNodes(project, request, path)?.find(node => template(node.type));
-  const first = template(preferred?.type);
+  const first = modelTemplate(modelNodes(project, request, path)?.find(modelTemplate));
   for (const slot of templates) {
     const [, text, detail] = slot;
     if (literal && (text === literal || !text.startsWith(literal))) continue;
