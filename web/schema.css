@@ -1,0 +1,65 @@
+.sch-dialog {
+  width: min(930px, 96vw); height: min(630px, 92dvh); max-width: 96vw; max-height: 96dvh;
+  padding: 18px; border-radius: 22px; border: 1px solid var(--glass-line);
+  color: var(--text); background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(24px); box-shadow: var(--shadow); animation: appear .18s ease-out;
+}
+.sch-dialog[open] { display: grid; gap: 14px; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr) }
+.sch-dialog h2 { font-size: 17px }
+.sch-mark { display: grid; place-items: center; width: 34px; height: 34px; color: var(--accent); background: var(--accent-soft); border-radius: 11px }
+.sch-dialog main { min-height: 0; display: flex; overflow: auto }
+.sch-columns {
+  display: grid; width: 100%; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); gap: 12px;
+}
+.sch-outline,.sch-inspector,.sch-preview :is(pre,textarea) {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: auto;
+}
+.sch-outline { display: flex; flex-direction: column }
+.sch-bar { flex: none; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap }
+.sch-tree { flex: 1; overflow: auto; padding: 8px }
+.sch-line {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) 28px; align-items: center; gap: 2px;
+  padding: 0 4px 0 calc(4px + var(--depth) * 14px); border-radius: 9px; transition: background-color .15s;
+}
+.sch-line:hover { background: var(--hover) }
+.sch-line.sch-active { background: var(--accent-soft); color: var(--accent); font-weight: 550 }
+.sch-line [data-sch=select] { display: flex; align-items: center; gap: 7px; min-height: 36px; border-radius: 7px }
+.sch-line [data-sch=select] .glyph { color: var(--subtle) }
+.sch-line.sch-active :is(.icon-btn,[data-sch=select] .glyph) { color: var(--accent) }
+.sch-line b { color: var(--danger) }
+.sch-line code {
+  margin-left: auto; font-size: 11px; font-weight: 500; color: var(--muted); padding: 2px 6px;
+  background: color-mix(in srgb, var(--hover) 65%, var(--surface)); border-radius: 5px; max-width: 42%; flex: none;
+}
+.sch-inspector { padding: 14px 16px; background: color-mix(in srgb, var(--surface) 78%, var(--hover)) }
+.sch-title { min-height: 28px }
+.sch-title .icon-btn:enabled:hover { color: var(--danger); background: color-mix(in srgb,var(--danger) 9%,transparent) }
+.sch-path { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin: 4px 0 16px }
+.sch-inspector label { display: grid; gap: 6px; min-width: 0; font-weight: 500; margin-bottom: 14px }
+.sch-inspector :is(input,select,textarea) { font-weight: normal }
+.sch-inspector textarea { resize: vertical; min-height: 65px; width: 100% }
+.sch-type { align-items: end; gap: 18px }
+.sch-type > label:first-child { flex: 1 }
+.sch-type .sch-check { display: flex; align-items: center; min-height: 35px; cursor: pointer; padding: 0 6px }
+.sch-type + small { display: block; margin: -7px 0 14px; font-size: 12px }
+.sch-note { font-size: 12px; color: var(--muted); margin: 14px 0 8px; overflow-wrap: anywhere }
+.sch-reference { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere }
+.sch-preview { width: 100%; display: flex; flex-direction: column; gap: 8px }
+.sch-preview :is(pre,textarea) { flex: 1; resize: none; padding: 16px; line-height: 1.65; min-height: 0; margin: 4px }
+.sch-fallback { text-align: center; display: grid; justify-items: center; align-content: center; gap: 8px; width: 100%; color: var(--muted) }
+.sch-fallback h3 { color: var(--text) }
+.sch-fallback .glyph { color: var(--warning) }
+.sch-dialog footer [role=alert] { color: var(--danger); overflow-wrap: anywhere; max-height: 64px; overflow: auto }
+.sch-dialog footer [role=alert]:empty { display: none }
+.sch-dialog footer .row { flex: none }
+
+@media (max-width: 700px) {
+  .sch-dialog[open] { padding: 12px; height: 96dvh; gap: 10px; border-radius: 18px }
+  .sch-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, .85fr) minmax(200px, 1fr); gap: 8px }
+  .sch-bar { gap: 5px; padding: 7px 8px 7px 12px }
+  .sch-line { padding-left: calc(var(--depth) * 9px) }
+  .sch-inspector { padding: 10px 12px }
+  .sch-dialog footer { flex-wrap: wrap }
+  .sch-dialog footer [role=alert] { width: 100% }
+}
