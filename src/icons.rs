@@ -150,6 +150,55 @@ impl Pen<'_> {
                 self.line(&[(3, 7), (21, 7), (16, 2)]);
                 self.line(&[(21, 17), (3, 17), (8, 22)]);
             }
+            "websocket" => {
+                // Two cable ends with a small break between the pins and socket.
+                self.line(&[(2, 2), (5, 5)]);
+                self.line(&[(7, 13), (4, 10)]);
+                self.q(2, 8, 4, 6);
+                self.l(6, 4);
+                self.q(8, 2, 10, 4);
+                self.l(13, 7);
+                self.close();
+                self.line(&[(9, 11), (11, 13)]);
+                self.line(&[(11, 9), (13, 11)]);
+                self.line(&[(11, 17), (14, 20)]);
+                self.q(16, 22, 18, 20);
+                self.l(20, 18);
+                self.q(22, 16, 20, 14);
+                self.l(17, 11);
+                self.close();
+                self.line(&[(19, 19), (22, 22)]);
+            }
+            "socketio" => {
+                self.ring(12, 12, 9.8);
+                // A solid flash keeps its two sharp tips at toolbar sizes.
+                self.fill
+                    .move_to(self.x + 16.5 * self.s, self.y + 6. * self.s);
+                for (x, y) in [(13.7, 13.), (7.5, 18.), (10.3, 11.)] {
+                    self.fill.line_to(self.x + x * self.s, self.y + y * self.s);
+                }
+                self.fill.close();
+            }
+            "graphql" => {
+                let nodes = [(12, 3), (20, 7), (20, 17), (12, 21), (4, 17), (4, 7)];
+                self.line(&nodes);
+                self.close();
+                self.line(&[nodes[0], nodes[2], nodes[4]]);
+                self.close();
+                for (x, y) in nodes {
+                    self.dot(x, y, 2.);
+                }
+            }
+            "mcp" => {
+                self.line(&[(3, 11), (10, 4)]);
+                self.c(14, 0, 19, 5, 15, 9);
+                self.l(9, 15);
+                self.line(&[(6, 13), (12, 7)]);
+                self.c(16, 3, 22, 9, 18, 13);
+                self.l(12, 19);
+                self.q(11, 20, 12, 21);
+                self.l(13, 22);
+            }
             "automation" => {
                 self.line(&[(8, 2), (16, 2)]);
                 self.line(&[(9, 2), (9, 9), (3, 18)]);
@@ -561,6 +610,10 @@ mod tests {
     fn toolbar_and_rail_glyphs_fit_their_cells() {
         let names = [
             "api",
+            "websocket",
+            "socketio",
+            "graphql",
+            "mcp",
             "automation",
             "history",
             "settings",

@@ -334,3 +334,31 @@ fn hovering_a_folded_target_expands_after_a_delay_during_drag() {
         )))
     );
 }
+
+#[test]
+fn recursive_and_noop_drops_cancel_but_copying_within_a_folder_still_works() {
+    let (_rt, mut w) = fixture();
+    let source = w.library.tree.folders.get_index_of("库存").unwrap();
+    let (x, y) = point(&w, Kind::Folder(source));
+    let (dx, dy) = point(&w, Kind::Request(0));
+    for keys in [ModifiersState::empty(), ModifiersState::ALT] {
+        press(&mut w, &A::Folder("库存".into()), x, y, keys);
+        assert!(moved(&mut w, dx, dy));
+        assert_eq!(release(&mut w, dx, dy), Some(A::Idle));
+    }
+    for (keys, action) in [
+        (ModifiersState::empty(), A::Idle),
+        (
+            ModifiersState::ALT,
+            act(Action::Transfer(
+                Source::One("a".into()),
+                "库存/现货".into(),
+                true,
+            )),
+        ),
+    ] {
+        press(&mut w, &A::Open(0), dx, dy, keys);
+        assert!(moved(&mut w, dx + 10., dy));
+        assert_eq!(release(&mut w, dx + 10., dy), Some(action));
+    }
+}

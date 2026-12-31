@@ -191,7 +191,80 @@ fn sidebar_and_creation_sheet_route_only_visible_controls() {
             assert_eq!(hit.at(pos.x + 5., pos.y + 5.), Some(&button));
             assert!(pos.right() <= width && pos.bottom() <= height);
         }
+        for button in [
+            A::OpenRealtime(false),
+            A::OpenRealtime(true),
+            A::OpenProtocol(false),
+            A::OpenProtocol(true),
+        ] {
+            let pos = hit.rect_of(&button).unwrap();
+            assert!(
+                pos.w >= 140. && pos.h >= 34. && pos.right() <= width && pos.bottom() <= height
+            );
+            assert_eq!(hit.at(pos.x + 2., pos.y + 2.), Some(&button));
+            assert_eq!(hit.at(pos.right() - 2., pos.bottom() - 2.), Some(&button));
+        }
         app.act(A::Dismiss);
+    }
+}
+
+#[test]
+fn compact_context_menu_keeps_saved_targets_visible_and_distinct_from_active_tab() {
+    use crate::{
+        tabs,
+        tests::{fixture, snap},
+    };
+    use folio_render::Renderer;
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    let first = app.work.tab().request.id.clone();
+    app.act(A::Open(1));
+    let other = app.work.tab().uid.clone();
+    let single = act(Action::SingleCase(first.clone()));
+    let docs = act(Action::Read(Page::Endpoint(first.clone())));
+    let A::Select(actions) = tabs::menu(&app.work, 0).unwrap() else {
+        panic!()
+    };
+    assert!(
+        !actions
+            .iter()
+            .any(|(_, a)| matches!(a, A::CopyCurl | A::CodeDraft | A::SaveAs))
+    );
+    let A::Select(active) = tabs::menu(&app.work, 1).unwrap() else {
+        panic!()
+    };
+    assert!(active.iter().any(|(_, a)| *a == A::CopyCurl));
+    assert!(active.iter().any(|(_, a)| *a == A::CodeDraft));
+    app.dispatch(A::Select(actions), r(967., 650., 1., 1.));
+    snap(&mut g, &mut app, "catalog-tab-context");
+    for action in [&single, &docs] {
+        let b = app.io.hits.rect_of(action).unwrap();
+        assert!(b.right() < 980. && b.bottom() < 660.);
+        assert_eq!(app.io.hits.at(b.x + 6., b.y + 5.), Some(action));
+    }
+    app.act(docs);
+    assert_eq!(app.work.nav, 4);
+    assert_eq!(app.work.tab().uid, other);
+    app.act(A::Nav(0));
+    app.act(single);
+    assert_eq!(app.work.nav, 1);
+    assert_eq!(app.work.p().scenarios[app.work.auto.scene].steps, [first]);
+    assert!(app.work.running.is_none() && app.work.scene_dirty);
+}
+
+#[test]
+fn context_subcommands_validate_ids_before_changing_views() {
+    let (_rt, mut w) = fixture();
+    let id = w.p().requests[0].id.clone();
+    let actions = menu(&w, Source::One(id.clone()));
+    let doc = act(Action::Read(Page::Endpoint(id.clone())));
+    let case = act(Action::SingleCase(id));
+    assert!(actions.iter().any(|(_, a)| a == &doc));
+    assert!(actions.iter().any(|(_, a)| a == &case));
+    w.projects[w.project].requests[0].quick = true;
+    for action in [doc, case] {
+        assert!(w.command(action, Rect::default()).is_err());
+        assert_eq!(w.nav, 0);
     }
 }
 

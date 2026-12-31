@@ -10,6 +10,7 @@ mod tests;
 mod tree;
 
 use crate::{
+    resources::{Action as Resource, Page},
     ui::*,
     workbench::{Modal, Work},
 };
@@ -39,6 +40,8 @@ pub enum Action {
     Group(Option<usize>),
     Fold(String),
     Menu(Source),
+    Read(Page),
+    SingleCase(String),
     Targets(Source, bool),
     Transfer(Source, String, bool),
     NewChild(String),
@@ -194,7 +197,33 @@ pub fn context(w: &Work, x: f32, y: f32) -> Option<A> {
         return None;
     }
     let item = w.library.at(x, y)?;
-    Some(act(Action::Menu(source(w, item)?)))
+    match item {
+        Kind::Model(i) => {
+            let key = w.library.tree.models.get(i)?.clone();
+            Some(A::Select(vec![
+                (
+                    "编辑数据模型".into(),
+                    A::Resource(Resource::EditModel(key.clone())),
+                ),
+                (
+                    "查看模型文档".into(),
+                    act(Action::Read(Page::Model(key.clone()))),
+                ),
+                ("预览与复制 JSON".into(), A::Model(key)),
+            ]))
+        }
+        Kind::Document(i) => {
+            let id = w.p().documents.get(i)?.id.clone();
+            Some(A::Select(vec![
+                (
+                    "编辑 Markdown 文档".into(),
+                    A::Resource(Resource::EditDoc(id.clone())),
+                ),
+                ("阅读文档".into(), act(Action::Read(Page::Doc(id)))),
+            ]))
+        }
+        _ => Some(act(Action::Menu(source(w, item)?))),
+    }
 }
 
 pub fn press(w: &mut Work, h: &A, x: f32, y: f32, keys: ModifiersState) {
@@ -256,6 +285,31 @@ fn destination(w: &Work, x: f32, y: f32) -> Option<String> {
     }
 }
 
+// Fast checks shared by the drag indicator and pointer release. The store
+// still validates all conflicts against current project and draft names.
+fn drop_issue(w: &Work, drag: &Drag, to: &str) -> Option<&'static str> {
+    match drag.item {
+        Kind::Folder(i) => {
+            let source = w.library.tree.path(i);
+            if prefixes(to).any(|part| part == source) {
+                return Some("不能放入自身或下级目录");
+            }
+            if !drag.copy && source.rsplit_once('/').map_or("", |(parent, _)| parent) == to {
+                return Some("已在该目录");
+            }
+        }
+        Kind::Request(i) if !drag.copy => {
+            let req = w.p().requests.get(i)?;
+            let batch = w.library.checked.len() > 1 && w.library.checked.contains(&req.id);
+            if !batch && !req.quick && req.folder == to {
+                return Some("已在该目录");
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 pub fn release(w: &mut Work, x: f32, y: f32) -> Option<A> {
     let d = w.library.drag.take()?;
     if !available(w) {
@@ -275,6 +329,9 @@ pub fn release(w: &mut Work, x: f32, y: f32) -> Option<A> {
     let (Some(target), Some(src)) = (destination(w, x, y), source(w, d.item)) else {
         return Some(A::Idle);
     };
+    if drop_issue(w, &d, &target).is_some() {
+        return Some(A::Idle);
+    }
     Some(act(Action::Transfer(src, target, d.copy)))
 }
 
@@ -382,6 +439,43 @@ pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
         }
         Action::Transfer(src, to, copy) => transfer(w, src, to, copy)?,
         Action::Menu(src) => w.command(A::Select(menu(w, src)), anchor)?,
+        Action::Read(page) => {
+            let p = w.p();
+            let module = match &page {
+                Page::Doc(id) => p
+                    .documents
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .ok_or("文档已移除")?
+                    .module_id
+                    .clone(),
+                Page::Model(name) if p.models.contains_key(name) => {
+                    p.model_modules.get(name).cloned().unwrap_or_default()
+                }
+                Page::Endpoint(id) => p
+                    .requests
+                    .iter()
+                    .find(|r| !r.quick && &r.id == id)
+                    .ok_or("接口已移除")?
+                    .module_id
+                    .clone(),
+                _ => return Err("资源已移除".into()),
+            };
+            w.command(A::Nav(4), anchor)?;
+            select_module(w, &module);
+            w.hidden = false;
+            w.command(A::Resource(Resource::Show(page)), anchor)?;
+        }
+        Action::SingleCase(id) => {
+            let index = w
+                .p()
+                .requests
+                .iter()
+                .position(|q| q.id == id && !q.quick)
+                .ok_or("接口已移除")?;
+            w.command(A::Nav(1), anchor)?;
+            w.command(A::Auto(crate::automation::Action::Single(index)), anchor)?;
+        }
         Action::Targets(src, copy) => w.command(A::Select(targets(w, &src, copy)), anchor)?,
         Action::NewRequest(path) => {
             w.command(A::New, anchor)?;

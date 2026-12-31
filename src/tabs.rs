@@ -113,6 +113,30 @@ pub fn menu(w: &Work, i: usize) -> Option<A> {
     if i == w.active {
         items.push(("复制请求".into(), A::Duplicate));
         items.push(("编辑名称和目录".into(), A::SaveAs));
+        if !tab.media_link && !tab.request.url.trim().is_empty() {
+            if tab.running.is_none() {
+                items.push(("预览请求代码".into(), A::CodeDraft));
+            }
+            items.push(("复制为 cURL".into(), A::CopyCurl));
+        }
+    }
+    // The context menu can be opened on a background tab. These actions
+    // intentionally resolve the saved definition by ID, never the active tab.
+    if let Some(req) = w
+        .p()
+        .requests
+        .iter()
+        .find(|r| !r.quick && r.id == tab.request.id)
+    {
+        use crate::{library::Action, resources::Page};
+        items.push((
+            "查看接口文档".into(),
+            A::Library(Action::Read(Page::Endpoint(req.id.clone()))),
+        ));
+        items.push((
+            "新建单接口用例".into(),
+            A::Library(Action::SingleCase(req.id.clone())),
+        ));
     }
     if !tab.pinned {
         items.push(("关闭此标签".into(), A::Close(i)));
@@ -198,7 +222,8 @@ pub fn strip(u: &mut Ui, w: &mut Work, clip: Rect) -> (f32, f32) {
         }
         let on = i == w.active;
         if !on && u.hover(slot) && gesture.is_none() {
-            u.fill(slot, WHITE.alpha(0.93), 10.)
+            let heat = u.io.motion.heat(slot, true);
+            u.fill(slot, WHITE.alpha(0.93 * heat), 10.)
         }
         label(u, slot, tab, on);
         let close = r(slot.right() - 25., slot.y + 6., 22., 22.);
@@ -217,16 +242,21 @@ pub fn strip(u: &mut Ui, w: &mut Work, clip: Rect) -> (f32, f32) {
     if let Some(g) = gesture {
         let mut float = drag.slots[g.from];
         float.x = (g.cursor.0 - g.grab).clamp(clip.x, (clip.right() - float.w).max(clip.x));
+        let target = drag.destination(g, clip);
         float.y -= 3.;
-        u.fill(float, WHITE.alpha(0.97), 12.);
-        u.border(float, ACCENT.alpha(0.45), 12.);
+        u.f.within(clip, |f| {
+            f.shadow(float, 12., 6., 2., Color::hex(0x141838).alpha(0.16), None)
+        });
+        u.fill(float, WHITE.alpha(0.98), 12.);
+        let accent = if target.is_some() { ACCENT } else { MUTED };
+        u.border(float, accent.alpha(0.5), 12.);
         label(u, float, &w.tabs[g.from], true);
         u.icon(
             r(float.right() - 23., float.y + 10., 14., 14.),
-            "more",
-            ACCENT,
+            if target.is_some() { "drag" } else { "close" },
+            accent,
         );
-        if let Some(to) = drag.destination(g, clip)
+        if let Some(to) = target
             && to != g.from
         {
             let target = drag.slots[to];
@@ -245,6 +275,9 @@ pub fn strip(u: &mut Ui, w: &mut Work, clip: Rect) -> (f32, f32) {
                 ),
             );
             u.fill(mark, ACCENT, 1.5);
+            for y in [mark.y, mark.bottom()] {
+                u.fill(r(mark.x - 1.5, y - 3., 6., 6.), ACCENT, 3.);
+            }
         }
         u.io.hint.clear();
     }

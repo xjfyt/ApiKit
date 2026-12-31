@@ -15,7 +15,8 @@ pub(super) fn header(u: &mut Ui, w: &Work, b: Rect, section: Section, drop: bool
     let open = tree.open(section.key());
     let hot = u.hover(b) && !state.dragging();
     if hot || drop {
-        u.fill(b, if drop { PALE } else { WHITE.alpha(0.76) }, 9.);
+        let heat = u.io.motion.heat(b, hot);
+        u.fill(b, if drop { PALE } else { WHITE.alpha(0.76 * heat) }, 9.);
     }
     if drop {
         u.border(b, ACCENT.alpha(0.4), 9.);
@@ -66,7 +67,8 @@ pub(super) fn document(u: &mut Ui, b: Rect, d: &ProjectDoc) {
 fn resource(u: &mut Ui, b: Rect, icon: &str, title: &str, a: Resource) {
     let hot = u.hover(b);
     if hot {
-        u.fill(b, WHITE.alpha(0.8), 9.);
+        let heat = u.io.motion.heat(b, hot);
+        u.fill(b, WHITE.alpha(0.8 * heat), 9.);
         u.io.hint = title.into();
     }
     let color = if hot { ACCENT } else { MUTED };

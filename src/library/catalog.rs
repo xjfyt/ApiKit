@@ -1,7 +1,6 @@
 //! The project switcher and the module picker are independent. A manually
 //! selected module can stay open while a previous tab is still being edited.
 use super::*;
-use crate::resources::Action as Resource;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Create {
@@ -118,6 +117,8 @@ pub fn activate(w: &mut Work) {
 pub(super) fn follow_tab(w: &mut Work) {
     ensure(w);
     if w.landing
+        || w.protocol.open
+        || w.realtime.open
         || !w.reveal_tab
         || w.library.reveal.is_some()
         || w.library.manual_tab.as_ref() == Some(&w.tab().request.id)
@@ -244,6 +245,13 @@ pub(super) fn menu(w: &Work, src: Source) -> Vec<(String, A)> {
                 .to_owned(),
                 A::Open(i),
             ));
+            if !quick {
+                items.push((
+                    "查看接口文档".into(),
+                    act(Action::Read(Page::Endpoint(id.clone()))),
+                ));
+                items.push(("新建单接口用例".into(), act(Action::SingleCase(id.clone()))));
+            }
             if quick {
                 items.push((
                     "转为接口".into(),

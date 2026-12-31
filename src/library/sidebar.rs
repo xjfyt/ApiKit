@@ -89,7 +89,8 @@ pub fn sidebar(u: &mut Ui, b: Rect, w: &mut Work) {
     let picker = r(b.x + 9., input.bottom() + 8., b.w - 18., 32.);
     let hot = u.hover(picker);
     if hot {
-        u.fill(picker, WHITE.alpha(0.77), 9.);
+        let heat = u.io.motion.heat(picker, hot);
+        u.fill(picker, WHITE.alpha(0.77 * heat), 9.);
         u.io.hint = "切换或管理模块".into();
     }
     u.icon(
@@ -147,18 +148,28 @@ pub fn sidebar(u: &mut Ui, b: Rect, w: &mut Work) {
     draw(u, w, area);
 }
 
-fn item(u: &mut Ui, b: Rect, title: &str, icon: &str, accent: u32, a: Action) {
+fn item(u: &mut Ui, b: Rect, title: &str, icon: &str, accent: u32, a: A) {
     let hot = u.hover(b);
     let heat = u.io.motion.heat(b, hot);
+    let down =
+        u.io.motion
+            .depression(b, hot && u.io.pressed.as_ref() == Some(&a));
+    let lift = 1.25 * heat - 2.0 * down;
     if hot {
-        u.fill(b, PALE.alpha(heat), 10.);
+        u.fill(b.inset(1.5 * down, 1.5 * down), PALE.alpha(heat), 10.);
     }
     let c = Color::hex(accent);
-    let badge = r(b.x + 9., b.y + (b.h - 22.) * 0.5, 22., 22.);
-    u.f.shadow(badge, 7., 3., 1., c.alpha(0.20), None);
-    u.gradient(badge, 7., c.mix(WHITE, 0.80), c, 158.);
+    let side = 23. + lift;
+    let badge = r(
+        b.x + 20.5 - side * 0.5,
+        b.y + (b.h - side) * 0.5 - lift * 0.5,
+        side,
+        side,
+    );
+    u.f.shadow(badge, 7., 3. + heat, 1. + heat, c.alpha(0.22), None);
+    u.gradient(badge, 7., c.mix(WHITE, 0.78), c, 158.);
     u.border(badge, WHITE.alpha(0.33), 7.);
-    u.icon(badge.inset(3.5, 3.5), icon, WHITE);
+    u.icon(badge.inset(3.2, 3.2), icon, WHITE);
     u.text(
         r(b.x + 41., b.y, b.w - 45., b.h),
         title,
@@ -166,7 +177,7 @@ fn item(u: &mut Ui, b: Rect, title: &str, icon: &str, accent: u32, a: Action) {
         if hot { ACCENT } else { INK },
         hot,
     );
-    u.hit(b, act(a));
+    u.hit(b, a);
 }
 
 pub fn create_menu(u: &mut Ui, w: &mut Work) {
@@ -176,8 +187,8 @@ pub fn create_menu(u: &mut Ui, w: &mut Work) {
     } else {
         u.io.hits.rect_of(&act(Action::Create)).unwrap_or_default()
     };
-    let width = 366.;
-    let height = 276.;
+    let width = 392.;
+    let height = 388.;
     let x = anchor.x.clamp(8., (bounds.w - width - 8.).max(8.));
     let y = (anchor.bottom() + 6.).min(bounds.h - height - 8.).max(8.);
     let progress = u.io.motion.show(crate::motion::Part::Sheet);
@@ -214,36 +225,57 @@ pub fn create_menu(u: &mut Ui, w: &mut Work) {
         "关闭",
     );
     let half = (width - 24.) * 0.5;
+    // The top three rows create requests, the next two create persistent project
+    // resources. Keep both groups aligned when the panel follows the anchor.
+    let projects = r(b.x + 7., b.y + 178., width - 14., 91.);
+    u.fill(projects, WHITE.alpha(0.56), 13.);
+    u.border(projects, LINE.alpha(0.38), 13.);
     for (i, (title, icon, color, action)) in [
         (
             "HTTP 接口",
             "api",
             0x287bec,
-            Action::NewRequest(String::new()),
+            act(Action::NewRequest(String::new())),
         ),
-        ("快捷请求", "bolt", 0x06a973, Action::Quick),
-        ("数据模型", "box", 0x7c58da, Action::Add(Create::Model)),
+        ("快捷请求", "bolt", 0x06a973, act(Action::Quick)),
+        ("WebSocket", "websocket", 0xe46020, A::OpenRealtime(false)),
+        ("Socket.IO", "socketio", 0xc88a0d, A::OpenRealtime(true)),
+        ("GraphQL", "graphql", 0xd33987, A::OpenProtocol(false)),
+        ("MCP (HTTP)", "mcp", 0x445573, A::OpenProtocol(true)),
+        ("数据模型", "box", 0x7c58da, act(Action::Add(Create::Model))),
         (
             "Markdown 文档",
             "file",
             0x417cba,
-            Action::Add(Create::Markdown),
+            act(Action::Add(Create::Markdown)),
         ),
-        ("接口目录", "folder", 0xd68a24, Action::Add(Create::Folder)),
-        ("模块", "layers", 0x5762cf, Action::Add(Create::Module)),
+        (
+            "接口目录",
+            "folder",
+            0xd68a24,
+            act(Action::Add(Create::Folder)),
+        ),
+        ("模块", "layers", 0x5762cf, act(Action::Add(Create::Module))),
     ]
     .into_iter()
     .enumerate()
     {
         let cell = r(
             b.x + 10. + (i % 2) as f32 * (half + 4.),
-            b.y + 39. + (i / 2) as f32 * 41.,
+            b.y + 43. + (i / 2) as f32 * 42. + if i >= 6 { 14. } else { 0. },
             half,
             39.,
         );
         item(u, cell, title, icon, color, action);
     }
-    u.line(b.x + 17., b.y + 170., width - 34.);
+    u.text(
+        r(b.x + 18., b.y + 273., width - 36., 28.),
+        "导入",
+        12.,
+        MUTED,
+        true,
+    );
+    u.line(b.x + 55., b.y + 287., width - 72.);
     for (i, (title, icon, what, key)) in [
         ("导入项目…", "download", Create::Import, "O"),
         ("导入 cURL", "terminal", Create::Curl, "I"),
@@ -251,10 +283,11 @@ pub fn create_menu(u: &mut Ui, w: &mut Work) {
     .into_iter()
     .enumerate()
     {
-        let row = r(b.x + 10., b.y + 180. + i as f32 * 42., width - 20., 40.);
+        let row = r(b.x + 10., b.y + 300. + i as f32 * 39., width - 20., 38.);
         let hot = u.hover(row);
         if hot {
-            u.fill(row, PALE, 10.);
+            let heat = u.io.motion.heat(row, hot);
+            u.fill(row, PALE.alpha(heat), 10.);
         }
         u.icon(
             r(row.x + 11., row.y + 11., 18., 18.),

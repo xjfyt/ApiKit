@@ -107,7 +107,8 @@ fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: usize, indent: f32, drop: bo
     let open = tree.open(key);
     let hot = u.hover(b) && !state.dragging();
     if drop || hot {
-        u.fill(b, if drop { PALE } else { WHITE.alpha(0.85) }, 9.);
+        let heat = u.io.motion.heat(b, hot);
+        u.fill(b, if drop { PALE } else { WHITE.alpha(0.85 * heat) }, 9.);
     }
     if drop {
         u.border(b, ACCENT.alpha(0.45), 9.);
@@ -178,7 +179,7 @@ fn request(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: usize, indent: f32, drop: b
     let on = if state.batch {
         checked
     } else {
-        req.id == w.tab().request.id
+        !w.special_pane() && req.id == w.tab().request.id
     };
     if on {
         u.gradient(
@@ -190,7 +191,8 @@ fn request(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: usize, indent: f32, drop: b
         );
         u.border(b, WHITE.alpha(0.78), 11.);
     } else if hot || drop {
-        u.fill(b, if drop { PALE } else { WHITE.alpha(0.9) }, 10.);
+        let heat = u.io.motion.heat(b, hot);
+        u.fill(b, if drop { PALE } else { WHITE.alpha(0.9 * heat) }, 10.);
     }
     if drop {
         u.border(b, ACCENT.alpha(0.5), 10.);
@@ -261,12 +263,25 @@ fn drag_hint(u: &mut Ui<'_, '_>, w: &Work) {
         {
             format!("{verb} {} 项到", state.checked.len())
         }
+        Kind::Request(i) if w.p().requests[i].quick && !d.copy => "转为接口并移到".into(),
         Kind::Folder(_) if state.tree.filtered() => format!("{verb}整个目录到"),
         _ => format!("{verb}到"),
     };
-    u.fill(b, if root { PALE } else { WHITE }, 10.);
-    u.border(b, if root { ACCENT } else { LINE }, 10.);
-    u.center(b, &format!("{title}根目录"), 12.5, ACCENT, true);
+    if let Some(reason) = drop_issue(w, d, "") {
+        u.fill(b, WHITE, 10.);
+        u.border(b, LINE, 10.);
+        u.center(
+            b,
+            if root { reason } else { "已在根目录" },
+            12.5,
+            MUTED,
+            false,
+        );
+    } else {
+        u.fill(b, if root { PALE } else { WHITE }, 10.);
+        u.border(b, if root { ACCENT } else { LINE }, 10.);
+        u.center(b, &format!("{title}根目录"), 12.5, ACCENT, true);
+    }
     if root {
         return;
     }
@@ -278,18 +293,54 @@ fn drag_hint(u: &mut Ui<'_, '_>, w: &Work) {
     } else {
         &target
     };
-    let label = format!("{title}   {to}");
-    let width = (u.width(&label, 12.) + 26.).min(state.view.w - 10.);
-    let left = (x - width / 2.).clamp(state.view.x + 5., state.view.right() - width - 5.);
+    let issue = drop_issue(w, d, &target);
+    let (label, icon, color) = if let Some(issue) = issue {
+        (issue.to_owned(), "close", RED)
+    } else {
+        (
+            format!("{title}   {to}"),
+            if d.copy { "copy" } else { "folder" },
+            ACCENT,
+        )
+    };
+    let width = (u.width(&label, 12.) + 42.).min(state.view.w - 10.);
+    let min = state.view.x + 5.;
+    let left = (x - width / 2.).clamp(min, (state.view.right() - width - 5.).max(min));
     let top = if y < state.view.y + 44. {
         y + 18.
     } else {
         y - 44.
     };
     let badge = r(left, top, width, 27.);
-    let text = folio_cpui::truncate_middle(&label, width - 17., |s| u.width(s, 12.));
-    u.fill(badge, ACCENT, 9.);
-    u.center(badge, &text, 12., WHITE, true);
+    let text = folio_cpui::truncate_middle(&label, (width - 34.).max(0.), |s| u.width(s, 12.));
+    u.f.within(u.clip, |f| {
+        f.shadow(badge, 9., 5., 2., color.alpha(0.20), None)
+    });
+    u.fill(badge, color, 9.);
+    u.icon(r(left + 8., top + 6., 15., 15.), icon, WHITE);
+    u.text(
+        r(left + 27., top, (width - 32.).max(0.), badge.h),
+        &text,
+        12.,
+        WHITE,
+        true,
+    );
+    // A short progress line tells the user that hovering will open the folder.
+    if issue.is_none()
+        && w.motion
+        && let Some((_, deadline)) = d.hover
+    {
+        let now = Instant::now();
+        let progress =
+            (1. - deadline.saturating_duration_since(now).as_secs_f32() / 0.52).clamp(0., 1.);
+        u.fill(
+            r(left + 8., top + 24., (width - 16.) * progress, 1.5),
+            WHITE.alpha(0.85),
+            1.,
+        );
+        let at = now + Duration::from_millis(16);
+        u.io.motion.next = Some(u.io.motion.next.map_or(at, |d| d.min(at)));
+    }
 }
 
 // Open a folded target after a short dwell so nested destinations are
@@ -360,6 +411,7 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
     catalog::follow_tab(w);
     let p = &w.projects[w.project];
     let active = &w.tabs[w.active].request.id;
+    let show_request = !w.special_pane();
     let state = &mut w.library;
     let query = w.filter.trim().to_lowercase();
     if state
@@ -387,7 +439,7 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
     state.view = view;
     let tree = &state.tree;
     let reveal = state.reveal.take();
-    if (reveal.is_some() || (w.reveal_tab && !w.landing))
+    if (reveal.is_some() || (w.reveal_tab && !w.landing && show_request))
         && let Some(row) = tree.rows.iter().find(|r| match (r.kind, &reveal) {
             (Kind::Request(i), None) => p.requests[i].id == *active,
             (Kind::Folder(i), Some(path)) => tree.path(i) == path,
@@ -423,7 +475,13 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
         let step = if view.w < 190. { 9. } else { 14. };
         let indent = (row.depth as f32 * step).min((view.w - 134.).max(0.));
         let b = r(view.x + 2., y, view.w - 5., ROW - 1.);
-        let drop = state.dragging() && u.hover(b) && destination(w, u.mouse.0, u.mouse.1).is_some();
+        let drop = state.dragging()
+            && u.hover(b)
+            && !state.root_target().contains(u.mouse.0, u.mouse.1)
+            && state.drag.as_ref().is_some_and(|d| {
+                destination(w, u.mouse.0, u.mouse.1)
+                    .is_some_and(|to| drop_issue(w, d, &to).is_none())
+            });
         if row.depth > 1 && indent > 0. && view.w > 195. {
             let guide = view.x + indent + if state.batch { 24. } else { 3. };
             u.fill(r(guide, y, 1., ROW), LINE.alpha(0.75), 0.);
