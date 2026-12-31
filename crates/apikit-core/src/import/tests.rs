@@ -178,6 +178,11 @@ fn legacy_packages_default_to_normal_requests_and_inline_data() {
     let (p, notes) = parse(&input.to_string()).unwrap();
     assert!(notes.is_empty());
     assert!(!p.requests[0].quick);
+    assert!(p.requests[0].request_schema.is_empty());
+    assert!(!p.requests[0].validate_response);
+    let serialized = serde_json::to_value(&p.requests[0]).unwrap();
+    assert!(serialized.get("request_schema").is_none());
+    assert!(serialized.get("validate_response").is_none());
     assert!(p.requests[0].module_id.is_empty());
     assert!(p.scenarios[0].dataset_id.is_empty());
     assert!(p.scenarios[0].options.is_empty() && p.suites.is_empty());
@@ -376,11 +381,75 @@ fn openapi_local_refs_form_parameters_and_overrides() {
     assert_eq!(r.headers[0], Row::new("X-Flag", "true"));
     assert_eq!(r.pre[0], Row::new("id", "42"));
     assert_eq!(r.body_kind, "multipart");
+    assert!(r.request_schema.is_empty());
+    assert!(!export(&p).unwrap().contains("NOT_IMPORTED"));
     assert!(r.form[0].file && r.form[0].value.is_empty());
     assert_eq!(r.form[1].value, "test");
     assert_eq!(r.example, r#"{"id":42}"#);
     assert!(r.schema.contains("#/components/schemas/Item"));
     assert_eq!(p.models.len(), 1);
+}
+
+#[test]
+fn openapi_private_form_and_parameter_examples_are_not_imported_as_plaintext() {
+    let doc = json!({"openapi":"3.1.0",
+        "components":{"schemas":{"Pin":{"type":"string","format":"password"}}},
+        "paths":{"/orders/{number}":{"post":{
+            "parameters":[
+                {"in":"path","name":"number","required":true,"schema":{"writeOnly":true},"example":"NOT_IMPORTED_PATH"},
+                {"in":"header","name":"X-Order","schema":{"$ref":"#/components/schemas/Pin"},"example":"NOT_IMPORTED_HEADER"},
+                {"in":"query","name":"codes","schema":{"type":"array","items":{"$ref":"#/components/schemas/Pin"}},"example":["NOT_IMPORTED_QUERY"]}
+            ],
+            "requestBody":{"content":{"application/x-www-form-urlencoded":{
+                "schema":{"properties":{
+                    "code":{"type":"string","writeOnly":true},
+                    "pin":{"$ref":"#/components/schemas/Pin"},
+                    "title":{"type":"string"}
+                }},
+                "example":{"code":"NOT_IMPORTED_CODE","pin":"NOT_IMPORTED_PIN","title":"灯"}
+            }}}
+        }}}
+    });
+    let (p, notes) = parse(&doc.to_string()).unwrap();
+    let r = &p.requests[0];
+    assert_eq!(r.body_kind, "form");
+    assert!(r.request_schema.is_empty());
+    assert!(r.url.ends_with(&format!("?codes={}", store::PRIVATE)));
+    for row in [&r.pre[0], &r.headers[0], &r.form[0], &r.form[1]] {
+        assert!(row.secret);
+        assert_eq!(row.value, store::PRIVATE);
+    }
+    assert_eq!(r.form[2], Row::new("title", "灯"));
+    assert!(!export(&p).unwrap().contains("NOT_IMPORTED"));
+    assert!(!notes.join("").contains("NOT_IMPORTED"));
+}
+
+#[test]
+fn openapi_json_examples_honor_model_privacy_on_both_sides() {
+    let doc = json!({"openapi":"3.1.0",
+        "components":{"schemas":{"Order":{"type":"object","properties":{
+            "code":{"type":"string","writeOnly":true,"default":"NOT_IMPORTED_DEFAULT"},
+            "pin":{"type":"string","format":"password","example":"NOT_IMPORTED_PIN"},
+            "title":{"type":"string","example":"灯"}
+        }}}},
+        "paths":{"/orders":{"post":{
+            "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Order"}}}},
+            "responses":{"200":{"content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/Order"},
+                "example":{"code":"NOT_IMPORTED_CODE","pin":"NOT_IMPORTED_RESPONSE","title":"灯"}
+            }}}}
+        }}}
+    });
+    let (p, notes) = parse(&doc.to_string()).unwrap();
+    let r = &p.requests[0];
+    for raw in [&r.body, &r.example] {
+        let example = serde_json::from_str::<Value>(raw).unwrap();
+        assert_eq!(example["title"], "灯");
+        assert_eq!(example["code"], store::PRIVATE);
+        assert_eq!(example["pin"], store::PRIVATE);
+    }
+    assert!(!export(&p).unwrap().contains("NOT_IMPORTED"));
+    assert!(!notes.join("").contains("NOT_IMPORTED"));
 }
 
 #[test]
@@ -410,10 +479,154 @@ fn openapi_31_nested_sample_and_local_response_reference() {
     assert_eq!(r.name, "createItem");
     assert_eq!(r.url, "https://api.test/base/create");
     assert_eq!(
+        serde_json::from_str::<Value>(&r.request_schema).unwrap(),
+        json!({"$ref":"#/components/schemas/Order"})
+    );
+    assert_eq!(
         serde_json::from_str::<Value>(&r.body).unwrap(),
         json!({"items":[{"price":42,"name":"商品"}]})
     );
     assert_eq!(r.example, r#"{"ok":true}"#);
+}
+
+#[test]
+fn openapi_request_contract_keeps_escaped_refs_and_round_trips_with_response_settings() {
+    let schema = json!({"$ref":"#/components/schemas/cart~1line~0v1","description":"购买条目"});
+    let mime = "application/vnd.shop+JSON; charset=utf-8";
+    let doc = json!({
+        "openapi":"3.1.0",
+        "components":{
+            "requestBodies":{"cart":{"content":{
+                "application/xml":{"schema":{"type":"string"}},
+                (mime):{"schema":schema}
+            }}},
+            "schemas":{"cart/line~v1":{"type":"object","properties":{"id":{"type":"integer","example":7}}}}
+        },
+        "paths":{"/cart":{"post":{
+            "requestBody":{"$ref":"#/components/requestBodies/cart"},
+            "responses":{"200":{"content":{"application/json":{"schema":{"type":"boolean"}}}}}
+        }}}
+    });
+    let (mut p, _) = parse(&doc.to_string()).unwrap();
+    let r = &mut p.requests[0];
+    assert_eq!(r.body_kind, "json");
+    assert_eq!(r.headers[0], Row::new("Content-Type", mime));
+    assert_eq!(r.body, r#"{"id":7}"#);
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.request_schema).unwrap(),
+        schema
+    );
+    assert!(!r.validate_response);
+    r.validate_response = true;
+
+    let (copy, _) = parse(&export(&p).unwrap()).unwrap();
+    let r = &copy.requests[0];
+    assert!(r.validate_response);
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.request_schema).unwrap(),
+        schema
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.schema).unwrap(),
+        json!({"type":"boolean"})
+    );
+    assert!(copy.models.contains_key("cart/line~v1"));
+}
+
+#[test]
+fn openapi_uri_fragments_become_project_pointers_once() {
+    let doc = json!({"openapi":"3.1.0",
+        "components":{"schemas":{
+            "Cart line":{"properties":{
+                "code":{"$ref":"#/components/schemas/Item%20code"},
+                "name":{"$ref":"#/components/schemas/Literal%20name"}
+            }},
+            "Item code":{"type":"string","writeOnly":true,"default":"NOT_IMPORTED"},
+            "Literal%20name":{"type":"string","default":"灯"}
+        }},
+        "paths":{"/cart":{"post":{
+            "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Cart%20line"}}}},
+            "responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Literal%2520name"}}}}}
+        }}}
+    });
+    let (p, _) = parse(&doc.to_string()).unwrap();
+    let (copy, _) = parse(&export(&p).unwrap()).unwrap();
+    let r = &copy.requests[0];
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.request_schema).unwrap()["$ref"],
+        "#/components/schemas/Cart line"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.schema).unwrap()["$ref"],
+        "#/components/schemas/Literal%20name"
+    );
+    let item = &copy.models["Cart line"]["properties"];
+    assert_eq!(item["code"]["$ref"], "#/components/schemas/Item code");
+    assert_eq!(item["name"]["$ref"], "#/components/schemas/Literal%20name");
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.body).unwrap(),
+        json!({"code":store::PRIVATE,"name":"灯"})
+    );
+    assert!(!export(&copy).unwrap().contains("NOT_IMPORTED"));
+}
+
+#[test]
+fn openapi_inline_contract_is_independent_of_request_example() {
+    let schema = json!({
+        "type":"object","required":["count"],
+        "properties":{"count":{"type":"integer","minimum":1,"default":2}}
+    });
+    let doc = json!({"openapi":"3.0.3","paths":{"/count":{"post":{
+        "requestBody":{"content":{"application/json":{"schema":schema,"example":{"count":4}}}}
+    }}}});
+    let (p, _) = parse(&doc.to_string()).unwrap();
+    let r = &p.requests[0];
+    assert_eq!(r.body, r#"{"count":4}"#);
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.request_schema).unwrap(),
+        schema
+    );
+}
+
+#[test]
+fn openapi_skips_remote_or_unresolved_request_contracts_without_losing_examples() {
+    for schema in [
+        json!({"$ref":"file:///private/NOT_IMPORTED"}),
+        json!({"$ref":"#/components/schemas/NOT_IMPORTED"}),
+        json!({"properties":{"item":{"$ref":"https://example.test/NOT_IMPORTED"}}}),
+    ] {
+        let doc = json!({"openapi":"3.1.0","paths":{"/items":{"post":{
+            "requestBody":{"content":{"application/json":{"schema":schema,"example":{"id":3}}}}
+        }}}});
+        let (p, notes) = parse(&doc.to_string()).unwrap();
+        assert!(p.requests[0].request_schema.is_empty());
+        assert_eq!(p.requests[0].body, r#"{"id":3}"#);
+        assert!(!export(&p).unwrap().contains("NOT_IMPORTED"));
+        assert!(!notes.join("").contains("NOT_IMPORTED"));
+    }
+}
+
+#[test]
+fn openapi_discarded_contracts_do_not_leave_private_examples() {
+    let doc = json!({"openapi":"3.1.0","paths":{
+        "/plain":{"post":{"requestBody":{"content":{"text/plain":{
+            "schema":{"type":"string","format":"password"},"example":"NOT_IMPORTED_PLAIN"
+        }}}}},
+        "/mixed":{"post":{"requestBody":{"content":{"application/json":{
+            "schema":{"properties":{
+                "pin":{"writeOnly":true},
+                "remote":{"$ref":"https://example.test/NOT_IMPORTED_REMOTE"}
+            }},
+            "example":{"pin":"NOT_IMPORTED_PIN"}
+        }}}}}
+    }});
+    let (p, _) = parse(&doc.to_string()).unwrap();
+    assert_eq!(p.requests.len(), 2);
+    for request in &p.requests {
+        assert!(request.request_schema.is_empty());
+        assert!(request.body.contains(store::PRIVATE));
+    }
+    assert!(!export(&p).unwrap().contains("NOT_IMPORTED"));
 }
 
 #[test]

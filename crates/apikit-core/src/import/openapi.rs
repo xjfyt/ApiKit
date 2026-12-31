@@ -13,7 +13,12 @@ pub(super) fn convert(doc: &Value) -> Result<Draft, String> {
         if models.len() > MAX_ITEMS {
             return Err("模型数量超过上限".into());
         }
-        draft.project.models.extend(models.clone());
+        for (name, schema) in models {
+            draft
+                .project
+                .models
+                .insert(name.clone(), project_schema(doc, schema));
+        }
     }
     if has_external(doc) {
         draft.warn("检测到外部引用或示例地址，仅保留定义，不会读取外部文件或联网解析");
@@ -132,7 +137,7 @@ pub(super) fn convert(doc: &Value) -> Result<Draft, String> {
                     if let Some(response) = reference(doc, value) {
                         if let Some((_, media)) = media_type(&response["content"]) {
                             if let Some(schema) = media.get("schema") {
-                                r.schema = schema.to_string();
+                                r.schema = project_schema(doc, schema).to_string();
                             }
                             if let Some(sample) = example(doc, media) {
                                 r.example = literal(&sample);
@@ -152,8 +157,8 @@ pub(super) fn convert(doc: &Value) -> Result<Draft, String> {
 fn has_external(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.iter().any(|(k, x)| match k.as_str() {
-            "$ref" => !text(x).starts_with('#'),
-            "externalValue" => true,
+            "$ref" | "$dynamicRef" | "$recursiveRef" => !text(x).starts_with('#'),
+            "externalValue" => x.is_string() || has_external(x),
             _ => has_external(x),
         }),
         Value::Array(arr) => arr.iter().any(has_external),
@@ -161,19 +166,66 @@ fn has_external(v: &Value) -> bool {
     }
 }
 
+// OpenAPI references are URI fragments. Project references use JSON Pointer
+// escapes only. Decode once at import, leaving sample values untouched.
+fn project_schema(doc: &Value, schema: &Value) -> Value {
+    fn normalize(doc: &Value, value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    match key.as_str() {
+                        "$ref" => {
+                            if let Some((_, Some(decoded))) = target(doc, child)
+                                && decoded.starts_with("/components/schemas/")
+                            {
+                                *child = Value::String(format!("#{decoded}"));
+                            }
+                        }
+                        "example" | "examples" | "enum" | "const" | "default" => {}
+                        "properties" | "patternProperties" | "$defs" | "definitions" => {
+                            if let Some(map) = child.as_object_mut() {
+                                for sub in map.values_mut() {
+                                    normalize(doc, sub);
+                                }
+                            }
+                        }
+                        _ => normalize(doc, child),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    normalize(doc, item);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = schema.clone();
+    normalize(doc, &mut value);
+    value
+}
+
+fn target<'a>(root: &'a Value, spec: &Value) -> Option<(&'a Value, Option<String>)> {
+    let ptr = spec.as_str()?.strip_prefix('#')?;
+    if !ptr.starts_with('/') || ptr.len() > 4096 {
+        return None;
+    }
+    if ptr.contains('%')
+        && let Ok(decoded) = percent_encoding::percent_decode_str(ptr).decode_utf8()
+        && let Some(value) = root.pointer(&decoded)
+    {
+        return Some((value, Some(decoded.into_owned())));
+    }
+    Some((root.pointer(ptr)?, None))
+}
+
 fn reference<'a>(root: &'a Value, mut v: &'a Value) -> Option<&'a Value> {
     for _ in 0..MAX_REF_DEPTH {
         let Some(spec) = v.get("$ref") else {
             return Some(v);
         };
-        let ptr = spec.as_str()?.strip_prefix('#')?;
-        if !ptr.starts_with('/') || ptr.len() > 4096 {
-            return None;
-        }
-        let decoded = percent_encoding::percent_decode_str(ptr)
-            .decode_utf8()
-            .ok()?;
-        v = root.pointer(&decoded)?;
+        v = target(root, spec)?.0;
     }
     None
 }
@@ -216,6 +268,46 @@ fn server_url(server: &Value, draft: &mut Draft) -> String {
     addr.trim_end_matches('/').to_string()
 }
 
+fn marked_private(schema: &Value) -> bool {
+    schema["writeOnly"] == true || text(&schema["format"]).eq_ignore_ascii_case("password")
+}
+
+// Flattened fields don't carry a schema into storage. A private child cannot
+// be masked separately there, so protect the entire field.
+fn private_field(doc: &Value, schema: &Value) -> bool {
+    fn visit(doc: &Value, schema: &Value, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        if marked_private(schema) {
+            return true;
+        }
+        if let Some((s, _)) = schema.get("$ref").and_then(|spec| target(doc, spec))
+            && visit(doc, s, budget)
+        {
+            return true;
+        }
+        schema
+            .get("items")
+            .into_iter()
+            .chain(schema.get("additionalProperties"))
+            .chain(
+                schema["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.values()),
+            )
+            .chain(
+                ["allOf", "oneOf", "anyOf", "prefixItems"]
+                    .into_iter()
+                    .flat_map(|k| array(&schema[k])),
+            )
+            .any(|child| visit(doc, child, budget))
+    }
+    visit(doc, schema, &mut 128)
+}
+
 fn parameters(
     doc: &Value,
     item: &Value,
@@ -255,6 +347,7 @@ fn parameters(
         let required = p["required"] == true;
         let mut row = Row::new(key, sample.as_ref().map(literal).unwrap_or_default());
         row.enabled = required || sample.is_some();
+        row.secret = private_field(doc, &p["schema"]);
         row.description = text(&p["description"]).to_owned();
         size += row.key.len() + row.value.len() + row.description.len();
         if size > MAX_BYTES / 2 {
@@ -262,7 +355,13 @@ fn parameters(
         }
         match loc {
             "query" => {
-                if let Some(arr) = sample.as_ref().and_then(Value::as_array) {
+                if row.secret && row.enabled {
+                    // Keep the placeholder literal so the sender sees an unbound
+                    // variable, not a URL-encoded string that it would transmit.
+                    append_query(&mut r.url, key, "");
+                    r.url.push_str(store::PRIVATE);
+                    draft.warn("私密查询参数已替换为占位符，发送前请填写");
+                } else if let Some(arr) = sample.as_ref().and_then(Value::as_array) {
                     if p["explode"] == false {
                         let joined = arr.iter().map(literal).collect::<Vec<_>>().join(",");
                         append_query(&mut r.url, key, &joined);
@@ -335,10 +434,18 @@ fn auth(doc: &Value, op: &Value, r: &mut Request, draft: &mut Draft) {
     draft.warn("已导入鉴权类型，发送前请补全认证信息");
 }
 
+fn base_mime(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn media_type(content: &Value) -> Option<(&str, &Value)> {
     let map = content.as_object()?;
     map.iter()
-        .min_by_key(|(key, _)| match key.as_str() {
+        .min_by_key(|(key, _)| match base_mime(key).as_str() {
             "application/json" => 0,
             s if s.ends_with("+json") => 1,
             _ => 2,
@@ -364,7 +471,7 @@ fn body_fields(doc: &Value, content: &Value, r: &mut Request, draft: &mut Draft)
             draft.warn("部分接口没有示例，已根据字段类型生成请求草稿，发送前请核对");
         }
     }
-    r.body_kind = match mime.split(';').next().unwrap_or(mime).trim() {
+    r.body_kind = match base_mime(mime).as_str() {
         "application/x-www-form-urlencoded" => "form",
         "multipart/form-data" => "multipart",
         "application/octet-stream" => "binary",
@@ -385,14 +492,14 @@ fn body_fields(doc: &Value, content: &Value, r: &mut Request, draft: &mut Draft)
     match r.body_kind.as_str() {
         "multipart" | "form" => {
             let mut seen = BTreeSet::new();
+            let private = marked_private(&media["schema"]) || schema.is_some_and(marked_private);
             if let Some(properties) = schema.and_then(|s| s["properties"].as_object()) {
                 if properties.len() > MAX_PARAMS {
                     draft.warn("表单过长，请求体仅导入前 512 项");
                 }
                 for (name, raw) in properties.iter().take(MAX_PARAMS) {
-                    let Some(field) = reference(doc, raw) else {
-                        continue;
-                    };
+                    let resolved = reference(doc, raw);
+                    let field = resolved.unwrap_or(raw);
                     let file = field["format"] == "binary" || field["items"]["format"] == "binary";
                     let value = sample
                         .as_ref()
@@ -400,6 +507,7 @@ fn body_fields(doc: &Value, content: &Value, r: &mut Request, draft: &mut Draft)
                         .map(literal)
                         .unwrap_or_default();
                     let mut row = Row::new(name, if file { String::new() } else { value });
+                    row.secret = private || resolved.is_none() || private_field(doc, raw);
                     row.description = text(&field["description"]).chars().take(1024).collect();
                     row.file = file;
                     r.form.push(row);
@@ -407,19 +515,31 @@ fn body_fields(doc: &Value, content: &Value, r: &mut Request, draft: &mut Draft)
                 }
             }
             if let Some(map) = sample.as_ref().and_then(Value::as_object) {
+                let fallback_private = private || private_field(doc, &media["schema"]);
                 for (name, value) in map {
                     if !seen.contains(name) {
                         if r.form.len() >= MAX_PARAMS {
                             draft.warn("表单过长，请求体仅导入前 512 项");
                             break;
                         }
-                        r.form.push(Row::new(name, literal(value)));
+                        let mut row = Row::new(name, literal(value));
+                        row.secret = fallback_private;
+                        r.form.push(row);
                     }
                 }
             }
         }
         "binary" => {}
         "json" => {
+            // Keep the original pointer (and any sibling constraints). Only the
+            // generated draft above needs to follow it into the model library.
+            if let Some(raw) = media.get("schema") {
+                if schema.is_some_and(|s| s.is_object() || s.is_boolean()) && !has_external(raw) {
+                    r.request_schema = project_schema(doc, raw).to_string();
+                } else if schema.is_some() {
+                    draft.warn("部分 JSON 请求结构无效或包含外部引用，未导入结构");
+                }
+            }
             if let Some(s) = sample {
                 r.body = s.to_string();
             } else {
@@ -431,6 +551,14 @@ fn body_fields(doc: &Value, content: &Value, r: &mut Request, draft: &mut Draft)
                 r.body = literal(&s);
             }
         }
+    }
+    if !r.body.is_empty() && r.request_schema.is_empty() && private_field(doc, &media["schema"]) {
+        r.body = if r.body_kind == "json" {
+            json!(store::PRIVATE).to_string()
+        } else {
+            store::PRIVATE.into()
+        };
+        draft.warn("无法单独隐藏私密字段，请求示例已替换为占位符");
     }
 }
 
