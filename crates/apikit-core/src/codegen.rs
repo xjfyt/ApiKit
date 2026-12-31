@@ -5,7 +5,9 @@
 //! can then present the same target even if a user edits the original tab.
 use crate::{Project, Request, Vars, http, store};
 
+mod extra;
 mod other;
+mod powershell;
 mod script;
 mod typed;
 mod wire;
@@ -50,6 +52,11 @@ clients! {
     "Rust", "reqwest", "rs", other::rust;
     "Kotlin", "OkHttp", "kt", typed::kotlin;
     "Ruby", "Net::HTTP", "rb", other::ruby;
+    "HTTP", "HTTP/1.1", "http", extra::http;
+    "Shell", "PowerShell", "ps1", powershell::powershell;
+    "Shell", "HTTPie", "sh", extra::httpie;
+    "Shell", "wget", "sh", extra::wget;
+    "Python", "http.client", "py", extra::http_client;
 }
 
 /// Public snapshot of the active environment. A plain [Vars] has no secrecy
@@ -141,6 +148,34 @@ pub fn generate(req: &Request, vars: &Vars, index: usize) -> Result<Snippet, Str
     {
         return Err("此客户端不支持带正文的 GET 请求，请选择其他语言".into());
     }
+    if client.library == "HTTP/1.1" {
+        if wire.method == "CONNECT" {
+            return Err("CONNECT 使用独立的请求目标格式，无法生成此示例".into());
+        }
+        if wire.body.as_ref().is_some_and(|b| b.contains(MASK)) {
+            warnings.push("替换正文中的占位符后，请按 UTF-8 字节数更新 Content-Length".into());
+        }
+    }
+    if client.library == "HTTPie" {
+        // HTTPie supports special item operators such as :@ for reading
+        // a header from disk. Never allow a header to become such an item.
+        if !wire.method.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err("HTTPie 的示例仅支持字母组成的方法，请改用 cURL".into());
+        }
+        if wire.headers.iter().any(|(key, value)| {
+            key.starts_with('-')
+                || value.trim_start().starts_with(['@', '='])
+                || value.contains('\\')
+        }) {
+            return Err("请求头含 HTTPie 特殊语法，无法安全还原，请改用 cURL".into());
+        }
+    }
+    if client.library == "wget" {
+        warnings.push("请使用 GNU Wget，超时按连接和读取阶段分别生效".into());
+    }
+    if client.library == "PowerShell" && !wire.timeout_ms.is_multiple_of(1000) {
+        warnings.push("PowerShell 的超时时间已向上取整到秒".into());
+    }
     if client.language == "JavaScript" {
         if matches!(wire.method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
             return Err("fetch 不支持此请求方法，请选择其他语言".into());
@@ -169,8 +204,9 @@ pub fn generate(req: &Request, vars: &Vars, index: usize) -> Result<Snippet, Str
     }
     if matches!(
         client.language,
-        "Java" | "Kotlin" | "Node.js" | "Python" | "JavaScript"
-    ) && wire.headers.iter().any(|(_, v)| !v.is_ascii())
+        "Java" | "Kotlin" | "Node.js" | "Python" | "JavaScript" | "Shell"
+    ) && client.library != "http.client"
+        && wire.headers.iter().any(|(_, v)| !v.is_ascii())
     {
         warnings.push("此客户端可能限制非 ASCII 请求头，请检查字符编码".into());
     }
@@ -178,9 +214,10 @@ pub fn generate(req: &Request, vars: &Vars, index: usize) -> Result<Snippet, Str
         warnings.push("示例只发送首个请求，不自动跟随重定向".into());
     }
     if wire.repeated()
+        && client.library != "http.client"
         && matches!(
             client.language,
-            "Python" | "Node.js" | "JavaScript" | "Swift" | "Ruby" | "C#"
+            "Python" | "Node.js" | "JavaScript" | "Swift" | "Ruby" | "C#" | "Shell"
         )
     {
         warnings.push("此客户端可能合并同名请求头，需保留多行可选择 cURL".into());

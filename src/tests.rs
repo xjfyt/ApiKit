@@ -65,9 +65,19 @@ fn workspace_at_desktop_and_minimum_sizes() {
     app.act(A::Theme(theme::Mode::Dark));
     snap(&mut g, &mut app, "dark");
     app.act(A::CodeSent);
-    assert_eq!(app.work.modal, Some(Modal::Code));
+    assert!(app.work.modal.is_none());
+    assert_eq!(app.work.tab().view.page, response::Page::Actual);
     app.act(A::Snippet(snippets::Action::Select(1)));
     snap(&mut g, &mut app, "code-dark");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Snippet(snippets::Action::Select(16)))
+            .is_some()
+    );
+    app.act(A::Resp(response::Action::Details));
+    snap(&mut g, &mut app, "actual-details");
+    app.act(A::Resp(response::Action::Details));
     assert!(
         app.io
             .hits
@@ -77,10 +87,12 @@ fn workspace_at_desktop_and_minimum_sizes() {
     app.key(Key::Named(NamedKey::Escape), None, false);
     assert!(app.work.modal.is_none());
     app.act(A::Theme(theme::Mode::Light));
+    app.act(A::Snippet(snippets::Action::Select(0)));
+    snap(&mut g, &mut app, "code-light");
     app.act(A::CodeDraft);
     app.act(A::Snippet(snippets::Action::Select(9)));
     snap(&mut g, &mut app, "code");
-    app.act(A::Dismiss);
+    app.act(A::CloseDraft);
     app.act(A::Curl);
     app.work.entry="curl 'https://example.test/api/items?lang=zh' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"sku\":\"A17\",\"qty\":2}'".into();
     snap(&mut g, &mut app, "curl");
@@ -94,6 +106,8 @@ fn workspace_at_desktop_and_minimum_sizes() {
     snap(&mut g, &mut app, "report");
     app.act(A::Nav(3));
     snap(&mut g, &mut app, "settings");
+    app.act(A::SettingsPage(3));
+    snap(&mut g, &mut app, "appearance");
     app.act(A::Theme(theme::Mode::Dark));
     snap(&mut g, &mut app, "settings-dark");
     app.act(A::Theme(theme::Mode::System));
@@ -102,6 +116,22 @@ fn workspace_at_desktop_and_minimum_sizes() {
     snap(&mut g, &mut app, "compact");
     app.act(A::CodeSent);
     snap(&mut g, &mut app, "code-compact");
+    app.act(A::Snippet(snippets::Action::Select(11)));
+    snap(&mut g, &mut app, "code-compact-ruby");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Snippet(snippets::Action::Select(11)))
+            .is_some()
+    );
+    for i in 0..5 {
+        app.act(A::Nav(3));
+        app.act(A::SettingsPage(i));
+        snap(&mut g, &mut app, &format!("settings-compact-{i}"));
+    }
+    app.act(A::Nav(0));
+    app.act(A::Resp(response::Action::Tab(response::Page::Pretty)));
+    snap(&mut g, &mut app, "compact-body");
     app.act(A::Dismiss);
     assert!(app.io.hits.rect_of(&A::Send).is_some());
     for n in 0..10 {
@@ -170,10 +200,11 @@ fn sent_code_uses_original_environment_and_excludes_private_values() {
     app.work.change(&F::Url, "{{baseUrl}}/new".into());
     app.modifiers = ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::SHIFT;
     app.key(Key::Character("G".into()), None, false);
-    assert_eq!(app.work.modal, Some(Modal::Code));
+    assert!(app.work.modal.is_none());
+    assert_eq!(app.work.tab().view.page, response::Page::Actual);
     for i in 0..codegen::CLIENTS.len() {
         app.act(A::Snippet(snippets::Action::Select(i)));
-        let text = app.work.snippets.preview_text();
+        let text = app.work.tab().sent.as_ref().unwrap().preview_text();
         assert!(
             text.contains("/items/42"),
             "{}",
@@ -183,10 +214,30 @@ fn sent_code_uses_original_environment_and_excludes_private_values() {
     }
     app.act(A::Dismiss);
     app.act(A::CodeDraft);
-    let text = app.work.snippets.preview_text();
+    let text = app.work.tab().draft.as_ref().unwrap().preview_text();
     assert!(text.contains("changed.test/new") && !text.contains("internal-value"));
-    app.act(A::Dismiss);
-    assert!(app.work.snippets.preview_text().is_empty());
+    app.work.change(&F::Url, "{{baseUrl}}/draft/2".into());
+    app.work.refresh_preview();
+    assert!(
+        app.work
+            .tab()
+            .draft
+            .as_ref()
+            .unwrap()
+            .preview_text()
+            .contains("changed.test/draft/2")
+    );
+    app.act(A::CloseDraft);
+    assert!(app.work.tab().draft.is_none());
+    assert!(
+        app.work
+            .tab()
+            .sent
+            .as_ref()
+            .unwrap()
+            .preview_text()
+            .contains("/items/42")
+    );
     assert!(app.work.tab().running.is_none());
 }
 #[test]
@@ -211,6 +262,7 @@ fn motion_survives_rapid_navigation_and_can_be_disabled() {
         A::Panel,
         A::Panel,
         A::Nav(3),
+        A::SettingsPage(3),
         A::Theme(theme::Mode::Dark),
         A::ToggleMotion,
     ] {
@@ -225,5 +277,70 @@ fn motion_survives_rapid_navigation_and_can_be_disabled() {
             .hits
             .rect_of(&A::Theme(theme::Mode::System))
             .is_some()
+    );
+}
+
+#[test]
+fn actual_request_handles_missing_transport_and_keeps_the_editor_available() {
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.work.t().sent = Some(workbench::Tab::sent_snapshot(
+        &app.work.tab().request,
+        Vars::new(),
+    ));
+    app.work.t().response = Some(apikit_core::Response {
+        error: "请求未发送".into(),
+        ..Default::default()
+    });
+    app.act(A::Resp(response::Action::Tab(response::Page::Actual)));
+    app.act(A::Resp(response::Action::Details));
+    snap(&mut g, &mut app, "actual-no-transport");
+    for action in [
+        A::Send,
+        A::Resp(response::Action::Details),
+        A::Snippet(snippets::Action::Select(0)),
+    ] {
+        let b = app.io.hits.rect_of(&action).unwrap();
+        assert_eq!(
+            app.io.hits.at(b.x + b.w / 2., b.y + b.h / 2.),
+            Some(&action)
+        );
+    }
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Snippet(snippets::Action::Copy))
+            .is_none()
+    );
+    app.act(A::CodeDraft);
+    snap(&mut g, &mut app, "inline-draft");
+    assert!(app.work.modal.is_none());
+    assert!(app.io.hits.rect_of(&A::Send).is_some());
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Snippet(snippets::Action::Copy))
+            .is_some()
+    );
+    app.key(Key::Named(NamedKey::ArrowRight), None, false);
+    assert!(
+        app.work
+            .tab()
+            .draft
+            .as_ref()
+            .unwrap()
+            .preview_text()
+            .contains("import requests")
+    );
+    app.act(A::CodeSent);
+    assert!(app.work.tab().draft.is_none());
+    assert!(
+        app.work
+            .tab()
+            .sent
+            .as_ref()
+            .unwrap()
+            .preview_text()
+            .is_empty()
     );
 }

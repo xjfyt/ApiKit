@@ -25,7 +25,8 @@ pub struct Tab {
     pub query: Vec<Row>,
     pub page: usize,
     pub response: Option<Response>,
-    pub sent: Option<(Request, Vars)>,
+    pub sent: Option<Box<snippets::State>>,
+    pub draft: Option<Box<snippets::State>>,
     pub view: Viewer,
     pub scroll: f32,
     pub dirty: bool,
@@ -42,6 +43,7 @@ impl Tab {
             page: 0,
             response: None,
             sent: None,
+            draft: None,
             view: Viewer::default(),
             scroll: 0.,
             dirty: false,
@@ -49,10 +51,26 @@ impl Tab {
             pinned: false,
         }
     }
-    pub(crate) fn sent_snapshot(req: &Request, vars: Vars) -> (Request, Vars) {
-        let mut safe = codegen::public_request(req);
-        safe.name.clone_from(&req.name);
-        (safe, vars)
+    pub(crate) fn sent_snapshot(req: &Request, vars: Vars) -> Box<snippets::State> {
+        Box::new(snippets::State::snapshot(req, vars))
+    }
+    pub fn active_code(&mut self) -> Option<&mut snippets::State> {
+        if self.running.is_some() {
+            return None;
+        }
+        if self.draft.is_some() {
+            return self.draft.as_deref_mut();
+        }
+        if self.view.page == response::Page::Actual {
+            self.sent.as_deref_mut()
+        } else {
+            None
+        }
+    }
+    fn invalidate_preview(&mut self) {
+        if let Some(s) = &mut self.draft {
+            s.stale = true;
+        }
     }
     pub fn name(&self) -> &str {
         if self.request.name.is_empty() {
@@ -88,7 +106,6 @@ pub enum Modal {
     Project,
     Rename,
     Curl,
-    Code,
     Env,
     Scene,
     Close(usize),
@@ -125,7 +142,6 @@ pub struct Work {
     pub theme: theme::Mode,
     pub system_dark: bool,
     pub motion: bool,
-    pub snippets: snippets::State,
     pub dialog_y: f32,
     pub popup: Option<Popup>,
     pub modal: Option<Modal>,
@@ -150,6 +166,7 @@ pub struct Work {
     pub content: Rect,
     pub reveal_tab: bool,
     pub settings_y: f32,
+    pub settings_page: usize,
 }
 impl Work {
     pub fn new(
@@ -211,7 +228,6 @@ impl Work {
                 && session
                     .motion
                     .unwrap_or_else(|| !crate::native::reduce_motion()),
-            snippets: Default::default(),
             dialog_y: 0.,
             popup: None,
             modal: None,
@@ -236,6 +252,7 @@ impl Work {
             content: Rect::default(),
             reveal_tab: true,
             settings_y: 0.,
+            settings_page: 0,
         };
         w.rebind();
         if !preview
@@ -404,7 +421,22 @@ impl Work {
     pub fn jar_key(&self) -> (String, String) {
         (self.p().id.clone(), self.p().active_env.clone())
     }
+    // Coalesce consecutive input updates. Rebuild the draft only when
+    // it becomes visible or is about to be copied, never on hover.
+    pub fn refresh_preview(&mut self) {
+        let Some(previous) = self.tab().draft.as_ref().filter(|s| s.stale) else {
+            return;
+        };
+        let mut state =
+            snippets::State::snapshot(&self.tab().request, codegen::public_vars(self.p()));
+        state.inherit_preferences(previous);
+        state.ensure_generated();
+        self.t().draft = Some(Box::new(state));
+    }
     pub fn change(&mut self, field: &F, s: String) {
+        if matches!(field, F::Req(_) | F::Url) {
+            self.t().invalidate_preview();
+        }
         match field {
             F::Url => {
                 let t = self.t();
@@ -485,10 +517,18 @@ impl Work {
                 };
                 let (req, public_vars) = *req;
                 let h = store::history(&req, &resp);
-                t.sent = Some(Tab::sent_snapshot(&req, public_vars));
+                let mut snapshot = Tab::sent_snapshot(&req, public_vars);
+                if let Some(old) = t.draft.as_ref().or(t.sent.as_ref()) {
+                    snapshot.inherit_preferences(old);
+                }
+                let keep_code = t.draft.take().is_some() || t.view.page == response::Page::Actual;
+                t.sent = Some(snapshot);
                 t.running = None;
                 t.response = Some(*resp);
                 t.view = Default::default();
+                if keep_code {
+                    t.view.page = response::Page::Actual;
+                }
                 let history = &mut self.projects[self.project].history;
                 history.insert(0, h);
                 history.truncate(1000);
@@ -642,9 +682,6 @@ impl Work {
                         .unwrap_or_else(|| "已导入到新标签 · 尚未发送".into()),
                 );
             }
-            Modal::Code => {
-                return self.command(A::Snippet(snippets::Action::Copy), Rect::default());
-            }
             Modal::Env => {
                 environment::validate(&self.temp)?;
                 let p = &mut self.projects[self.project];
@@ -714,9 +751,6 @@ impl Work {
         Ok(())
     }
     pub fn dismiss(&mut self) {
-        if self.modal == Some(Modal::Code) {
-            self.snippets.clear();
-        }
         self.popup = None;
         self.modal = None;
         self.entry.clear();
@@ -745,6 +779,16 @@ impl Work {
     }
     pub fn command(&mut self, action: A, anchor: Rect) -> Result<(), String> {
         self.popup = None;
+        if matches!(action, A::Req(_) | A::Method(_) | A::Confirm) {
+            self.t().invalidate_preview();
+        }
+        if matches!(action, A::PickEnv(_))
+            || (matches!(action, A::Confirm) && self.modal == Some(Modal::Env))
+        {
+            for tab in &mut self.tabs {
+                tab.invalidate_preview();
+            }
+        }
         match action {
             A::Idle | A::Focus(_) | A::Window(_) | A::Drag | A::ResizeSide | A::ResizeResponse => {}
             A::Select(items) => {
@@ -764,6 +808,10 @@ impl Work {
                 self.filter.clear();
                 self.tree_y = 0.;
                 self.expanded = false;
+            }
+            A::SettingsPage(i) => {
+                self.settings_page = i;
+                self.settings_y = 0.;
             }
             A::Tab(i) => self.select_tab(i),
             A::Open(i) => {
@@ -990,22 +1038,44 @@ impl Work {
                 self.notice("已复制")
             }
             A::CodeSent => {
-                let (req, vars) = self.tabs[self.active].sent.as_ref().ok_or("请先发送请求")?;
-                self.snippets.open(req, vars.clone(), true);
-                self.show(Modal::Code, "", "");
+                let t = self.t();
+                let code = t.sent.as_mut().ok_or("请先发送请求")?;
+                code.ensure_generated();
+                t.draft = None;
+                t.view.details = false;
+                t.view.search = false;
+                t.view.find.clear();
+                response::apply(
+                    response::Action::Tab(response::Page::Actual),
+                    &mut t.view,
+                    t.response.as_ref(),
+                    &mut t.request,
+                )?;
             }
             A::CodeDraft => {
-                let vars = codegen::public_vars(self.p());
-                let (req, vars) = Tab::sent_snapshot(&self.tab().request, vars);
-                self.snippets.open(&req, vars, false);
-                self.show(Modal::Code, "", "");
+                let t = self.t();
+                if t.running.is_some() {
+                    return Err("请等待当前请求完成".into());
+                }
+                let mut next = snippets::State::default();
+                if let Some(previous) = t.draft.as_ref().or(t.sent.as_ref()) {
+                    next.inherit_preferences(previous);
+                }
+                next.stale = true;
+                t.draft = Some(Box::new(next));
+                self.refresh_preview();
             }
+            A::CloseDraft => self.t().draft = None,
             A::Snippet(a) => {
-                if self.modal != Some(Modal::Code) {
+                if self.modal.is_some() || self.nav != 0 {
                     return Ok(());
                 }
-                self.banner.clear();
-                if let Some(msg) = self.snippets.apply(a)? {
+                self.refresh_preview();
+                let Some(state) = self.t().active_code() else {
+                    return Ok(());
+                };
+                state.ensure_generated();
+                if let Some(msg) = state.apply(a)? {
                     self.notice(msg);
                 }
             }

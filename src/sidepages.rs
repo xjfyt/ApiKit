@@ -255,182 +255,489 @@ fn history_row(ui: &mut Ui<'_, '_>, b: Rect, idx: usize, h: &History) {
     ui.line(b.x + 10., b.bottom() - 1., b.w - 20.);
 }
 
-const SETTING_HEIGHT: f32 = 55.;
-const GROUP_TITLE: f32 = 33.;
+const SETTING_HEIGHT: f32 = 64.;
+const GROUP_TITLE: f32 = 40.;
+const PAGES: [(&str, &str); 5] = [
+    ("基本设置", "sliders"),
+    ("环境与会话", "globe"),
+    ("项目数据", "database"),
+    ("外观与布局", "sun"),
+    ("快捷键", "terminal"),
+];
+
+/// The outer frame and glass material are shared with the request sidebar.
+pub fn settings_sidebar(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
+    let old = ui.clip;
+    ui.clip = old.intersect(area);
+    ui.text(
+        r(area.x + 16., area.y + 8., area.w - 32., 37.),
+        "设置",
+        16.2,
+        INK,
+        true,
+    );
+    let slot = |i: usize| {
+        r(
+            area.x + 9.,
+            area.y + 80. + i as f32 * 42. + if i >= 3 { 46. } else { 0. },
+            area.w - 18.,
+            38.,
+        )
+    };
+    let index = w.settings_page.min(PAGES.len() - 1);
+    let selected = ui.slide("settings-nav", slot(index));
+    ui.gradient(selected, 12., Color::hex(0xded8ff), PALE, 112.);
+    ui.border(selected, WHITE.alpha(0.65), 12.);
+    for (i, (title, icon)) in PAGES.iter().enumerate() {
+        let cell = slot(i);
+        if i == 0 || i == 3 {
+            ui.text(
+                r(area.x + 19., cell.y - 32., area.w - 35., 26.),
+                if i == 0 {
+                    "项目设置"
+                } else {
+                    "应用设置"
+                },
+                12.2,
+                MUTED,
+                true,
+            );
+        }
+        let on = i == index;
+        let heat = ui.io.motion.heat(cell, ui.hover(cell));
+        if !on && heat > 0. {
+            ui.fill(cell, ACCENT.alpha(0.065 * heat), 12.);
+        }
+        ui.icon(
+            r(cell.x + 12., cell.y + 10., 18., 18.),
+            icon,
+            if on { ACCENT } else { MUTED },
+        );
+        ui.text(
+            r(cell.x + 41., cell.y, cell.w - 48., cell.h),
+            title,
+            13.7,
+            if on { ACCENT } else { INK },
+            on,
+        );
+        ui.hit(cell, A::SettingsPage(i));
+    }
+    ui.line(area.x + 14., area.bottom() - 57., area.w - 28.);
+    ui.button(
+        r(area.x + 12., area.bottom() - 46., area.w - 24., 34.),
+        "新建项目",
+        "plus",
+        false,
+        A::NewProject,
+    );
+    ui.clip = old;
+}
 
 enum Control {
     Theme(Mode),
     Toggle(&'static str, bool, A),
     Button(&'static str, A),
     Empty,
+    Current,
 }
 
-// The hint is underneath the title so both remain readable on narrow screens.
 struct Setting<'a>(&'static str, Color, &'a str, &'a str, Control);
 
 fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
-    let width = (area.w - 48.).min(784.);
+    let width = (area.w - 52.).min(900.);
     let left = (area.x + (area.w - width) / 2.).round();
-    let head = r(left, area.y + 14., width, 33.);
-    ui.text(head, "设置", 21., INK, true);
-    ui.button(
-        r(head.right() - 108., head.y, 108., head.h),
-        "新建项目",
-        "plus",
-        true,
-        A::NewProject,
-    );
-
+    let head = r(left, area.y + 18., width, 34.);
+    let page = w.settings_page.min(PAGES.len() - 1);
+    ui.text(head, PAGES[page].0, 21., INK, true);
     let p = &w.projects[w.project];
-    let stats = format!(
-        "{} 个接口   ·   {} 个场景   ·   {} 个环境",
-        p.requests.len(),
-        p.scenarios.len(),
-        p.environments.len()
-    );
-    let env = p
-        .environments
-        .iter()
-        .find(|e| e.id == p.active_env)
-        .map_or("未选择", |e| e.name.as_str());
-    let environment = format!("当前环境为「{env}」，私密变量仅在本次会话可用");
-    let count = w.jars.get(&w.jar_key()).map_or(0, |j| j.len());
-    let cookies = format!("当前环境有 {count} 条记录，按项目和环境隔离");
-    use Control::{Button, Empty, Theme, Toggle};
-    let groups: [(&str, &[Setting<'_>]); 3] = [
-        (
-            "当前项目",
-            &[
-                Setting(
-                    "box",
-                    ACCENT,
-                    &p.name,
-                    &stats,
-                    Button("重命名", A::RenameProject),
-                ),
-                Setting(
-                    "globe",
-                    BLUE,
-                    "环境变量",
-                    &environment,
-                    Button("管理环境", A::Environments),
-                ),
-                Setting(
-                    "cookie",
-                    method_color("POST"),
-                    "会话 Cookie",
-                    &cookies,
-                    if count == 0 {
-                        Empty
-                    } else {
-                        Button("清空会话", A::ClearJar)
-                    },
-                ),
-            ],
-        ),
-        (
-            "外观与布局",
-            &[
-                Setting("sun", BLUE, "主题", "可随系统外观自动切换", Theme(w.theme)),
-                Setting(
-                    "droplet",
-                    ACCENT,
-                    "液态玻璃",
-                    "为导航栏和工具栏添加半透明材质",
-                    Toggle("glass", w.glass, A::ToggleGlass),
-                ),
-                Setting(
-                    "bolt",
-                    method_color("POST"),
-                    "界面动效",
-                    "点击控件和切换页面时显示过渡动画",
-                    Toggle("motion", w.motion, A::ToggleMotion),
-                ),
-                Setting(
-                    "panel",
-                    MUTED,
-                    "工作台布局",
-                    "恢复侧栏宽度、响应区比例和默认玻璃效果",
-                    Button("恢复默认", A::ResetLayout),
-                ),
-            ],
-        ),
-        (
-            "项目数据",
-            &[
-                Setting(
-                    "download",
-                    GREEN,
-                    "导入项目",
-                    "将 OpenAPI、Postman 或 ApiKit 的 JSON 文件导入为新项目",
-                    Button("选择文件", A::Import),
-                ),
-                Setting(
-                    "upload",
-                    BLUE,
-                    "导出项目",
-                    "另存为 ApiKit JSON 文件，排除私密值、历史记录和测试报告",
-                    Button("导出项目", A::Export),
-                ),
-                Setting(
-                    "refresh",
-                    MUTED,
-                    "从本机重新载入",
-                    "读取最新项目数据，未保存的修改会丢失",
-                    Button("重新载入", A::Reload),
-                ),
-            ],
-        ),
-    ];
-
+    if page < 3 {
+        let name = folio_cpui::truncate_end(&p.name, 195., |s| ui.width(s, 13.));
+        let size = ui.width(&name, 13.) + 23.;
+        ui.icon(r(head.right() - size, head.y + 9., 16., 16.), "box", ACCENT);
+        ui.text(
+            r(head.right() - size + 22., head.y, size - 21., head.h),
+            &name,
+            13.,
+            MUTED,
+            false,
+        );
+    }
     let body = r(
         area.x,
         head.bottom() + 4.,
         area.w,
         area.bottom() - head.bottom() - 4.,
     );
-    let total = groups
+    let prior = ui.clip;
+    ui.clip = body.intersect(prior);
+    let content = r(left, body.y, width, body.h);
+    if page == 4 {
+        shortcuts(ui, content, &mut w.settings_y);
+    } else {
+        let env = p.environments.iter().find(|e| e.id == p.active_env);
+        let current = env.map_or("未选择", |e| e.name.as_str());
+        let count = w.jars.get(&w.jar_key()).map_or(0, |j| j.len());
+        let cookies = format!("当前环境有 {count} 条记录，按项目和环境隔离");
+        let requests = format!(
+            "{} 个目录   ·   {} 个接口",
+            p.folders.len(),
+            p.requests.len()
+        );
+        let scenarios = format!(
+            "{} 个场景   ·   {} 份运行报告",
+            p.scenarios.len(),
+            p.reports.len()
+        );
+        let history = format!(
+            "已保留 {} 条请求记录，最多保留最近 30 天内的 1,000 条",
+            p.history.len()
+        );
+        let reports = format!("已保留 {} 份运行报告，最多保留最近 100 份", p.reports.len());
+        let variables = format!("{} 个环境，私密变量仅在本次会话可用", p.environments.len());
+        use Control::{Button, Current, Empty, Theme, Toggle};
+        match page {
+            0 => groups(
+                ui,
+                content,
+                &mut w.settings_y,
+                &[
+                    (
+                        "项目信息",
+                        &[
+                            Setting(
+                                "box",
+                                ACCENT,
+                                "项目名称",
+                                &p.name,
+                                Button("重命名", A::RenameProject),
+                            ),
+                            Setting(
+                                "code",
+                                BLUE,
+                                "项目 ID",
+                                &p.id,
+                                Button("复制 ID", A::Copy(p.id.clone())),
+                            ),
+                            Setting(
+                                "globe",
+                                GREEN,
+                                "当前环境",
+                                current,
+                                Button("管理环境", A::Environments),
+                            ),
+                        ],
+                    ),
+                    (
+                        "项目概览",
+                        &[
+                            Setting(
+                                "folder",
+                                BLUE,
+                                "接口管理",
+                                &requests,
+                                Button("查看接口", A::Nav(0)),
+                            ),
+                            Setting(
+                                "automation",
+                                ACCENT,
+                                "自动化测试",
+                                &scenarios,
+                                Button("查看场景", A::Nav(1)),
+                            ),
+                            Setting(
+                                "history",
+                                MUTED,
+                                "请求历史",
+                                &history,
+                                Button("查看历史", A::Nav(2)),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            1 => {
+                let items = p
+                    .environments
+                    .iter()
+                    .map(|e| (e.name.clone(), A::PickEnv(e.id.clone())))
+                    .collect();
+                groups(
+                    ui,
+                    content,
+                    &mut w.settings_y,
+                    &[
+                        (
+                            "项目环境",
+                            &[
+                                Setting(
+                                    "globe",
+                                    BLUE,
+                                    "当前环境",
+                                    current,
+                                    if p.environments.len() > 1 {
+                                        Button("切换环境", A::Select(items))
+                                    } else if env.is_some() {
+                                        Current
+                                    } else {
+                                        Empty
+                                    },
+                                ),
+                                Setting(
+                                    "braces",
+                                    ACCENT,
+                                    "环境变量",
+                                    &variables,
+                                    Button("管理变量", A::Environments),
+                                ),
+                            ],
+                        ),
+                        (
+                            "本地会话",
+                            &[Setting(
+                                "cookie",
+                                method_color("POST"),
+                                "会话 Cookie",
+                                &cookies,
+                                if count == 0 {
+                                    Empty
+                                } else {
+                                    Button("清空会话", A::ClearJar)
+                                },
+                            )],
+                        ),
+                    ],
+                );
+            }
+            2 => groups(
+                ui,
+                content,
+                &mut w.settings_y,
+                &[
+                    (
+                        "导入与导出",
+                        &[
+                            Setting(
+                                "download",
+                                GREEN,
+                                "导入项目",
+                                "将 OpenAPI、Postman 或 ApiKit 的 JSON 文件导入为新项目",
+                                Button("选择文件", A::Import),
+                            ),
+                            Setting(
+                                "upload",
+                                BLUE,
+                                "导出项目",
+                                "另存为 ApiKit JSON 文件，排除私密值、历史记录和测试报告",
+                                Button("导出项目", A::Export),
+                            ),
+                            Setting(
+                                "refresh",
+                                MUTED,
+                                "从本机重新载入",
+                                "读取最新项目数据，未保存的修改会丢失",
+                                Button("重新载入", A::Reload),
+                            ),
+                        ],
+                    ),
+                    (
+                        "历史与报告",
+                        &[
+                            Setting(
+                                "history",
+                                BLUE,
+                                "请求历史",
+                                &history,
+                                if p.history.is_empty() {
+                                    Empty
+                                } else {
+                                    Button("清空历史", A::ClearHistory)
+                                },
+                            ),
+                            Setting(
+                                "file",
+                                ACCENT,
+                                "运行报告",
+                                &reports,
+                                if p.reports.is_empty() {
+                                    Empty
+                                } else {
+                                    Button("清空报告", A::ClearReports)
+                                },
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            _ => groups(
+                ui,
+                content,
+                &mut w.settings_y,
+                &[
+                    (
+                        "界面外观",
+                        &[
+                            Setting("sun", BLUE, "主题", "可随系统外观自动切换", Theme(w.theme)),
+                            Setting(
+                                "droplet",
+                                ACCENT,
+                                "液态玻璃",
+                                "为导航栏和工具栏添加半透明材质",
+                                Toggle("glass", w.glass, A::ToggleGlass),
+                            ),
+                            Setting(
+                                "bolt",
+                                method_color("POST"),
+                                "界面动效",
+                                "点击控件和切换页面时显示过渡动画",
+                                Toggle("motion", w.motion, A::ToggleMotion),
+                            ),
+                        ],
+                    ),
+                    (
+                        "布局",
+                        &[Setting(
+                            "panel",
+                            MUTED,
+                            "工作台布局",
+                            "恢复侧栏宽度、响应区比例和默认玻璃效果",
+                            Button("恢复默认", A::ResetLayout),
+                        )],
+                    ),
+                ],
+            ),
+        }
+    }
+    ui.clip = prior;
+    if w.settings_y > 0. {
+        ui.line(left, body.y, width);
+    }
+}
+
+fn groups(ui: &mut Ui<'_, '_>, body: Rect, offset: &mut f32, sections: &[(&str, &[Setting<'_>])]) {
+    let total = sections
         .iter()
         .map(|(_, rows)| GROUP_TITLE + SETTING_HEIGHT * rows.len() as f32)
         .sum::<f32>()
         + 16.;
-    w.settings_y = w.settings_y.clamp(0., (total - body.h).max(0.));
-    let previous = ui.clip;
-    ui.clip = body.intersect(previous);
-    let mut y = body.y - w.settings_y;
-    for (heading, rows) in groups {
-        ui.text(
-            r(left + 4., y + 2., width, GROUP_TITLE - 2.),
-            heading,
-            13.,
-            MUTED,
-            true,
-        );
-        y += GROUP_TITLE;
-        let group = r(left, y, width, SETTING_HEIGHT * rows.len() as f32);
-        ui.fill(group, MUTED.alpha(0.045), 14.);
-        ui.border(group, LINE.alpha(0.74), 14.);
+    *offset = offset.clamp(0., (total - body.h).max(0.));
+    let mut y = body.y - *offset;
+    for (heading, rows) in sections {
+        let group = group_panel(ui, body, heading, y, SETTING_HEIGHT * rows.len() as f32);
         for (index, row) in rows.iter().enumerate() {
-            let rect = r(left, y, width, SETTING_HEIGHT);
+            let rect = r(
+                body.x,
+                group.y + index as f32 * SETTING_HEIGHT,
+                body.w,
+                SETTING_HEIGHT,
+            );
             if rect.bottom() > body.y && rect.y < body.bottom() {
                 if index > 0 {
-                    ui.line(left + 56., y, width - 72.);
+                    ui.line(body.x + 56., rect.y, body.w - 72.);
                 }
                 setting_row(ui, rect, row);
             }
-            y += SETTING_HEIGHT;
         }
+        y = group.bottom();
     }
-    ui.clip = previous;
-    if w.settings_y > 0. {
-        ui.line(left, body.y, width);
+    ui.scrollbar(ui.clip.inset(3., 2.), total, *offset);
+}
+
+fn group_panel(ui: &mut Ui<'_, '_>, body: Rect, title: &str, y: f32, height: f32) -> Rect {
+    ui.text(
+        r(body.x + 3., y + 3., body.w - 6., GROUP_TITLE - 3.),
+        title,
+        13.,
+        MUTED,
+        true,
+    );
+    let group = r(body.x, y + GROUP_TITLE, body.w, height);
+    ui.fill(group, MUTED.alpha(0.045), 14.);
+    ui.border(group, LINE.alpha(0.74), 14.);
+    group
+}
+
+fn shortcuts(ui: &mut Ui<'_, '_>, body: Rect, offset: &mut f32) {
+    const ROW_H: f32 = 42.;
+    let key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    type ShortcutList = (&'static str, &'static [(&'static str, &'static str)]);
+    let sections: [ShortcutList; 3] = [
+        (
+            "工作台",
+            &[
+                ("新建快捷请求", "T"),
+                ("导入 cURL", "I"),
+                ("导入项目", "O"),
+                ("切换侧栏", "B"),
+                ("打开设置", ","),
+            ],
+        ),
+        (
+            "请求与测试",
+            &[
+                ("聚焦地址栏", "L"),
+                ("发送请求或运行场景", "Enter"),
+                ("查找响应内容", "F"),
+                ("保存接口或场景", "S"),
+                ("关闭请求标签", "W"),
+                ("关闭弹窗或停止运行", "Esc"),
+            ],
+        ),
+        (
+            "请求代码",
+            &[
+                ("查看已发送请求的代码，未发送时预览草稿", "Shift + G"),
+                ("复制当前代码（未编辑文本时）", "C"),
+                ("切换语言", "← / →"),
+            ],
+        ),
+    ];
+    let total = sections
+        .iter()
+        .map(|(_, items)| GROUP_TITLE + ROW_H * items.len() as f32)
+        .sum::<f32>()
+        + 16.;
+    *offset = offset.clamp(0., (total - body.h).max(0.));
+    let mut y = body.y - *offset;
+    for (title, items) in sections {
+        let group = group_panel(ui, body, title, y, ROW_H * items.len() as f32);
+        for (i, (label, shortcut)) in items.iter().enumerate() {
+            let top = group.y + i as f32 * ROW_H;
+            if top + ROW_H < body.y || top >= body.bottom() {
+                continue;
+            }
+            if i > 0 {
+                ui.line(body.x + 16., top, body.w - 32.);
+            }
+            ui.text(
+                r(body.x + 16., top, body.w - 185., ROW_H),
+                label,
+                13.4,
+                INK,
+                false,
+            );
+            let value = if matches!(*shortcut, "Esc" | "← / →") {
+                (*shortcut).to_owned()
+            } else {
+                format!("{key} + {shortcut}")
+            };
+            let span = ui.width(&value, 12.6) + 24.;
+            let badge = r(body.right() - span - 16., top + 8., span, 26.);
+            ui.fill(badge, WHITE, 7.);
+            ui.border(badge, LINE, 7.);
+            ui.center(badge, &value, 12.6, MUTED, true);
+        }
+        y = group.bottom();
     }
-    ui.scrollbar(body.inset(3., 2.), total, w.settings_y);
+    ui.scrollbar(ui.clip.inset(3., 2.), total, *offset);
 }
 
 fn setting_row(ui: &mut Ui<'_, '_>, row: Rect, setting: &Setting<'_>) {
     let Setting(icon, color, title, hint, action) = setting;
-    let mark = r(row.x + 14., row.y + 12., 31., 31.);
+    let mark = r(row.x + 14., row.y + 16.5, 31., 31.);
     ui.fill(mark, color.alpha(0.11), 9.);
     ui.icon(mark.inset(6., 6.), icon, *color);
     let width = match action {
@@ -438,13 +745,13 @@ fn setting_row(ui: &mut Ui<'_, '_>, row: Rect, setting: &Setting<'_>) {
         Control::Toggle(..) => 42.,
         _ => 94.,
     };
-    let b = r(row.right() - width - 16., row.y + 12., width, 31.);
+    let b = r(row.right() - width - 16., row.y + 16.5, width, 31.);
     let x = row.x + 56.;
     let available = b.x - x - 12.;
     let title = folio_cpui::truncate_end(title, available, |s| ui.width(s, 14.));
     let hint = folio_cpui::truncate_end(hint, available, |s| ui.width(s, 12.3));
-    ui.text(r(x, row.y + 6., available, 22.), &title, 14., INK, true);
-    ui.text(r(x, row.y + 28., available, 20.), &hint, 12.3, MUTED, false);
+    ui.text(r(x, row.y + 10., available, 22.), &title, 14., INK, true);
+    ui.text(r(x, row.y + 32., available, 20.), &hint, 12.3, MUTED, false);
     match action {
         Control::Theme(mode) => theme_selector(ui, b, *mode),
         Control::Toggle(key, on, act) => {
@@ -463,6 +770,7 @@ fn setting_row(ui: &mut Ui<'_, '_>, row: Rect, setting: &Setting<'_>) {
         }
         Control::Button(label, act) => ui.button(b, label, "", false, act.clone()),
         Control::Empty => ui.center(b, "暂无记录", 12.6, SOFT, false),
+        Control::Current => ui.center(b, "使用中", 12.6, GREEN, true),
     }
 }
 
@@ -502,7 +810,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_settings_scrolls_without_moving_the_header_or_mixing_theme_hits() {
+    fn compact_settings_preserve_navigation_and_page_specific_hits() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -517,6 +825,19 @@ mod tests {
         };
         paint(&mut work, &mut io);
         let header = io.hits.rect_of(&A::NewProject).unwrap();
+        let rename = io.hits.rect_of(&A::RenameProject).unwrap();
+        for i in 0..PAGES.len() {
+            let action = A::SettingsPage(i);
+            let cell = io.hits.rect_of(&action).unwrap();
+            assert!(cell.right() < rename.x);
+            assert_eq!(io.hits.at(cell.x + 5., cell.y + 5.), Some(&action));
+        }
+        assert!(io.hits.rect_of(&A::ToggleGlass).is_none());
+        work.settings_page = 1;
+        paint(&mut work, &mut io);
+        assert!(io.hits.rect_of(&A::Environments).is_some());
+        work.settings_page = 3;
+        paint(&mut work, &mut io);
         for mode in [Mode::System, Mode::Light, Mode::Dark] {
             let action = A::Theme(mode);
             let cell = io.hits.rect_of(&action).unwrap();
@@ -529,10 +850,13 @@ mod tests {
             io.hits.rect_of(&A::ToggleGlass).unwrap().bottom()
                 <= io.hits.rect_of(&A::ToggleMotion).unwrap().y
         );
+        work.settings_page = 4;
         work.settings_y = f32::MAX;
         paint(&mut work, &mut io);
         assert!(work.settings_y > 0. && work.settings_y < 660.);
         assert_eq!(io.hits.rect_of(&A::NewProject).unwrap().y, header.y);
+        work.settings_page = 2;
+        paint(&mut work, &mut io);
         assert!(
             io.hits.rect_of(&A::Import).unwrap().bottom() < io.hits.rect_of(&A::Export).unwrap().y
         );

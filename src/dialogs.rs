@@ -377,13 +377,6 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     let Some(modal) = w.modal else { return };
     let old = ui.clip;
     let (width, height, title, icon, confirm) = match modal {
-        Modal::Code => (
-            1060_f32.min(old.w - 48.),
-            700_f32.min(old.h - 48.),
-            "",
-            "",
-            "",
-        ),
         Modal::Env => (800., 500., "", "", ""),
         Modal::Save => (468., 330., "保存接口", "save", "保存"),
         Modal::NewFolder => (450., 252., "新建目录", "folder", "创建"),
@@ -402,11 +395,6 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
         Modal::ClearReports => (456., 240., "清空运行报告？", "trash", "清空报告"),
     };
     let area = frame(ui, width, height);
-    if modal == Modal::Code {
-        crate::snippets::draw(ui, area, &mut w.snippets, &w.banner);
-        ui.clip = old;
-        return;
-    }
     if modal == Modal::Env {
         environment::draw(ui, area, &mut w.env, &w.temp);
         if !w.banner.is_empty() {
@@ -499,7 +487,7 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
                 false,
             );
         }
-        Modal::Env | Modal::Code => unreachable!(),
+        Modal::Env => unreachable!(),
         _ => {
             let text = match modal {
                 Modal::Close(i) => format!(

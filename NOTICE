@@ -4,6 +4,9 @@ https://github.com/xjfyt/ApiKit
 ApiKit is distributed under the GNU General Public License, version 3 or
 (at your option) any later version (GPL-3.0-or-later). See LICENSE.
 
+The bundled language icons in assets/clients are adapted from Devicon
+v2.17.0 (MIT). See assets/clients/README.md and assets/clients/LICENSE.
+
 The following local crates are derived from Folio at revision
 6537c3761924a0daec9167e20fc933432b8efe9e (GPL-3.0-or-later):
   crates/folio-cpui

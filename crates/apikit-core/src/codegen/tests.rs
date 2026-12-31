@@ -37,7 +37,15 @@ fn renders_each_client_and_preserves_wire_values() {
     );
     for (i, client) in CLIENTS.iter().enumerate() {
         let snippet = generate(&req, &vars, i).unwrap();
-        assert!(snippet.code.contains(&wire.url), "{}", client.language);
+        if client.language == "HTTP" {
+            assert!(
+                snippet
+                    .code
+                    .contains("POST /v1/items/a%2Fb?tag=blue&tag=%E8%8A%82%20%E6%97%A5 HTTP/1.1")
+            );
+        } else {
+            assert!(snippet.code.contains(&wire.url), "{}", client.language);
+        }
         assert!(
             snippet.code.contains("application/json"),
             "{}",
@@ -173,4 +181,85 @@ fn curl_roundtrip_and_script_literals_are_well_formed() {
     }
     req.method = "GET".into();
     assert!(generate(&req, &vars(), 2).is_err());
+}
+
+#[test]
+fn http_text_has_a_host_request_target_and_exact_content_length() {
+    let req = Request {
+        url: "https://[::1]:8443/p?x=1&x=2#skip".into(),
+        method: "post".into(),
+        headers: vec![
+            Row::new("Host", "bad-host"),
+            Row::new("Content-Length", "99"),
+            Row::new("X-A", "one"),
+            Row::new("X-A", "two"),
+        ],
+        body_kind: "text".into(),
+        body: "中文".into(),
+        ..Request::new()
+    };
+    let result = generate(&req, &Vars::new(), 12).unwrap();
+    assert_eq!(
+        result.code,
+        concat!(
+            "POST /p?x=1&x=2 HTTP/1.1\r\nHost: [::1]:8443\r\n",
+            "X-A: one\r\nX-A: two\r\nContent-Type: text/plain; charset=utf-8\r\n",
+            "Content-Length: 6\r\n\r\n中文"
+        )
+    );
+    let mut req = req;
+    req.body_kind = "json".into();
+    req.body = r#"{"token":"hidden"}"#.into();
+    let result = generate(&req, &Vars::new(), 12).unwrap();
+    assert!(!result.code.contains("hidden"));
+    assert!(result.warnings.iter().any(|s| s.contains("Content-Length")));
+    req.method = "GET".into();
+    req.body_kind = "none".into();
+    assert!(
+        generate(&req, &Vars::new(), 12)
+            .unwrap()
+            .code
+            .ends_with("\r\n\r\n")
+    );
+}
+
+#[test]
+fn shell_arguments_and_httpie_special_items_are_never_treated_as_file_inputs() {
+    let mut req = request();
+    req.body_kind = "text".into();
+    req.body = "@text's $(literal) 中文".into();
+    let vars = vars();
+    let httpie = generate(&req, &vars, 14).unwrap();
+    let wget = generate(&req, &vars, 15).unwrap();
+    assert!(httpie.code.contains("--ignore-stdin"));
+    assert!(httpie.code.contains(r"--raw='@text'\''s $(literal) 中文'"));
+    assert!(wget.code.contains("--max-redirect=0"));
+    assert!(
+        wget.code
+            .contains(r"--body-data='@text'\''s $(literal) 中文'")
+    );
+    assert!(wget.code.ends_with("%E6%97%A5'"));
+    for v in ["@file", "  @file", "=term", r"\token"] {
+        req.headers = vec![Row::new("X-Data", v)];
+        assert!(generate(&req, &vars, 14).is_err());
+    }
+    req.headers.clear();
+    req.method = "--help".into();
+    assert!(generate(&req, &vars, 14).is_err());
+}
+
+#[test]
+fn python_http_client_preserves_duplicate_headers_and_utf8_bytes() {
+    let mut req = request();
+    let code = generate(&req, &vars(), 16).unwrap();
+    assert_eq!(code.code.matches("conn.putheader(\"X-Trace\"").count(), 2);
+    assert!(code.code.contains("HTTPSConnection"));
+    assert!(code.code.contains("conn.endheaders(body)"));
+    assert!(code.warnings.is_empty());
+    req.url = "http://example.test/".into();
+    req.method = "GET".into();
+    req.body_kind = "none".into();
+    let code = generate(&req, &vars(), 16).unwrap().code;
+    assert!(code.contains("HTTPConnection"));
+    assert!(code.contains("conn.endheaders()"));
 }

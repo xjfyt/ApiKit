@@ -1,7 +1,7 @@
 use super::Wire;
 use std::fmt::Write;
 
-fn bash(s: &str) -> String {
+pub(super) fn bash(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -32,7 +32,7 @@ pub(super) fn curl(w: &Wire) -> String {
 
 // JSON string literals are valid Python and JS. Escape HTML tag starts and
 // Unicode line separators too, so a pasted example remains a single literal.
-fn quote(s: &str) -> String {
+pub(super) fn quote(s: &str) -> String {
     serde_json::Value::String(s.to_owned())
         .to_string()
         .replace('<', "\\u003c")
@@ -40,7 +40,7 @@ fn quote(s: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-fn merged(w: &Wire) -> Vec<(&str, String)> {
+pub(super) fn merged(w: &Wire) -> Vec<(&str, String)> {
     let mut headers: Vec<(&str, String)> = Vec::new();
     for (k, v) in &w.headers {
         if let Some((_, value)) = headers

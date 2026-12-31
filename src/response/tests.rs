@@ -122,16 +122,24 @@ fn offscreen_visible_field_exposes_an_assertion_action() {
         ..Request::new()
     };
     let area = r(0., 0., 810., 320.);
-    renderer.draw(|f| {
-        let mut ui = Ui {
-            f,
-            mouse: (677., 117.),
-            clip: area,
-            io: &mut state,
-        };
-        draw(&mut ui, area, &mut viewer, None, &req, false);
-    });
-    let Some(A::AddRule(rule)) = state.hits.at(677., 117.) else {
+    let mut paint = |state: &mut Interact, mouse| {
+        renderer.invalidate();
+        state.hits.clear();
+        renderer.draw(|f| {
+            let mut ui = Ui {
+                f,
+                mouse,
+                clip: area,
+                io: state,
+            };
+            draw(&mut ui, area, &mut viewer, None, &req, false, None);
+        });
+    };
+    paint(&mut state, (-1., -1.));
+    let row = state.hits.rect_of(&A::Resp(Action::Hover(1))).unwrap();
+    let point = (row.right() - 110., row.y + row.h / 2.);
+    paint(&mut state, point);
+    let Some(A::AddRule(rule)) = state.hits.at(point.0, point.1) else {
         panic!("missing assertion hot spot")
     };
     assert_eq!(rule.path, "$.id");

@@ -69,7 +69,9 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     let width = w.sidebar.min(ww - 799.);
     let opening = u.io.motion.show(Part::Sidebar);
     let reveal = if w.hidden { 1. - opening } else { opening };
-    let side = if w.nav < 2 {
+    let side = if w.nav == 3 {
+        (ww * 0.20).clamp(220., 254.).round()
+    } else if w.nav < 2 {
         (width * reveal).round()
     } else {
         0.
@@ -106,7 +108,13 @@ pub fn paint(frame: &mut Frame<'_>, io: &mut Interact, w: &mut Work) {
     content.h -= entering;
     w.content = content;
     rail(&mut u, w, nav);
-    if let Some(tr) = parts.rect_of(&"tree").filter(|_| need_tree) {
+    if w.nav == 3 {
+        w.tree_area = Rect::default();
+        let card = r(nav.right(), nav.y, side - 10., nav.h);
+        u.glass(card, 20.);
+        let clip = card.inset(1., 1.);
+        u.layer(clip, 1., |ui| sidepages::settings_sidebar(ui, clip, w));
+    } else if let Some(tr) = parts.rect_of(&"tree").filter(|_| need_tree) {
         let card = r(tr.right() - width, tr.y, width - 10., tr.h);
         if reveal < 1. {
             u.layer(tr, reveal, |draw| sidebar(draw, w, card));
@@ -908,7 +916,20 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             u.line(x, py + 37., b.w);
         }
         let top = if t.page < 8 { py + 38. } else { py };
-        let max = (b.bottom() - top - 92.).max(64.);
+        // The language switcher and at least three lines of code must fit
+        // even if the normal response pane has been dragged nearly shut.
+        let min_response = if t.draft.is_some() {
+            230.
+        } else if t.view.page == response::Page::Actual && t.sent.is_some() {
+            if t.view.search || t.view.details {
+                342.
+            } else {
+                264.
+            }
+        } else {
+            92.
+        };
+        let max = (b.bottom() - top - min_response).max(64.);
         let height = if t.page >= 8 {
             max.min(340.)
         } else {
@@ -941,7 +962,14 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     }
     w.resp_area = r(x, split, b.w, b.bottom() - split);
     let a = w.resp_area;
+    w.refresh_preview();
     let t = w.t();
+    if t.running.is_none()
+        && let Some(draft) = t.draft.as_deref_mut()
+    {
+        crate::snippets::draft(u, a, draft, t.sent.is_some());
+        return;
+    }
     response::draw(
         u,
         a,
@@ -949,6 +977,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         t.response.as_ref(),
         &t.request,
         t.running.is_some(),
+        t.sent.as_deref_mut(),
     );
 }
 fn footer(u: &mut Ui, w: &Work, b: Rect) {

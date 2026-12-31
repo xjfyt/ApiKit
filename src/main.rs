@@ -1,5 +1,6 @@
 //! ApiKit native workbench. The GUI and stdio server are separate invocation modes.
 mod automation;
+mod client_icons;
 mod demo;
 mod dialogs;
 mod editor;
@@ -158,10 +159,15 @@ impl App {
             | A::Req(request::Action::BodyKind(_) | request::Action::AuthKind(_)) => {
                 self.io.motion.start(Part::Request)
             }
-            A::Resp(response::Action::Tab(_)) | A::Expand => self.io.motion.start(Part::Response),
-            A::Auto(automation::Action::Page(_)) | A::Report(_) | A::Scene(_) => {
-                self.io.motion.start(Part::Page)
-            }
+            A::Resp(response::Action::Tab(_) | response::Action::Details)
+            | A::CodeDraft
+            | A::CloseDraft
+            | A::CodeSent
+            | A::Expand => self.io.motion.start(Part::Response),
+            A::SettingsPage(_)
+            | A::Auto(automation::Action::Page(_))
+            | A::Report(_)
+            | A::Scene(_) => self.io.motion.start(Part::Page),
             A::Snippet(snippets::Action::Select(_)) => self.io.motion.start(Part::Code),
             _ => {}
         }
@@ -271,6 +277,11 @@ impl App {
                 self.act(A::Run)
             } else if self.work.nav == 0 && self.work.tab().running.is_some() {
                 self.act(A::Send)
+            } else if self.work.nav == 0
+                && self.work.tab().draft.is_some()
+                && self.io.focus.is_none()
+            {
+                self.act(A::CloseDraft)
             } else if self.work.expanded {
                 self.act(A::Expand)
             } else {
@@ -304,13 +315,20 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
-        if self.work.modal == Some(Modal::Code) {
+        if !modal
+            && self.io.focus.is_none()
+            && self.work.nav == 0
+            && self.work.popup.is_none()
+            && let Some(state) = self.work.t().active_code()
+        {
             if cmd && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("c")) && !repeat {
                 self.act(A::Snippet(snippets::Action::Copy));
-            } else if let Some(a) = self.work.snippets.key(named) {
-                self.act(A::Snippet(a));
+                return;
             }
-            return;
+            if !cmd && let Some(a) = state.inline_key(named) {
+                self.act(A::Snippet(a));
+                return;
+            }
         }
         if named == Some(NamedKey::Enter) && !repeat {
             if modal && (cmd || self.io.focus.as_ref().is_some_and(|v| !v.multi)) {
@@ -381,6 +399,7 @@ impl App {
                     self.io.pending = Some((F::Url, None))
                 }
                 "f" if self.work.nav == 0 => {
+                    self.work.t().draft = None;
                     self.work.t().view.search = true;
                     self.io.pending = Some((F::Find, None))
                 }
@@ -505,7 +524,6 @@ impl App {
         }
         match w.modal {
             Some(Modal::Env) => w.env.offset += dy,
-            Some(Modal::Code) => w.snippets.wheel(x, y, dx, dy),
             Some(_) => w.dialog_y += dy,
             None if w.tree_area.contains(x, y) => w.tree_y += dy,
             None if w.tab_area.contains(x, y) => {
@@ -513,7 +531,13 @@ impl App {
             }
             None if w.req_area.contains(x, y) => w.t().scroll += dy,
             None if w.resp_area.contains(x, y) => {
-                let v = &mut w.t().view;
+                let t = w.t();
+                if let Some(code) = t.active_code()
+                    && code.inline_wheel(x, y, dx, dy)
+                {
+                    return;
+                }
+                let v = &mut t.view;
                 v.offset += dy;
                 v.horizontal += dx
             }
