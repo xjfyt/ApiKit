@@ -336,15 +336,17 @@ fn import_panel(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     );
     let Some(p) = w.import.as_ref() else { return };
     let stats = [
-        ("接口", p.requests.len()),
+        ("接口", p.requests.iter().filter(|r| !r.quick).count()),
+        ("快捷请求", p.requests.iter().filter(|r| r.quick).count()),
+        ("文档", p.documents.len()),
         ("数据模型", p.models.len()),
-        ("环境", p.environments.len()),
         ("测试场景", p.scenarios.len()),
+        ("数据集", p.datasets.len()),
     ];
     let block = r(area.x, area.y + 84., area.w, 79.);
     ui.fill(block, PALE.alpha(0.72), 14.);
     for (i, (label, n)) in stats.into_iter().enumerate() {
-        let width = block.w / 4.;
+        let width = block.w / stats.len() as f32;
         let x = block.x + width * i as f32;
         if i > 0 {
             ui.fill(r(x, block.y + 18., 1., 43.), ACCENT.alpha(0.11), 0.);
@@ -377,13 +379,25 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     let Some(modal) = w.modal else { return };
     let old = ui.clip;
     let (width, height, title, icon, confirm) = match modal {
+        Modal::Create => return crate::library::create_menu(ui, w),
+        Modal::Resource => return crate::resources::draw(ui, w),
         Modal::Palette => return crate::palette::draw(ui, w),
         Modal::ReleaseResponses => (480., 252., "释放后台响应？", "trash", "释放响应"),
         Modal::Env => (800., 500., "", "", ""),
-        Modal::Save => (468., 330., "保存接口", "save", "保存"),
+        Modal::Save => (
+            468.,
+            330.,
+            if w.tab().request.quick {
+                "保存快捷请求"
+            } else {
+                "保存接口"
+            },
+            "save",
+            "保存",
+        ),
         Modal::NewFolder => (450., 252., "新建目录", "folder", "创建"),
         Modal::Project => (450., 252., "新建项目", "box", "创建"),
-        Modal::Rename => (450., 252., "重命名项目", "edit", "保存"),
+        Modal::Rename => (492., 350., "编辑项目信息", "edit", "保存"),
         Modal::Scene => (450., 252., "新建场景用例", "automation", "创建"),
         Modal::Curl => (692., 552., "导入 cURL", "terminal", "创建快捷请求"),
         Modal::Bulk(_) => (630., 472., "批量编辑", "list", "应用"),
@@ -435,6 +449,17 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
             };
             label(ui, inner, y, key);
             input(ui, r(x, y + 26., b, 37.), F::Dialog, &w.entry, hint, false);
+            if modal == Modal::Rename {
+                label(ui, inner, y + 78., "项目简介");
+                input(
+                    ui,
+                    r(x, y + 104., b, 62.),
+                    F::Extra,
+                    &w.extra,
+                    "填写项目用途或团队约定",
+                    true,
+                );
+            }
             if modal == Modal::Save {
                 label(ui, inner, y + 78., "所属目录");
                 input(
@@ -442,7 +467,11 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
                     r(x, y + 104., b, 37.),
                     F::Extra,
                     &w.extra,
-                    "可用 / 分层，留空保存到根目录",
+                    if w.tab().request.quick {
+                        "留空保存为快捷请求，填写后转为接口"
+                    } else {
+                        "可用 / 分层，留空保存到根目录"
+                    },
                     false,
                 );
             }

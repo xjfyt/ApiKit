@@ -83,6 +83,27 @@ fn request(
     req
 }
 
+const SHOP_GUIDE: &str = r"# 商店接入指南
+
+选择 **本地测试** 环境即可使用，全程无需联网。
+
+## 读取商品
+
+1. 打开「接口管理」里的「商品目录 → 商品详情」。
+2. 发送请求，核对状态码和价格断言。
+3. 将查询参数 `lang` 改成 `en`，再次发送即可看到英文商品名。
+
+## 验证报价
+
+在「自动化测试」中打开「报价校验」。场景会按 SKU 查询商品，提取编号，再用单价与数量核对报价。价格以分为单位。
+
+| SKU | 件数 | 应付金额 |
+| --- | --- | --- |
+| A17 | 2 | 3980 |
+| B12 | 3 | 7770 |
+
+切换到「测试数据」可绑定「商品报价样本」，一次运行两组数据。";
+
 /// Initial data only. On subsequent launches, update the existing baseUrl in
 /// the bundled environment rather than rebuilding the user's project.
 pub fn project(base: &str) -> Project {
@@ -95,6 +116,7 @@ pub fn project(base: &str) -> Project {
         "",
     );
     detail.example = format!("{:#}", item(42, false).unwrap());
+    detail.schema = json!({"$ref":"#/components/schemas/商品"}).to_string();
     detail.rules = vec![
         rule("status", "", "eq", "200"),
         rule("json", "$.priceCents", "gt", "0"),
@@ -185,7 +207,7 @@ pub fn project(base: &str) -> Project {
             ("qty".into(), "2".into()),
             ("expectedTotal".into(), "3980".into()),
         ])],
-        stop_on_fail: false,
+        ..Default::default()
     };
     let env = Environment {
         id: DEMO_ENV_ID.into(),
@@ -202,6 +224,40 @@ pub fn project(base: &str) -> Project {
     let mut project = Project {
         id: DEMO_ID.into(),
         name: "示例商店".into(),
+        description: "用本机商品、订单与报价接口练习调试和数据驱动测试".into(),
+        documents: vec![apikit_core::ProjectDoc {
+            id: "demo-guide".into(),
+            name: "商店接入指南".into(),
+            body: SHOP_GUIDE.into(),
+            ..Default::default()
+        }],
+        models: [(
+            "商品".into(),
+            json!({
+                "type":"object","required":["id","sku","priceCents"],
+                "properties":{
+                    "id":{"type":"integer","description":"商品编号"},
+                    "sku":{"type":"string","description":"库存编码"},
+                    "name":{"type":"string","description":"本地化商品名称"},
+                    "priceCents":{"type":"integer","description":"单价，单位为分"},
+                    "currency":{"type":"string"},
+                    "available":{"type":"boolean"}
+                }
+            }),
+        )]
+        .into(),
+        datasets: vec![apikit_core::Dataset {
+            id: "demo-prices".into(),
+            name: "商品报价样本".into(),
+            rows: vec![
+                scenario.data[0].clone(),
+                Vars::from([
+                    ("sku".into(), "B12".into()),
+                    ("qty".into(), "3".into()),
+                    ("expectedTotal".into(), "7770".into()),
+                ]),
+            ],
+        }],
         folders: vec![CATALOG.into(), ORDERS.into(), PRICING.into()],
         requests: vec![detail, list, inventory, create, order, delete, price, quote],
         active_env: env.id.clone(),

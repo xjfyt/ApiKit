@@ -257,57 +257,72 @@ fn history_row(ui: &mut Ui<'_, '_>, b: Rect, idx: usize, h: &History) {
 
 const SETTING_HEIGHT: f32 = 64.;
 const GROUP_TITLE: f32 = 40.;
-pub(crate) const PAGES: [(&str, &str); 6] = [
+pub(crate) fn app_settings(page: usize) -> bool {
+    matches!(page, 3..=5)
+}
+
+pub(crate) const PAGES: [(&str, &str); 7] = [
     ("基本设置", "sliders"),
     ("环境与会话", "globe"),
     ("项目数据", "database"),
     ("外观与布局", "sun"),
     ("快捷键", "terminal"),
     ("代理与证书", "lock"),
+    ("云端同步", "refresh"),
 ];
 
 /// The outer frame and glass material are shared with the request sidebar.
 pub fn settings_sidebar(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     let old = ui.clip;
     ui.clip = old.intersect(area);
+    let index = w.settings_page.min(PAGES.len() - 1);
+    let global = app_settings(index);
+    let pages: &[usize] = if global { &[3, 4, 5] } else { &[0, 1, 2, 6] };
+    let x = area.x + 18.;
     ui.text(
-        r(area.x + 16., area.y + 8., area.w - 32., 37.),
-        "设置",
-        16.2,
+        r(x, area.y + 10., area.w - 36., 32.),
+        if global {
+            "全局设置"
+        } else {
+            "项目设置"
+        },
+        17.,
         INK,
         true,
     );
-    let slot = |i: usize| {
+    ui.text(
+        r(x, area.y + 43., area.w - 36., 22.),
+        if global {
+            "本机所有项目"
+        } else {
+            &w.p().name
+        },
+        12.5,
+        MUTED,
+        false,
+    );
+    ui.line(x, area.y + 77., area.w - 36.);
+    let slot = |row: usize| {
         r(
-            area.x + 9.,
-            area.y + 80. + i as f32 * 42. + if i >= 3 { 46. } else { 0. },
-            area.w - 18.,
-            38.,
+            area.x + 10.,
+            area.y + 91. + row as f32 * 45.,
+            area.w - 20.,
+            39.,
         )
     };
-    let index = w.settings_page.min(PAGES.len() - 1);
-    let selected = ui.slide("settings-nav", slot(index));
+    let selected = ui.slide(
+        "settings-nav",
+        slot(pages.iter().position(|&p| p == index).unwrap_or(0)),
+    );
     ui.gradient(selected, 12., Color::hex(0xded8ff), PALE, 112.);
     ui.border(selected, WHITE.alpha(0.65), 12.);
-    for (i, (title, icon)) in PAGES.iter().enumerate() {
-        let cell = slot(i);
-        if i == 0 || i == 3 {
-            ui.text(
-                r(area.x + 19., cell.y - 32., area.w - 35., 26.),
-                if i == 0 {
-                    "项目设置"
-                } else {
-                    "应用设置"
-                },
-                12.2,
-                MUTED,
-                true,
-            );
-        }
+    for (row, &i) in pages.iter().enumerate() {
+        let (title, icon) = PAGES[i];
+        let cell = slot(row);
         let on = i == index;
         let heat = ui.io.motion.heat(cell, ui.hover(cell));
         if !on && heat > 0. {
-            ui.fill(cell, ACCENT.alpha(0.065 * heat), 12.);
+            ui.fill(cell, ACCENT.alpha(0.065 * heat), 12.)
         }
         ui.icon(
             r(cell.x + 12., cell.y + 10., 18., 18.),
@@ -321,16 +336,18 @@ pub fn settings_sidebar(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
             if on { ACCENT } else { INK },
             on,
         );
+        if i == 6 && w.cloud.connected() {
+            ui.fill(r(cell.right() - 20., cell.y + 16., 7., 7.), GREEN, 4.)
+        }
         ui.hit(cell, A::SettingsPage(i));
     }
     ui.line(area.x + 14., area.bottom() - 57., area.w - 28.);
-    ui.button(
-        r(area.x + 12., area.bottom() - 46., area.w - 24., 34.),
-        "新建项目",
-        "plus",
-        false,
-        A::NewProject,
-    );
+    let button = r(area.x + 12., area.bottom() - 46., area.w - 24., 34.);
+    if global {
+        ui.button(button, "查看所有项目", "home", false, A::Nav(5));
+    } else {
+        ui.button(button, "新建项目", "plus", false, A::NewProject);
+    }
     ui.clip = old;
 }
 
@@ -351,7 +368,7 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     let page = w.settings_page.min(PAGES.len() - 1);
     ui.text(head, PAGES[page].0, 21., INK, true);
     let p = &w.projects[w.project];
-    if page < 3 {
+    if !app_settings(page) {
         let name = folio_cpui::truncate_end(&p.name, 195., |s| ui.width(s, 13.));
         let size = ui.width(&name, 13.) + 23.;
         ui.icon(r(head.right() - size, head.y + 9., 16., 16.), "box", ACCENT);
@@ -372,7 +389,9 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     let prior = ui.clip;
     ui.clip = body.intersect(prior);
     let content = r(left, body.y, width, body.h);
-    if page == 4 {
+    if page == 6 {
+        crate::cloud::draw(ui, content, w);
+    } else if page == 4 {
         shortcuts(ui, content, &mut w.settings_y);
     } else if page == 5 {
         crate::network::draw(ui, content, w);
@@ -382,9 +401,10 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
         let count = w.jars.get(&w.jar_key()).map_or(0, |j| j.len());
         let cookies = format!("当前环境有 {count} 条记录，按项目和环境隔离");
         let requests = format!(
-            "{} 个目录   ·   {} 个接口",
-            p.folders.len(),
-            p.requests.len()
+            "{} 个模块   ·   {} 个接口   ·   {} 个快捷请求",
+            p.modules.len() + 1,
+            p.requests.iter().filter(|q| !q.quick).count(),
+            p.requests.iter().filter(|q| q.quick).count()
         );
         let scenarios = format!(
             "{} 个场景   ·   {} 份运行报告",
@@ -415,7 +435,18 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
                                 ACCENT,
                                 "项目名称",
                                 &p.name,
-                                Button("重命名", A::RenameProject),
+                                Button("编辑", A::RenameProject),
+                            ),
+                            Setting(
+                                "file",
+                                BLUE,
+                                "项目简介",
+                                p.description
+                                    .lines()
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("还没有填写项目简介"),
+                                Button("编辑简介", A::RenameProject),
                             ),
                             Setting(
                                 "code",
@@ -442,6 +473,17 @@ fn settings(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
                                 "接口管理",
                                 &requests,
                                 Button("查看接口", A::Nav(0)),
+                            ),
+                            Setting(
+                                "book",
+                                GREEN,
+                                "项目文档",
+                                &format!(
+                                    "{} 篇 Markdown   ·   {} 个数据模型",
+                                    p.documents.len(),
+                                    p.models.len()
+                                ),
+                                Button("查看文档", A::Nav(4)),
                             ),
                             Setting(
                                 "automation",
@@ -838,9 +880,9 @@ mod tests {
             assert!(renderer.draw(|f| crate::view::paint(f, io, w)));
         };
         paint(&mut work, &mut io);
-        let header = io.hits.rect_of(&A::NewProject).unwrap();
+        assert!(io.hits.rect_of(&A::NewProject).is_some());
         let rename = io.hits.rect_of(&A::RenameProject).unwrap();
-        for i in 0..PAGES.len() {
+        for i in [0, 1, 2, 6] {
             let action = A::SettingsPage(i);
             let cell = io.hits.rect_of(&action).unwrap();
             assert!(cell.right() < rename.x);
@@ -868,7 +910,8 @@ mod tests {
         work.settings_y = f32::MAX;
         paint(&mut work, &mut io);
         assert!(work.settings_y > 0. && work.settings_y < 660.);
-        assert_eq!(io.hits.rect_of(&A::NewProject).unwrap().y, header.y);
+        assert!(io.hits.rect_of(&A::NewProject).is_none());
+        assert!(io.hits.rect_of(&A::SettingsPage(6)).is_none());
         work.settings_page = 2;
         paint(&mut work, &mut io);
         assert!(
