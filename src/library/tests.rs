@@ -136,3 +136,192 @@ fn implicit_directories_reject_duplicates_bad_input_and_recursive_drops() {
         )))
     );
 }
+
+fn point(w: &Work, kind: Kind) -> (f32, f32) {
+    let y = w
+        .library
+        .tree
+        .rows
+        .iter()
+        .find(|row| row.kind == kind)
+        .unwrap()
+        .y;
+    (
+        w.library.view.x + 65.,
+        w.library.view.y + y - w.tree_y + 12.,
+    )
+}
+
+#[test]
+fn multiselect_follows_visual_order_with_shift_and_can_clear_a_subtree() {
+    let (_rt, mut w) = fixture();
+    let (x, y) = point(&w, Kind::Request(0));
+    press(&mut w, &A::Open(0), x, y, ModifiersState::CONTROL);
+    assert!(!moved(&mut w, x + 1., y + 1.));
+    assert_eq!(release(&mut w, x, y), Some(act(Action::Pick(0, false))));
+    picked(&mut w, 0, false).unwrap();
+    picked(&mut w, 1, true).unwrap();
+    assert_eq!(
+        w.library.checked,
+        HashSet::from(["a".into(), "b".into(), "c".into()])
+    );
+    let i = w.library.tree.folders.get_index_of("库存/现货").unwrap();
+    assert_eq!(w.library.selected(&w.library.tree.folders[i].range), 2);
+    group(&mut w, Some(i)).unwrap();
+    assert_eq!(w.library.checked, HashSet::from(["b".into()]));
+    group(&mut w, None).unwrap();
+    assert_eq!(w.library.checked.len(), 5);
+    assert!(escape(&mut w));
+    assert!(!w.library.batch);
+    assert!(w.library.checked.is_empty());
+}
+
+#[test]
+fn drag_dispatches_one_move_or_alt_copy_and_never_drops_on_unrelated_controls() {
+    let (_rt, mut w) = fixture();
+    let (x, y) = point(&w, Kind::Request(0));
+    let (dx, dy) = point(&w, Kind::Request(1));
+    let req = Source::One("a".into());
+    assert_eq!(context(&w, x, y), Some(act(Action::Menu(req.clone()))));
+    press(&mut w, &A::Open(0), x, y, ModifiersState::empty());
+    assert!(moved(&mut w, dx, dy));
+    assert_eq!(
+        release(&mut w, dx, dy),
+        Some(act(Action::Transfer(req, "订单".into(), false)))
+    );
+    picked(&mut w, 0, false).unwrap();
+    press(
+        &mut w,
+        &act(Action::Pick(0, false)),
+        x,
+        y,
+        ModifiersState::ALT,
+    );
+    assert!(moved(&mut w, x, y + 10.));
+    let root = w.library.root_target();
+    assert_eq!(
+        release(&mut w, root.x + 3., root.y + 4.),
+        Some(act(Action::Transfer(Source::Checked, String::new(), true)))
+    );
+    let row = Kind::Folder(w.library.tree.folders.get_index_of("库存").unwrap());
+    let (x, y) = point(&w, row);
+    let hit = A::Folder("库存".into());
+    press(&mut w, &hit, x, y, ModifiersState::empty());
+    assert!(moved(&mut w, dx, dy));
+    assert_eq!(
+        release(&mut w, dx, dy),
+        Some(act(Action::Transfer(
+            Source::Folder("库存".into()),
+            "订单".into(),
+            false
+        )))
+    );
+    press(&mut w, &hit, x, y, ModifiersState::empty());
+    assert!(moved(&mut w, 500., dy));
+    assert_eq!(release(&mut w, 500., dy), Some(A::Idle));
+    press(&mut w, &hit, x, y, ModifiersState::empty());
+    assert!(moved(&mut w, dx, dy));
+    assert!(escape(&mut w));
+    assert!(!w.library.dragging());
+    assert!(w.library.batch);
+    w.projects[w.project].id = "other".into();
+    ensure(&mut w);
+    assert!(!w.library.batch);
+    assert!(w.library.checked.is_empty());
+}
+
+fn render(w: &mut Work, width: f32, height: f32, dark: bool, name: &str) -> Interact {
+    let _scope = crate::theme::enter(if dark { 1. } else { 0. });
+    let mut g = folio_render::Renderer::offscreen(width, height, 1., WHITE, None, None).unwrap();
+    let mut io = Interact::default();
+    assert!(g.draw(|f| {
+        let clip = f.bounds();
+        w.tree_area = clip;
+        let mut ui = Ui {
+            f,
+            io: &mut io,
+            clip,
+            mouse: (-1., -1.),
+        };
+        ui.fill(clip, Color::hex(0xf3f5fb), 0.);
+        draw(&mut ui, w, clip);
+    }));
+    if let Some(folder) = std::env::var_os("APIKIT_SNAPSHOTS") {
+        let i = g.image().unwrap();
+        let mut rgba = Vec::new();
+        i.write_rgba(&mut rgba);
+        let path = std::path::Path::new(&folder).join(format!("library-{name}.png"));
+        let mut encoder =
+            png::Encoder::new(std::fs::File::create(path).unwrap(), i.width, i.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgba)
+            .unwrap();
+    }
+    io
+}
+
+#[test]
+fn tree_renders_visible_rows_at_small_widths_preserves_filters_and_reveals_ancestors() {
+    let (_rt, mut w) = fixture();
+    w.folded.extend(["库存".into(), "库存/现货".into()]);
+    w.reveal_tab = true;
+    let io = render(&mut w, 159., 520., false, "narrow");
+    assert!(io.hits.rect_of(&A::Open(0)).is_some());
+    assert!(w.folded.is_empty());
+    w.reveal_tab = false;
+    picked(&mut w, 0, false).unwrap();
+    let io = render(&mut w, 234., 520., true, "batch");
+    assert!(io.hits.rect_of(&act(Action::Pick(0, false))).is_some());
+    assert!(
+        io.hits
+            .rect_of(&act(Action::Targets(Source::Checked, true)))
+            .is_some()
+    );
+    w.filter = "订单".into();
+    let io = render(&mut w, 320., 520., false, "filtered");
+    assert!(io.hits.rect_of(&act(Action::Pick(0, false))).is_none());
+    assert!(io.hits.rect_of(&act(Action::Pick(1, false))).is_some());
+    group(&mut w, None).unwrap();
+    assert_eq!(
+        w.library.checked,
+        HashSet::from(["a".into(), "b".into(), "e".into()])
+    );
+    assert_eq!(w.library.counts.last(), Some(&2));
+    group(&mut w, None).unwrap();
+    assert_eq!(w.library.checked, HashSet::from(["a".into()]));
+    w.folded.insert("归档".into());
+    reveal_folder(&mut w, "归档/2025");
+    assert!(w.filter.is_empty());
+    let io = render(&mut w, 234., 185., false, "reveal");
+    assert!(io.hits.rect_of(&A::Folder("归档/2025".into())).is_some());
+    assert!(w.tree_y > 0.);
+}
+
+#[test]
+fn hovering_a_folded_target_expands_after_a_delay_during_drag() {
+    let (_rt, mut w) = fixture();
+    w.folded.insert("库存".into());
+    w.library.tree.update(&w.projects[w.project], "", &w.folded);
+    let (x, y) = point(&w, Kind::Request(1));
+    let (dx, dy) = point(&w, Kind::Folder(0));
+    press(&mut w, &A::Open(1), x, y, ModifiersState::empty());
+    assert!(moved(&mut w, dx, dy));
+    let now = std::time::Instant::now();
+    let deadline = paint::expand_target(&mut w, dx, dy, now).unwrap();
+    assert!(deadline > now);
+    assert!(w.folded.contains("库存"));
+    assert_eq!(paint::expand_target(&mut w, dx, dy, deadline), None);
+    assert!(!w.folded.contains("库存"));
+    assert_eq!(
+        release(&mut w, dx, dy),
+        Some(act(Action::Transfer(
+            Source::One("b".into()),
+            "库存".into(),
+            false
+        )))
+    );
+}
