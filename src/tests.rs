@@ -174,12 +174,26 @@ fn late_response_does_not_replace_current_tab() {
         a.work.p().id.clone(),
         t.uid.clone(),
         "old".into(),
-        Box::new((t.request.clone(), Vars::new())),
+        Box::new((t.request.clone(), Vars::new(), Default::default())),
         Default::default(),
     );
     a.work.event(ev).unwrap();
     assert!(a.work.tab().response.is_none());
     assert!(a.work.p().history.is_empty());
+}
+
+#[test]
+fn draft_code_preserves_public_order_fields_when_the_request_model_is_linked() {
+    let (_rt, mut app) = fixture();
+    app.act(A::Open(3));
+    let t = app.work.t();
+    t.request.body = r#"{"itemId":42,"qty":2,"memo":"internal-only"}"#.into();
+    app.work.projects[0].models.get_mut("下单参数").unwrap()["properties"]["memo"] =
+        serde_json::json!({"type":"string", "writeOnly":true});
+    app.act(A::CodeDraft);
+    let text = app.work.tab().draft.as_ref().unwrap().preview_text();
+    assert!(text.contains("itemId") && text.contains("qty"), "{text}");
+    assert!(!text.contains("internal-only"));
 }
 
 #[test]

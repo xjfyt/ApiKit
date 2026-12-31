@@ -46,9 +46,14 @@ impl State {
     pub(crate) fn preview_text(&self) -> &str {
         &self.code
     }
+    #[cfg(test)]
     pub fn snapshot(request: &Request, vars: Vars) -> Self {
+        Self::from_public(codegen::public_request(request), vars)
+    }
+
+    pub fn from_public(request: Request, vars: Vars) -> Self {
         Self {
-            request: codegen::public_request(request),
+            request,
             vars,
             reveal: true,
             ..Self::default()

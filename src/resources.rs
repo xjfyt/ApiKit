@@ -39,7 +39,12 @@ pub enum Action {
     NewDoc,
     NewModel,
     SchemaMenu,
+    RequestSchemaMenu,
     Attach(String),
+    AttachRequest(String),
+    ShowDocs(bool),
+    CheckBody,
+    CheckExample,
     EditModule(String),
     EditDoc(String),
     EditModel(String),
@@ -241,14 +246,19 @@ pub fn change(w: &mut Work, field: &Field, s: String) {
 }
 
 pub fn schema_menu(w: &mut Work, anchor: Rect) -> Result<(), String> {
+    model_menu(w, anchor, Action::Attach)
+}
+
+pub fn request_schema_menu(w: &mut Work, anchor: Rect) -> Result<(), String> {
+    model_menu(w, anchor, Action::AttachRequest)
+}
+
+fn model_menu(w: &mut Work, anchor: Rect, attach: fn(String) -> Action) -> Result<(), String> {
     let mut items = vec![("新建数据模型…".to_owned(), act(Action::NewModel))];
     let p = w.p();
     for name in p.models.keys() {
         let module = module_name(p, p.model_modules.get(name).map_or("", String::as_str));
-        items.push((
-            format!("{name}   ·   {module}"),
-            act(Action::Attach(name.clone())),
-        ));
+        items.push((format!("{name}   ·   {module}"), act(attach(name.clone()))));
     }
     w.command(A::Select(items), anchor)
 }
@@ -258,14 +268,48 @@ fn reference(name: &str) -> String {
     format!("#/components/schemas/{key}")
 }
 
+fn attach(w: &mut Work, name: String, field: crate::request::Field) -> Result<(), String> {
+    if w.nav != 0 || w.tab().page != 8 || !w.p().models.contains_key(&name) {
+        return Err("目标接口或模型已变化，请重新选择".into());
+    }
+    let schema = serde_json::json!({"$ref":reference(&name)});
+    w.change(&F::Req(field), schema.to_string());
+    Ok(())
+}
+
+fn check_sample(w: &mut Work, body: bool) -> Result<(), String> {
+    let req = &w.tab().request;
+    let (label, schema, sample) = if body {
+        if req.body_kind != "json" || req.body.trim().is_empty() {
+            return Err("请在调试页的 Body 中填写 JSON 请求正文".into());
+        }
+        ("请求正文", &req.request_schema, &req.body)
+    } else {
+        if req.example.trim().is_empty() {
+            return Err("请先填写 JSON 响应示例".into());
+        }
+        ("响应示例", &req.schema, &req.example)
+    };
+    apikit_core::contract::validate(schema, sample, &w.p().models)
+        .map_err(|reason| format!("{label} · {reason}"))?;
+    w.notice(format!("{label}符合结构"));
+    Ok(())
+}
+
 pub fn apply(w: &mut Work, a: Action) -> Result<(), String> {
     match a {
-        Action::Attach(name) => {
-            if w.nav != 0 || w.tab().page != 8 || !w.p().models.contains_key(&name) {
-                return Err("目标接口或模型已变化，请重新选择".into());
+        Action::Attach(name) => attach(w, name, crate::request::Field::Schema)?,
+        Action::AttachRequest(name) => attach(w, name, crate::request::Field::RequestSchema)?,
+        Action::CheckBody => check_sample(w, true)?,
+        Action::CheckExample => check_sample(w, false)?,
+        Action::ShowDocs(show) => {
+            if show && w.tab().running.is_some() {
+                return Err("请等待当前请求完成".into());
             }
-            let schema = serde_json::json!({"$ref":reference(&name)});
-            w.change(&F::Req(crate::request::Field::Schema), schema.to_string());
+            w.t().show_docs = show;
+            if !show {
+                w.t().draft = None;
+            }
         }
         Action::NewDoc => open(w, Kind::Doc, None)?,
         Action::NewModel => open(w, Kind::Model, None)?,
@@ -302,7 +346,10 @@ pub fn apply(w: &mut Work, a: Action) -> Result<(), String> {
                     d.preview = if !show {
                         None
                     } else if d.kind == Kind::Model {
-                        Some(reader::schema(&edit::schema(&d.input.body)?))
+                        Some(reader::schema(
+                            &edit::schema(&d.input.body)?,
+                            &w.projects[w.project],
+                        ))
                     } else {
                         Some(d.input.body.clone())
                     };

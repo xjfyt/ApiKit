@@ -540,6 +540,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         )
         .x;
     let mut split = base;
+    let document = t.page == 9;
     if reveal > 0. {
         let py = base + 64.;
         let top = if t.page < 8 { py + 38. } else { py };
@@ -570,7 +571,9 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             92.
         };
         let max = (b.bottom() - top - min_response).max(64.);
-        let height = if t.page >= 8 {
+        let height = if document {
+            (b.bottom() - top).max(1.)
+        } else if t.page == 8 {
             max.min(340.)
         } else {
             ((b.bottom() - top) * w.split).clamp(64., max)
@@ -698,7 +701,6 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             a.y += shift;
             a.h -= shift;
             let p = w.p();
-            let env = p.environments.iter().find(|e| e.id == p.active_env);
             let mut scroll = t.scroll;
             u.layer(a, 1. - shift * 0.095, |ui| {
                 request::draw(
@@ -708,10 +710,13 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
                     &t.query,
                     t.page,
                     &mut scroll,
-                    (&paths, env),
+                    (&paths, p, t.show_docs),
                 )
             });
             w.t().scroll = scroll;
+            if document {
+                return;
+            }
             let grip = r(x, split - 3., b.w, 9.);
             u.fill(r(x, split, b.w, 5.), Color::hex(0xf1f3f8), 0.);
             u.line(x, split, b.w);
@@ -727,8 +732,15 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             u.hit(grip, A::ResizeResponse);
         });
     }
+    if document {
+        w.resp_area = r(x, b.bottom(), b.w, 0.);
+        return;
+    }
     w.resp_area = r(x, split, b.w, b.bottom() - split);
     let a = w.resp_area;
+    if request::live_doc(u, a, w) {
+        return;
+    }
     w.refresh_preview();
     let (t, peers) = w.active_response();
     if t.running.is_none()

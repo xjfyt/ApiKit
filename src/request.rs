@@ -9,6 +9,7 @@ mod table;
 
 use crate::ui::*;
 use apikit_core::{Request, Row, Rule, http};
+pub(crate) use details::design::{DesignState, live_doc, scroll_live};
 pub use table::{Table, apply_bulk, bulk};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum Field {
     Folder,
     Description,
     Example,
+    RequestSchema,
     Schema,
 }
 
@@ -50,6 +52,7 @@ pub enum Action {
     Format,
     AuthKind(&'static str),
     Follow,
+    ValidateResponse,
     AddRule(bool),
     Source(usize, &'static str),
     Compare(usize, &'static str),
@@ -159,7 +162,7 @@ pub fn draw(
     query: &[Row],
     page: usize,
     offset: &mut f32,
-    params: (&[&str], Option<&apikit_core::Environment>),
+    params: (&[&str], &apikit_core::Project, bool),
 ) {
     if area.h < 4. || area.w < 72. {
         return;
@@ -173,12 +176,17 @@ pub fn draw(
         5 => Some(Table::Pre),
         _ => None,
     };
+    let (paths_in_url, project, show_docs) = params;
     let paths = if page == 0 {
-        path::height(params.0)
+        path::height(paths_in_url)
     } else {
         0.
     };
-    let h = if let Some(kind) = table {
+    let width = area.w - PAD * 2.;
+    let doc = (page == 9).then(|| ui.io.design.preview(req, query, project, width));
+    let h = if let Some(doc) = &doc {
+        doc.height()
+    } else if let Some(kind) = table {
         paths + table::height(kind.rows(req, query).len())
     } else {
         match page {
@@ -186,22 +194,26 @@ pub fn draw(
             4 => details::auth_height(req),
             6 => rules::height(req.rules.len()),
             7 => 162.,
-            8 => 439.,
-            9 => details::doc_height(req, area.w - 2. * PAD),
+            8 => details::design::height(width),
             _ => 0.,
         }
     };
     *offset = offset.clamp(0., (h - area.h).max(0.));
     let rect = r(area.x + PAD, area.y - *offset, area.w - PAD * 2., h);
-    if let Some(kind) = table {
+    if let Some(doc) = doc {
+        doc.draw(ui, rect, false);
+    } else if let Some(kind) = table {
         let mut rows = rect;
         if paths > 0. {
             path::draw(
                 ui,
                 r(rect.x, rect.y, rect.w, paths),
-                params.0,
+                paths_in_url,
                 req,
-                params.1,
+                project
+                    .environments
+                    .iter()
+                    .find(|e| e.id == project.active_env),
             );
             rows.y += paths;
             rows.h -= paths;
@@ -213,8 +225,7 @@ pub fn draw(
             4 => details::auth(ui, rect, req),
             6 => rules::draw(ui, rect, &req.rules),
             7 => details::settings(ui, rect, req),
-            8 => details::design(ui, rect, req),
-            9 => details::doc(ui, rect, req),
+            8 => details::design::draw(ui, rect, req, project, show_docs),
             _ => {}
         }
     }
@@ -251,6 +262,7 @@ pub fn change(field: &Field, value: String, req: &mut Request, query: &mut Vec<R
         Field::Folder => req.folder = value,
         Field::Description => req.description = value,
         Field::Example => req.example = value,
+        Field::RequestSchema => req.request_schema = value,
         Field::Schema => req.schema = value,
         Field::Path(i) | Field::Expected(i) | Field::Capture(i) => {
             if let Some(rule) = req.rules.get_mut(i) {
@@ -325,6 +337,7 @@ pub fn apply(action: Action, req: &mut Request, query: &mut Vec<Row>) -> Result<
         Format => body::format(req)?,
         AuthKind(kind) => details::set_auth(req, kind),
         Follow => req.follow = !req.follow,
+        ValidateResponse => req.validate_response = !req.validate_response,
         AddRule(capture) => req.rules.push(if capture {
             Rule {
                 source: "json".into(),

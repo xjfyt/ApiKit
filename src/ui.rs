@@ -147,6 +147,7 @@ pub struct Focus {
 }
 #[derive(Default)]
 pub struct Interact {
+    pub design: crate::request::DesignState,
     pub completion: crate::completion::State,
     pub json_preview: Option<Box<Editor>>,
     pub hits: HitMap<A>,

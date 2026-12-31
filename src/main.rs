@@ -211,6 +211,8 @@ impl App {
             | A::SettingsPage(_)
             | A::Auto(
                 automation::Action::Page(_)
+                | automation::Action::ToggleGraph
+                | automation::Action::GraphStep(_)
                 | automation::Action::NewDataset
                 | automation::Action::Dataset(_)
                 | automation::Action::Library,
@@ -866,6 +868,9 @@ impl App {
             }
             None if w.req_area.contains(x, y) => w.t().scroll += dy,
             None if w.resp_area.contains(x, y) => {
+                if request::scroll_live(w, &mut self.io.design, dy) {
+                    return;
+                }
                 let t = w.t();
                 if let Some(code) = t.active_code()
                     && code.inline_wheel(x, y, dx, dy)

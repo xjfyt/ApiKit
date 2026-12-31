@@ -18,7 +18,13 @@ use winit::event_loop::EventLoopProxy;
 pub enum Event {
     Cloud(Box<crate::cloud::Reply>),
     Progress(String, String, Arc<Mutex<Option<Received>>>),
-    Response(String, String, String, Box<(Request, Vars)>, Box<Received>),
+    Response(
+        String,
+        String,
+        String,
+        Box<(Request, Vars, apikit_core::History)>,
+        Box<Received>,
+    ),
     Report(String, Report),
     SuiteDone(String, Vec<Report>, bool),
 }
@@ -27,6 +33,7 @@ pub struct Tab {
     pub request: Request,
     pub query: Vec<Row>,
     pub page: usize,
+    pub show_docs: bool,
     pub response: Option<Response>,
     pub sent: Option<Box<snippets::State>>,
     pub draft: Option<Box<snippets::State>>,
@@ -39,6 +46,13 @@ pub struct Tab {
     pub media_link: bool,
 }
 impl Tab {
+    fn reveal_response(&mut self) {
+        self.show_docs = false;
+        if self.page == 9 {
+            self.page = 0;
+            self.scroll = 0.;
+        }
+    }
     pub fn new(request: Request) -> Self {
         let query = http::request_query(&request);
         Self {
@@ -46,6 +60,7 @@ impl Tab {
             request,
             query,
             page: 0,
+            show_docs: true,
             response: None,
             sent: None,
             draft: None,
@@ -57,11 +72,17 @@ impl Tab {
             media_link: false,
         }
     }
+    #[cfg(test)]
     pub(crate) fn sent_snapshot(req: &Request, vars: Vars) -> Box<snippets::State> {
         Box::new(snippets::State::snapshot(req, vars))
     }
+    #[cfg(test)]
     pub(crate) fn finish(&mut self, req: &Request, vars: Vars, response: Received) {
-        let mut snapshot = Self::sent_snapshot(req, vars);
+        self.finish_public(codegen::public_request(req), vars, response);
+    }
+
+    fn finish_public(&mut self, req: Request, vars: Vars, response: Received) {
+        let mut snapshot = Box::new(snippets::State::from_public(req, vars));
         if let Some(old) = self.draft.as_ref().or(self.sent.as_ref()) {
             snapshot.inherit_preferences(old);
         }
@@ -83,7 +104,7 @@ impl Tab {
             None
         }
     }
-    fn invalidate_preview(&mut self) {
+    pub(crate) fn invalidate_preview(&mut self) {
         if let Some(s) = &mut self.draft {
             s.stale = true;
         }
@@ -555,8 +576,10 @@ impl Work {
         let Some(previous) = self.tab().draft.as_ref().filter(|s| s.stale) else {
             return;
         };
-        let mut state =
-            snippets::State::snapshot(&self.tab().request, codegen::public_vars(self.p()));
+        let mut state = snippets::State::from_public(
+            codegen::public_request_with_models(&self.tab().request, &self.p().models),
+            codegen::public_vars(self.p()),
+        );
         state.inherit_preferences(previous);
         state.ensure_generated();
         self.t().draft = Some(Box::new(state));
@@ -618,6 +641,11 @@ impl Work {
         }
         let vars = self.p().values();
         let public_vars = codegen::public_vars(self.p());
+        let models = if req.validate_response || !req.request_schema.is_empty() {
+            self.p().models.clone()
+        } else {
+            Default::default()
+        };
         let jar = self.jars.entry(self.jar_key()).or_default().clone();
         let pid = self.p().id.clone();
         let uid = self.tab().uid.clone();
@@ -635,6 +663,7 @@ impl Work {
             self.invalidate_peers();
         }
         let tab = self.t();
+        tab.reveal_response();
         tab.view
             .begin(tab.response.take().as_ref(), tab.draft.is_some());
         tab.running = Some((ticket.clone(), cancel.clone()));
@@ -642,9 +671,10 @@ impl Work {
             // Neither slow image decoders nor a stalled window should block
             // the socket reader. Keep only one pending preview at each stage.
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let fetch = http::execute_live(&req, &vars, cancel, jar, move |partial| {
-                let _ = tx.try_send(partial);
-            });
+            let fetch =
+                http::execute_live_with_models(&req, &vars, cancel, jar, &models, move |partial| {
+                    let _ = tx.try_send(partial);
+                });
             let display = async {
                 let slot = Arc::new(Mutex::new(None));
                 let mut cache = response::PreviewCache::default();
@@ -677,11 +707,15 @@ impl Work {
                     frame.res.error = "解析响应失败".into();
                     frame
                 });
+            // Use the same snapshot for privacy filtering and validation, even
+            // when the user edits a model while the request is in flight.
+            let history = store::history_with_models(&req, &frame.res, &models);
+            let public_req = codegen::public_request_with_models(&req, &models);
             let _ = proxy.send_event(Event::Response(
                 pid,
                 uid,
                 ticket,
-                Box::new((req, public_vars)),
+                Box::new((public_req, public_vars, history)),
                 Box::new(frame),
             ));
         });
@@ -712,9 +746,9 @@ impl Work {
                 else {
                     return Ok(());
                 };
-                let (req, public_vars) = *req;
-                let h = (!t.media_link).then(|| store::history(&req, &resp.res));
-                t.finish(&req, public_vars, *resp);
+                let (req, public_vars, history) = *req;
+                let h = (!t.media_link).then_some(history);
+                t.finish_public(req, public_vars, *resp);
                 if t.response.as_ref().is_some_and(|r| r.llm.is_some()) {
                     self.invalidate_peers();
                 }
@@ -997,6 +1031,9 @@ impl Work {
     fn select_page(&mut self, i: usize) {
         let t = self.t();
         t.page = i;
+        if i == 8 {
+            t.show_docs = t.running.is_none();
+        }
         t.scroll = 0.;
         self.expanded = false;
     }
@@ -1069,6 +1106,9 @@ impl Work {
             A::Cloud(a) => crate::cloud::apply(self, a)?,
             A::Resource(crate::resources::Action::SchemaMenu) => {
                 crate::resources::schema_menu(self, anchor)?
+            }
+            A::Resource(crate::resources::Action::RequestSchemaMenu) => {
+                crate::resources::request_schema_menu(self, anchor)?
             }
             A::Schema(a) => crate::schema::apply(self, a, anchor)?,
             A::Resource(a) => crate::resources::apply(self, a)?,
@@ -1429,6 +1469,7 @@ impl Work {
                 }
                 let code = t.sent.as_mut().ok_or("请先发送请求")?;
                 code.ensure_generated();
+                t.reveal_response();
                 t.draft = None;
                 t.view.details = false;
                 t.view.search = false;
@@ -1450,6 +1491,7 @@ impl Work {
                     next.inherit_preferences(previous);
                 }
                 next.stale = true;
+                t.reveal_response();
                 t.draft = Some(Box::new(next));
                 self.refresh_preview();
             }
@@ -1470,7 +1512,7 @@ impl Work {
             A::Theme(mode) => self.theme = mode,
             A::ToggleMotion => self.motion = !self.motion,
             A::CopyCurl => {
-                let data = curl::export(&self.tab().request);
+                let data = curl::export_with_models(&self.tab().request, &self.p().models);
                 if data.starts_with('#') {
                     return Err(data);
                 }
