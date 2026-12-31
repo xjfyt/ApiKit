@@ -559,6 +559,13 @@ impl Pen<'_> {
                 self.line(&[(12, 9), (12, 13)]);
                 self.dot(12, 17, 1.05);
             }
+            "server" => {
+                for y in [3, 13] {
+                    self.rect(3, y, 18, 8, 2.);
+                    self.dot(7, y + 4, 1.);
+                    self.line(&[(14, y + 4), (17, y + 4)]);
+                }
+            }
             "database" => {
                 self.m(4, 6);
                 self.c(4, 1, 20, 1, 20, 6);
@@ -664,6 +671,7 @@ mod tests {
             "list",
             "check_circle",
             "alert",
+            "server",
             "database",
             "drag",
             "sun",
