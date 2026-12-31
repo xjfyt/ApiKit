@@ -5,7 +5,7 @@ use crate::{
     theme,
     workbench::Tab,
 };
-use apikit_core::{Request, Row};
+use apikit_core::{Dataset, Module, ProjectDoc, Report, Request, Row};
 use winit::keyboard::{Key, ModifiersState};
 
 #[test]
@@ -84,17 +84,18 @@ fn includes_current_drafts_once_without_indexing_payloads_or_credentials() {
     assert!(w.palette.catalog.is_empty());
 }
 
+fn jump(w: &mut Work, scope: Scope, text: &str) {
+    apply(w, Action::Open).unwrap();
+    apply(w, Action::Filter(scope)).unwrap();
+    w.entry = text.into();
+    apply(w, Action::Accept).unwrap();
+    assert!(w.modal.is_none());
+}
+
 #[test]
 fn navigate_project_structure_without_executing_a_request_or_scenario() {
     let (_rt, mut app) = fixture();
     let w = &mut app.work;
-    let jump = |w: &mut Work, scope, text: &str| {
-        apply(w, Action::Open).unwrap();
-        apply(w, Action::Filter(scope)).unwrap();
-        w.entry = text.into();
-        apply(w, Action::Accept).unwrap();
-        assert!(w.modal.is_none());
-    };
     let mut saved = Request::new();
     saved.name = "获取物流状态".into();
     saved.folder = "订单/交付/在途".into();
@@ -107,23 +108,184 @@ fn navigate_project_structure_without_executing_a_request_or_scenario() {
     jump(w, Scope::Settings, "主题");
     assert_eq!((w.nav, w.settings_page), (3, 3));
     w.projects[0].scenarios[0].name = "完整下单流程".into();
-    jump(w, Scope::Scenarios, "下单");
+    jump(w, Scope::Tests, "下单");
     assert_eq!((w.nav, w.auto.scene), (1, 0));
     assert!(w.running.is_none());
     jump(w, Scope::Requests, "获取物流状态");
     assert_eq!(w.nav, 0);
     assert_eq!(w.tab().request.id, saved.id);
     assert!(w.tab().running.is_none());
-    assert!(catalog::COMMANDS.iter().all(|entry| matches!(
+    assert!(commands::COMMANDS.iter().all(|entry| matches!(
         entry.action,
-        A::New
+        A::Library(library::Action::Quick | library::Action::NewRequest(_))
+            | A::Resource(Resource::NewModule | Resource::NewDoc | Resource::NewModel)
+            | A::NewScene
             | A::Curl
             | A::Environments
-            | A::Nav(1 | 2)
+            | A::Nav(1..=5)
+            | A::SettingsPage(3)
             | A::NewFolder
             | A::Panel
             | A::NewProject
     )));
+}
+
+#[test]
+fn search_uses_module_and_folder_together_and_separates_quick_requests() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let p = &mut w.projects[0];
+    p.modules.push(Module {
+        id: "north".into(),
+        name: "北仓".into(),
+        folders: vec!["盘点/明细".into()],
+        ..Default::default()
+    });
+    p.folders.push("盘点/明细".into());
+    p.requests.push(Request {
+        module_id: "north".into(),
+        folder: "盘点/明细".into(),
+        name: "抽样".into(),
+        ..Request::new()
+    });
+    let quick = Request {
+        module_id: "north".into(),
+        quick: true,
+        name: "抽样".into(),
+        ..Request::new()
+    };
+    p.requests.push(quick.clone());
+    w.hidden = true;
+    jump(w, Scope::Folders, "北仓 明细");
+    assert!(!w.hidden);
+    assert_eq!(w.library.module_id, "north");
+    jump(w, Scope::Modules, "默认");
+    assert!(w.library.module_id.is_empty());
+    jump(w, Scope::Requests, "北仓 抽样");
+    assert!(!w.tab().request.quick);
+    assert_eq!(w.library.module_id, "north");
+    jump(w, Scope::Modules, "默认");
+    jump(w, Scope::Tabs, "北仓 抽样");
+    assert_eq!(w.library.module_id, "north");
+    jump(w, Scope::Quick, "北仓 抽样");
+    assert_eq!(w.tab().request.id, quick.id);
+    assert!(w.tab().running.is_none());
+    jump(w, Scope::Commands, "新建 HTTP 接口");
+    assert!(!w.tab().request.quick);
+    jump(w, Scope::Commands, "新建快捷请求");
+    assert!(w.tab().request.quick);
+}
+
+#[test]
+fn resource_search_opens_previews_and_never_indexes_payloads_or_sibling_resources() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let p = &mut w.projects[0];
+    p.modules.push(Module {
+        id: "north".into(),
+        name: "北仓".into(),
+        description: "hidden-value".into(),
+        ..Default::default()
+    });
+    p.documents.push(ProjectDoc {
+        id: "doc".into(),
+        name: "交接手册".into(),
+        module_id: "north".into(),
+        body: "hidden-value".into(),
+    });
+    p.models.insert(
+        "Shipment".into(),
+        serde_json::json!({"description":"hidden-value"}),
+    );
+    p.model_modules.insert("Shipment".into(), "north".into());
+    p.datasets.push(Dataset {
+        id: "parcel".into(),
+        name: "发货清单".into(),
+        rows: vec![[("id".into(), "hidden-value".into())].into()],
+    });
+    let dataset = p.datasets.len() - 1;
+    let mut other = p.clone();
+    other.name = "南仓联调".into();
+    other.id = "other".into();
+    other.documents[0].name = "hidden-value".into();
+    w.projects.push(other);
+    apply(w, Action::Open).unwrap();
+    w.palette.update("hidden-value");
+    assert!(w.palette.results.is_empty());
+    w.palette.update("南仓联调");
+    assert_eq!(w.palette.results.len(), 1);
+    let hit = w.palette.results[0].1;
+    assert!(matches!(&w.palette.catalog[hit].target,Target::Project(id) if id=="other"));
+    w.dismiss();
+    jump(w, Scope::Documents, "北仓 交接");
+    assert_eq!(w.nav, 4);
+    assert_eq!(w.library.module_id, "north");
+    jump(w, Scope::Modules, "默认");
+    jump(w, Scope::Models, "北仓 shipment");
+    assert_eq!(w.nav, 4);
+    assert_eq!(w.library.module_id, "north");
+    jump(w, Scope::Tests, "发货清单");
+    assert_eq!((w.nav, w.auto.page, w.auto.dataset), (1, 3, dataset));
+    assert!(!w.scene_dirty && w.running.is_none());
+    jump(w, Scope::Commands, "主窗口");
+    assert_eq!(w.nav, 5);
+    jump(w, Scope::Settings, "cloud");
+    assert_eq!((w.nav, w.settings_page), (3, 6));
+}
+
+#[test]
+fn endpoint_documentation_uses_the_saved_version_and_does_not_duplicate_regular_results() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let original = w.tab().request.id.clone();
+    let saved = w.projects[0]
+        .requests
+        .iter_mut()
+        .find(|r| r.id == original)
+        .unwrap();
+    saved.name = "已存货单".into();
+    saved.quick = false;
+    w.t().request.name = "草稿货单".into();
+    w.t().dirty = true;
+    w.projects[0].requests.push(Request {
+        name: "快捷货单".into(),
+        quick: true,
+        ..Request::new()
+    });
+    apply(w, Action::Open).unwrap();
+    for expected in [1, 2, 1] {
+        let filter = if expected == 1 {
+            Scope::Documents
+        } else {
+            Scope::All
+        };
+        apply(w, Action::Filter(filter)).unwrap();
+        w.palette.update("货单");
+        assert_eq!(w.palette.results.len(), expected);
+    }
+    w.entry = "已存货单".into();
+    apply(w, Action::Accept).unwrap();
+    assert_eq!(w.nav, 4);
+    assert_eq!(w.tab().request.name, "草稿货单");
+    assert!(w.tab().dirty && w.tab().running.is_none());
+}
+
+#[test]
+fn report_search_keeps_its_target_when_a_run_finishes() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let report = |id: &str| Report {
+        id: id.into(),
+        name: "结算校验".into(),
+        ..Default::default()
+    };
+    w.projects[0].reports = vec![report("previous")];
+    apply(w, Action::Open).unwrap();
+    w.projects[0].reports.insert(0, report("latest"));
+    w.entry = "结算校验 报告".into();
+    apply(w, Action::Accept).unwrap();
+    assert_eq!((w.nav, w.auto.page, w.auto.report), (1, 2, 1));
+    assert!(w.running.is_none());
 }
 
 #[test]

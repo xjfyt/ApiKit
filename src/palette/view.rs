@@ -48,9 +48,9 @@ fn header(ui: &mut Ui<'_, '_>, card: Rect, text: &str) {
         F::Dialog,
         text,
         if card.w < 510. {
-            "搜索当前项目"
+            "查找项目或资源"
         } else {
-            "搜索接口名称、方法、路径、场景或命令"
+            "搜索项目、接口路径、文档、测试或命令"
         },
         false,
         false,
@@ -76,15 +76,20 @@ fn keycap(ui: &mut Ui<'_, '_>, b: Rect, text: &str, on: bool) {
 fn filters(ui: &mut Ui<'_, '_>, card: Rect, s: &State) {
     let scopes = [
         (Scope::All, "全部"),
+        (Scope::Projects, "项目"),
         (Scope::Tabs, "标签"),
         (Scope::Requests, "接口"),
+        (Scope::Quick, "快捷"),
+        (Scope::Modules, "模块"),
         (Scope::Folders, "目录"),
-        (Scope::Scenarios, "场景"),
+        (Scope::Documents, "文档"),
+        (Scope::Models, "模型"),
+        (Scope::Tests, "测试"),
         (Scope::Settings, "设置"),
         (Scope::Commands, "命令"),
     ];
     let available = card.w - 38.;
-    let show_count = available >= 436.;
+    let show_count = available >= 84. + 42. * scopes.len() as f32;
     let stride = ((available - if show_count { 84. } else { 0. }) / scopes.len() as f32).min(60.);
     let slot = |i: usize| {
         r(
@@ -145,8 +150,13 @@ fn list(ui: &mut Ui<'_, '_>, area: Rect, state: &mut State, y: &mut f32) {
                 match state.scope {
                     Scope::Commands => "试试新建、cURL 或管理环境",
                     Scope::Settings => "试试外观、代理或快捷键",
-                    Scope::Folders => "试试其他目录名",
-                    Scope::Scenarios => "试试场景名称中的一段",
+                    Scope::Projects => "输入本机项目名称中的一段",
+                    Scope::Modules => "输入模块名称，或试试默认模块",
+                    Scope::Folders => "试试其他模块名或目录名",
+                    Scope::Documents => "试试模块名、文档标题或已保存的接口名称",
+                    Scope::Models => "输入模块名或数据模型名称",
+                    Scope::Tests => "试试场景、目录、数据集名称或报告日期",
+                    Scope::Quick => "试试快捷请求的名称、方法或路径",
                     _ => "试试接口名、GET 或路径中的一段",
                 }
             },
@@ -204,9 +214,10 @@ fn item(ui: &mut Ui<'_, '_>, b: Rect, row: &Entry, on: bool) {
         ui.center(badge, method, 11.7, tone, true);
     } else {
         let tone = match row.target {
-            Target::Folder(_) => BLUE,
-            Target::Scene(_) => GREEN,
-            Target::Command(_) => ACCENT,
+            Target::Folder(..) | Target::Module(_) | Target::Resource(_) => BLUE,
+            Target::Test(_) if row.icon == "alert" => RED,
+            Target::Test(_) => GREEN,
+            Target::Command(_) | Target::Project(_) => ACCENT,
             _ => MUTED,
         };
         let badge = r(b.x + 23., b.y + 9., 32., 32.);

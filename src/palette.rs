@@ -1,12 +1,15 @@
-//! Project-local search. Only the open sheet owns its index and query. Entries
-//! describe navigation destinations, never request bodies or executable jobs.
+//! Search the current project and switch by local project name. Only the open
+//! sheet owns the index. Entries never contain payloads or executable jobs.
 mod catalog;
+mod commands;
 mod matching;
 #[cfg(test)]
 mod tests;
 mod view;
 
 use crate::{
+    automation, library,
+    resources::{Action as Resource, Page},
     ui::*,
     workbench::{Modal, Work},
 };
@@ -28,10 +31,15 @@ pub enum Action {
 pub enum Scope {
     #[default]
     All,
+    Projects,
     Tabs,
     Requests,
+    Quick,
+    Modules,
     Folders,
-    Scenarios,
+    Documents,
+    Models,
+    Tests,
     Settings,
     Commands,
 }
@@ -39,6 +47,7 @@ pub enum Scope {
 #[derive(Default)]
 pub struct State {
     catalog: Vec<Entry>,
+    indexed_endpoints: bool,
     results: Vec<(i32, usize)>,
     scope: Scope,
     query: Option<String>,
@@ -115,6 +124,12 @@ pub fn apply(w: &mut Work, action: Action) -> Result<(), String> {
     if w.modal != Some(Modal::Palette) {
         return Ok(());
     }
+    // Keep normal search to one entry per request. Only the documents
+    // filter needs a second destination based on the saved definition.
+    if action == Action::Filter(Scope::Documents) && !w.palette.indexed_endpoints {
+        catalog::append_endpoints(&mut w.palette.catalog, &w.projects[w.project]);
+        w.palette.indexed_endpoints = true;
+    }
     let state = &mut w.palette;
     match action {
         Action::Open => unreachable!(),
@@ -152,6 +167,14 @@ pub fn apply(w: &mut Work, action: Action) -> Result<(), String> {
 fn open(w: &mut Work, target: Target) -> Result<(), String> {
     let command = |w: &mut Work, action| w.command(action, Rect::default());
     match target {
+        Target::Project(id) => {
+            let index = w
+                .projects
+                .iter()
+                .position(|p| p.id == id)
+                .ok_or("项目已移除")?;
+            command(w, A::ChooseProject(index))
+        }
         Target::Tab(i) | Target::Request(i) => {
             let action = if matches!(target, Target::Tab(_)) {
                 w.tabs.get(i).ok_or("标签已关闭")?;
@@ -160,29 +183,62 @@ fn open(w: &mut Work, target: Target) -> Result<(), String> {
                 A::Open(i)
             };
             command(w, A::Nav(0))?;
-            command(w, action)
-        }
-        Target::Folder(path) => {
-            command(w, A::Nav(0))?;
-            crate::library::reveal_folder(w, &path);
+            command(w, action)?;
+            // Explicit search supersedes a manually selected module, even
+            // when the user reselects the same open tab.
+            let module = w.tab().request.module_id.clone();
+            library::select_module(w, &module);
             Ok(())
         }
-        Target::Scene(i) => {
-            w.p().scenarios.get(i).ok_or("场景已移除")?;
+        Target::Module(id) => {
+            command(w, A::Nav(0))?;
+            library::select_module(w, &id);
+            w.hidden = false;
+            Ok(())
+        }
+        Target::Folder(module, path) => {
+            command(w, A::Nav(0))?;
+            library::select_module(w, &module);
+            library::reveal_folder(w, &path);
+            Ok(())
+        }
+        Target::Resource(page) => {
+            let p = w.p();
+            let module = match &page {
+                Page::Doc(id) => p
+                    .documents
+                    .iter()
+                    .find(|doc| &doc.id == id)
+                    .ok_or("文档已移除")?
+                    .module_id
+                    .clone(),
+                Page::Model(name) if p.models.contains_key(name) => {
+                    p.model_modules.get(name).cloned().unwrap_or_default()
+                }
+                Page::Endpoint(id) => p
+                    .requests
+                    .iter()
+                    .find(|r| !r.quick && &r.id == id)
+                    .ok_or("接口已移除")?
+                    .module_id
+                    .clone(),
+                _ => return Err("资源已移除".into()),
+            };
+            command(w, A::Nav(4))?;
+            library::select_module(w, &module);
+            w.hidden = false;
+            command(w, A::Resource(Resource::Show(page)))
+        }
+        Target::Test(test) => {
+            // A run can finish while the palette stays open, moving old
+            // reports down the list. Resolve the original id at activation.
+            let action = test.resolve(w.p())?;
             command(w, A::Nav(1))?;
-            w.folded.remove("场景用例");
-            command(w, A::Scene(i))
+            command(w, action)?;
+            automation::reveal(w);
+            Ok(())
         }
-        Target::Setting(i) => {
-            command(w, A::Nav(3))?;
-            command(w, A::SettingsPage(i))
-        }
-        Target::Command(index) => {
-            let action = &catalog::COMMANDS[index].action;
-            if matches!(action, A::New | A::Curl | A::NewFolder | A::Panel) && w.nav != 0 {
-                command(w, A::Nav(0))?;
-            }
-            command(w, action.clone())
-        }
+        Target::Setting(i) => command(w, A::SettingsPage(i)),
+        Target::Command(index) => commands::open(w, index),
     }
 }
