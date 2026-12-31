@@ -116,7 +116,8 @@ fn header(u: &mut Ui, b: Rect, w: &Work) {
     let size = if b.w < 181. { 14. } else { 16.2 };
     u.text(title, "自动化测试", size, INK, true);
     let home = r(b.right() - 79., b.y + 11., 37., 28.);
-    let active = w.auto.page == 4 || (w.p().scenarios.is_empty() && w.auto.page == 0);
+    let active =
+        !w.suites.open && (w.auto.page == 4 || (w.p().scenarios.is_empty() && w.auto.page == 0));
     if active || u.hover(home) {
         u.fill(home, PALE, 9.);
     }
@@ -166,6 +167,7 @@ fn header(u: &mut Ui, b: Rect, w: &Work) {
         choices.push(("单接口用例…".into(), view(Action::Choose(true))));
     }
     choices.push(("新建测试数据（静态）".into(), view(Action::NewDataset)));
+    choices.push(("测试套件…".into(), A::OpenSuites));
     let add = r(b.right() - 42., search.y, 32., 32.);
     u.button(add, "", "plus", true, A::Select(choices));
     if u.hover(add) {
@@ -258,6 +260,7 @@ fn render(u: &mut Ui, b: Rect, w: &Work, row: &Row<'_>) {
             )
         }
     };
+    let on = on && !w.suites.open;
     let hot = u.io.motion.heat(b, hover);
     if on || hover {
         u.fill(
@@ -297,7 +300,35 @@ pub fn sidebar(u: &mut Ui, b: Rect, w: &mut Work) {
     }
     u.glass(b, 20.);
     header(u, b, w);
-    let mut top = b.y + 89.;
+    let suites = r(b.x + 8., b.y + 89., b.w - 16., ROW);
+    let selected = w.suites.open;
+    if selected || u.hover(suites) {
+        u.fill(suites, if selected { PALE } else { WHITE.alpha(0.76) }, 10.);
+    }
+    let c = if selected { ACCENT } else { MUTED };
+    u.icon(r(suites.x + 10., suites.y + 9., 16., 16.), "layers", c);
+    u.text(
+        r(suites.x + 34., suites.y, suites.w - 81., ROW),
+        "测试套件",
+        13.,
+        c,
+        true,
+    );
+    u.center(
+        r(suites.right() - 47., suites.y, 26., ROW),
+        &w.p().suites.len().to_string(),
+        11.4,
+        c,
+        false,
+    );
+    u.icon(
+        r(suites.right() - 21., suites.y + 10., 14., 14.),
+        "right",
+        c,
+    );
+    u.hit(suites, A::OpenSuites);
+    u.line(suites.x + 7., suites.bottom() + 5., suites.w - 14.);
+    let mut top = suites.bottom() + 11.;
     if let Some(name) = FILTERS.get(w.auto.filter).filter(|_| w.auto.filter != 0) {
         let pill = r(b.x + 12., top, u.width(name, 12.) + 40., 24.);
         u.fill(pill, PALE, 10.);
@@ -334,24 +365,31 @@ pub fn sidebar(u: &mut Ui, b: Rect, w: &mut Work) {
 
 pub(super) fn landing(u: &mut Ui, area: Rect) {
     let gap = 18.;
-    let width = ((area.w - gap - 32.) * 0.5).clamp(140., 198.);
+    let width = ((area.w - 2. * gap - 32.) / 3.).clamp(140., 198.);
     let height = (area.h - 40.).clamp(96., 196.);
     let y = area.y + (area.h - height) * 0.5;
     let center = area.x + area.w * 0.5;
     for (x, title, icon, color, action) in [
         (
-            center - width - gap * 0.5,
+            center - 1.5 * width - gap,
             "新建场景用例",
             "automation",
             ACCENT,
             A::NewScene,
         ),
         (
-            center + gap * 0.5,
+            center - 0.5 * width,
             "新建测试数据（静态）",
             "database",
             BLUE,
             view(Action::NewDataset),
+        ),
+        (
+            center + 0.5 * width + gap,
+            "测试套件",
+            "layers",
+            GREEN,
+            A::OpenSuites,
         ),
     ] {
         let hit = r(x, y, width, height);
