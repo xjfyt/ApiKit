@@ -24,9 +24,13 @@ pub(super) async fn list(
     .await
 }
 
+// Older servers require "role" and ignore extra fields. Giving create-only
+// requests their own key makes those servers reject them instead of upserting.
 #[derive(Deserialize)]
-pub(super) struct Membership {
-    role: String,
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Membership {
+    Add { create_role: String },
+    Upsert { role: String },
 }
 
 /// Check the target under the same immediate transaction as the change.
@@ -55,32 +59,39 @@ pub(super) async fn upsert(
     Json(body): Json<Membership>,
 ) -> Result<Json<Value>> {
     with_access(state, user, id, Action::Manage, move |db, access| {
-        if !matches!(
-            body.role.as_str(),
-            "maintainer" | "editor" | "runner" | "viewer"
-        ) {
+        let (role, create_only) = match body {
+            Membership::Add { create_role } => (create_role, true),
+            Membership::Upsert { role } => (role, false),
+        };
+        if !matches!(role.as_str(), "maintainer" | "editor" | "runner" | "viewer") {
             return Err(Error::bad("请选择维护者、编辑者、执行者或只读成员"));
         }
-        if body.role == "maintainer" && access.role != "owner" {
+        if role == "maintainer" && access.role != "owner" {
             return Err(Error::forbidden());
         }
         let before = changeable_role(db, &access, &target)?;
+        if create_only && before.is_some() {
+            return Err(Error::new(
+                StatusCode::CONFLICT,
+                "已是项目成员，原角色保持不变",
+            ));
+        }
         let changed = db.execute(
             "INSERT INTO project_members(project_id,user_id,role)
              SELECT ?,id,? FROM users WHERE id=? AND NOT disabled
              ON CONFLICT(project_id,user_id) DO UPDATE SET role=excluded.role WHERE role!='owner'",
-            params![access.id, body.role, target],
+            params![access.id, role, target],
         )?;
         if changed == 0 {
             return Err(Error::new(StatusCode::NOT_FOUND, "用户不存在或已停用"));
         }
-        if before.as_ref() != Some(&body.role) {
+        if before.as_ref() != Some(&role) {
             let action = if before.is_some() {
                 "member.role"
             } else {
                 "member.add"
             };
-            access.record(db, action, Some(&target), Some(&body.role))?;
+            access.record(db, action, Some(&target), Some(&role))?;
         }
         Ok(Json(json!({"ok":true})))
     })

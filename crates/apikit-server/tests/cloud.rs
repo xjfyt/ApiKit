@@ -13,6 +13,8 @@ use tokio::net::TcpListener;
 mod audit;
 #[path = "cloud/delta.rs"]
 mod delta;
+#[path = "cloud/members.rs"]
+mod members;
 
 const PASSWORD: &str = "local-test-password";
 
