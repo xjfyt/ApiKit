@@ -1,0 +1,21 @@
+# 界面截图索引
+
+> **维护提示** — 示例数据、主题、布局或入口改变时核对下表和引用页面。
+> **最后验证** — 2026-12-31
+
+## 一、来源与复核
+
+下表截图状态均为 `CURRENT`，由 [工作台离屏测试](../../src/tests.rs) 使用合成项目和本机回环服务生成。数据、耗时和模型用量仅供演示。截图使用 CPUI 绘制，不包括系统窗口外框。更新方式见[开发验证](../05-maintenance/01-validation.md)。
+
+| 场景 | 正式插图 |
+| --- | --- |
+| 工作台 | [浅色](./screenshots/workbench.png) · [深色](./screenshots/dark.png) · [搜索](./screenshots/global-search.png) · [多选](./screenshots/tree.png) |
+| 设置 | [导航](./screenshots/settings.png) · [外观](./screenshots/appearance.png) · [代理](./screenshots/network.png) |
+| 请求 | [cURL](./screenshots/curl.png) · [草稿](./screenshots/code.png) · [已发送](./screenshots/code-light.png) · [深色代码](./screenshots/code-dark.png) |
+| 阅读与测试 | [JSON 字段](./screenshots/reader.png) · [响应变化](./screenshots/compare.png) · [场景报告](./screenshots/report.png) |
+| 模型 | [分屏](./screenshots/model.png) · [深色分屏](./screenshots/model-dark.png) · [耗时](./screenshots/time.png) · [回放](./screenshots/replay.png) · [模型对比](./screenshots/duel.png) |
+| 结构化内容 | [Agent](./screenshots/agent.png) · [决策](./screenshots/systemone.png) · [图片](./screenshots/images.png) · [事件](./screenshots/events-expanded.png) |
+
+## 二、运行时资源
+
+应用图标和客户端标志纳入可执行文件，分别见[应用图标](../04-modules/03-icon.md)和[语言标志来源](../../assets/clients/README.md)。文档截图不参与构建。

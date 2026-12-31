@@ -1,0 +1,49 @@
+# 开发验证
+
+> **对应代码**
+> - `.github/workflows/ci.yml` — 平台和仓库检查
+> - `src/tests.rs` — 本机回环请求与整窗渲染
+> - `src/response/budget/tests.rs` — 后台布局与数据保留测试
+> - `scripts/check-docs.mjs` — 文档结构和链接
+> - `scripts/check-public-api-docs.mjs` — 公共入口登记
+> - `scripts/validate-commit-msg.mjs` — 提交说明检查
+>
+> **维护提示** — 平台矩阵、测试变量、校验入口和交互验收要求改变时更新。
+> **最后验证** — 2026-12-31
+
+## 一、准备工作区
+
+桌面端使用 Rust 1.97.1。仓库检查使用 Node.js 20 及以上和 npm，无第三方 npm 依赖。首次配置执行 `npm run git:hooks:install`。该命令为当前仓库设置 `core.hooksPath`，已有自定义钩子的工作区应先核对设置。
+
+## 二、检查实现与文档
+
+从仓库根目录运行以下命令。`APIKIT_HOME` 指向独立测试目录。Windows 的 PowerShell 设置见[构建与验收](../06-build/01-windows.md)。
+
+```sh
+export APIKIT_HOME="$PWD/target/qa/test-home"
+mkdir -p "$APIKIT_HOME"
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+npm test
+npm run docs:check:strict
+git diff --cached --check
+```
+
+以本次修改开始前的提交替换 `<base>`，运行 `node scripts/check-public-api-docs.mjs --base <base>`。本地脚本核对工作树，CI 使用推送前或合并目标的提交。命令入口、工具清单和协议版本检查之外，参数、权限与返回语义还需依靠 [MCP 测试和接入验证](../04-modules/04-mcp.md)。
+
+## 三、核对界面和响应生命周期
+
+1. 使用空目录运行示例商店，在 1350 × 850 与 980 × 660 下核对深浅色、搜索、拖动和文本选取。检查缩小窗口后当前标签的关闭按钮可见。
+2. 依照[响应调试](../04-modules/02-responses.md)发送两个本机示例，拖动回放并切换对照。确认回放不增加请求历史。取消清理后结果应保留，确认后其他符合条件的响应被清理。
+3. 需要离屏截图时预先创建空目录，将 `APIKIT_SNAPSHOTS` 指向该目录再运行工作区测试。使用合成项目，复核后仅选择正式文档插图更新[资源索引](../assets/README.md)。
+4. 桌面端的输入法、系统剪贴板、Dock、文件对话框和多屏缩放需要在各平台单独验收。离屏图片不含系统窗口按钮。
+
+## 四、重复收取测试
+
+```sh
+APIKIT_STRESS_ROUNDS=800000 cargo test --locked -p apikit --bin apikit \
+  response::budget::tests::repeated_receives_keep_background_layouts_bounded -- --exact
+```
+
+该测试轮流替换 24 个标签的合成响应，核对布局数量、正文一致性与重复字节释放。可在运行中采样测试进程的常驻内存。测试不启动桌面窗口，不覆盖长连接、视频解码或数小时连续操作。

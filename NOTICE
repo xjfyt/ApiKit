@@ -16,7 +16,7 @@ The following local crates are derived from Folio at revision
 
 Source: https://github.com/xjfyt/Folio/tree/6537c3761924a0daec9167e20fc933432b8efe9e
 The theme schema fixture was moved into folio-theme/testdata, and the
-test include path was adjusted. See docs/cpui.md for integration details.
+test include path was adjusted. See docs/04-modules/01-cpui.md for integration details.
 
 The Inter test font is included under the SIL Open Font License 1.1.
 Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
