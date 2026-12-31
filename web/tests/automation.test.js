@@ -448,6 +448,34 @@ test('报告从第 1 次标记重复步骤并以纯文本显示跳过原因', as
   assert.match(root.innerHTML, /第 2 次/)
   assert.match(root.innerHTML, /条件 &lt;sku&gt; 未满足/)
   assert.match(root.innerHTML, /跳过 1/)
+  assert.match(root.innerHTML, /请求合计 4 ms/)
+  assert.doesNotMatch(root.innerHTML, /含等待/)
+})
+
+test('报告按微秒汇总请求，与包含等待的场景总耗时分别展示', async () => {
+  const ctx = workspace()
+  const common = { row: 0, name: '查询', elapsed_ms: 0, status: 200, state: 'pass' }
+  ctx.automation.reports = [{ id: 'r', created: 10, passed: true, name: '等待', duration_us: 201470, steps: [
+    { ...common, step: 0, elapsed_us: 680 }, { ...common, step: 1, elapsed_us: 730 }
+  ] }]
+  const { root, click } = controls(ctx)
+  await click('open', { kind: 'report', id: 'r' })
+  assert.match(root.innerHTML, /HTTP 200 · 680 μs/)
+  assert.match(root.innerHTML, /请求合计 1\.41 ms/)
+  assert.match(root.innerHTML, /总耗时（含等待） 201\.47 ms/)
+})
+
+test('旧报告中不足一毫秒的实际响应使用上界，跳过的步骤不计入请求', async () => {
+  const ctx = workspace()
+  const common = { row: 0, name: '查询', elapsed_ms: 0, elapsed_us: null, status: 200, state: 'pass' }
+  ctx.automation.reports = [{ id: 'r', created: 10, passed: true, name: '旧场景', steps: [
+    { ...common, step: 0 }, { ...common, step: 1 }, { ...common, step: 2, state: 'skip', status: 0 }
+  ] }]
+  const { root, click } = controls(ctx)
+  await click('open', { kind: 'report', id: 'r' })
+  assert.match(root.innerHTML, /HTTP 200 · &lt; 1 ms/)
+  assert.match(root.innerHTML, /请求合计 &lt; 2 ms/)
+  assert.doesNotMatch(root.innerHTML, /含等待|NaN|0 ms/)
 })
 
 function suiteWorkspace() {
@@ -471,6 +499,25 @@ function suiteWorkspace() {
   }
   return { ctx, calls, ...controls(ctx) }
 }
+
+test('套件合计已执行场景的服务端耗时，旧版缺值时不显示部分合计', async () => {
+  for (const complete of [true, false]) {
+    const { ctx, root, click } = suiteWorkspace()
+    const api = ctx.api
+    ctx.api = async (...args) => {
+      const result = await api(...args)
+      if (complete || result.passed) result.duration_us = result.passed ? 4500 : 10400
+      return result
+    }
+    await click('open', { kind: 'suite', id: 'all' })
+    await click('run')
+    assert.match(root.innerHTML, /请求合计 6 ms/)
+    assert.match(root.innerHTML, /通过 · 4\.5 ms/)
+    assert.equal(ctx.automation.reports[0].duration_us, complete ? 14900 : undefined)
+    if (complete) assert.match(root.innerHTML, /场景合计（含等待） 14\.9 ms/)
+    else assert.doesNotMatch(root.innerHTML, /场景合计/)
+  }
+})
 
 test('通过全局搜索定位场景、数据和套件，重复打开保留原有草稿', () => {
   const { ctx, input } = suiteWorkspace()

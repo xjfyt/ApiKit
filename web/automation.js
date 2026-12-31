@@ -444,6 +444,26 @@ function dataPanel(ctx, tab, locked) {
     <div class="au-preview" aria-live="polite">${preview(tab.text, !scene)}</div>`
 }
 
+const measured = value => Number.isSafeInteger(value) && value > 0
+const duration = us => us < 1000 ? us + ' μs' : us / 1000 + ' ms'
+
+// Aggregate before formatting. Older servers truncated each request to whole
+// milliseconds, so zero on a completed HTTP response means an upper bound.
+function requestTime(steps) {
+  let us = 0, truncated = 0, subMs = 0
+  for (const step of steps) {
+    if (step.state === 'skip') continue
+    if (measured(step.elapsed_us)) us += step.elapsed_us
+    else if (measured(step.elapsed_ms)) {
+      us += step.elapsed_ms * 1000
+      truncated++
+    } else if (step.elapsed_ms === 0 && (step.status || step.state === 'pass')) subMs++
+  }
+  if (!us) return subMs ? '< ' + subMs + ' ms' : '—'
+  if (subMs) return '< ' + duration(us + (truncated + subMs) * 1000)
+  return duration(us)
+}
+
 function renderReport(ctx, tab) {
   const report = tab.draft
   const scene = report.scene_id && byId(ctx.project, 'scene', report.scene_id)
@@ -454,7 +474,6 @@ function renderReport(ctx, tab) {
   const pass = report.steps.filter(s => s.state === 'pass').length
   const skip = report.steps.filter(s => ['skip', 'cancelled'].includes(s.state)).length
   const labels = { pass: '通过', skip: '跳过', error: '错误', fail: '失败', cancelled: '已取消' }
-  const elapsed = report.steps.reduce((sum, step) => sum + step.elapsed_ms, 0)
   return `<div class="row au-tools">
       <strong class="${report.passed ? 'au-ok' : 'au-bad'}">${report.passed ? skip ? '通过' : '全部通过' : '未通过'}</strong>
       <span class="truncate">${esc(report.name)}</span><span class="spacer"></span>
@@ -467,12 +486,13 @@ function renderReport(ctx, tab) {
         <span class="au-ok">通过 ${pass}</span>
         <span class="au-bad">失败 ${count - pass - skip}</span>
         <span>跳过 ${skip}</span><span class="spacer"></span>
-        <span>步骤耗时合计 ${Number(elapsed)} ms</span>
+        <span>请求合计 ${esc(requestTime(report.steps))}</span>
+        ${measured(report.duration_us) ? `<span>${report.scenes ? '场景合计' : '总耗时'}（含等待） ${duration(report.duration_us)}</span>` : ''}
       </div>
       <div class="au-progress"><i style="width:${pass * 100 / (count || 1)}%"></i><i style="width:${(count - pass - skip) * 100 / (count || 1)}%"></i></div>
       <small>${esc(shortTime(report))} · 本次会话保留最近 20 份报告</small>
       ${report.scenes ? `<div class="au-summary">${report.scenes.map(entry =>
-        `<span class="${entry.state === 'pass' ? 'au-ok' : entry.state === 'fail' ? 'au-bad' : 'muted'}">${esc(entry.name)} · ${labels[entry.state]}</span>`).join('')}</div>` : ''}
+        `<span class="${entry.state === 'pass' ? 'au-ok' : entry.state === 'fail' ? 'au-bad' : 'muted'}">${esc(entry.name)} · ${labels[entry.state]}${measured(entry.duration_us) ? ' · ' + duration(entry.duration_us) : ''}</span>`).join('')}</div>` : ''}
       ${report.reason ? `<p role="status">${esc(report.reason)}</p>` : ''}
     </div>
     <div class="au-tools row"><strong>执行明细</strong><span class="spacer"></span>
@@ -484,7 +504,7 @@ function renderReport(ctx, tab) {
         <summary>${s.scene_name ? `<small class="au-scene-name truncate">${esc(s.scene_name)}</small>` : ''}
           <small>第 ${Number(s.row) + 1} 行 · 步骤 ${Number(s.step) + 1}${repeated.has(stepKey(s)) ? ' · 第 ' + (Number(s.iteration || 0) + 1) + ' 次' : ''}</small>
           <strong class="truncate">${esc(s.name)}</strong><span class="spacer"></span>
-          <small>${s.status ? 'HTTP ' + esc(s.status) + ' · ' : ''}${esc(s.elapsed_ms)} ms</small>
+          <small>${s.status ? 'HTTP ' + esc(s.status) + ' · ' : ''}${esc(requestTime([s]))}</small>
           <b class="${fail ? 'au-bad' : s.state === 'pass' ? 'au-ok' : 'muted'}">${esc(labels[s.state] || s.state)}</b>
           ${icon('chevron-down', 14)}
         </summary>
@@ -701,6 +721,7 @@ async function runSuite(ctx, tab, scenes, current) {
       const part = await runScenario(ctx, scene)
       if (!current()) return
       report.scenes[index].state = part.passed ? 'pass' : 'fail'
+      if (measured(part.duration_us)) report.scenes[index].duration_us = part.duration_us
       for (const step of part.steps) report.steps.push({ ...step, scene_id: scene.id, scene_name: scene.name })
       if (!part.passed) {
         report.passed = false
@@ -712,6 +733,12 @@ async function runSuite(ctx, tab, scenes, current) {
       report.reason = `场景「${scene.name}」执行中断，已停止套件。${error.message}`
       break
     }
+  }
+  // Sum server-measured scene durations only. A partial sum on interrupted
+  // jobs or older servers would understate the time spent in the suite.
+  const ran = report.scenes.filter(entry => entry.state !== 'skip')
+  if (ran.length && ran.every(entry => measured(entry.duration_us))) {
+    report.duration_us = ran.reduce((sum, entry) => sum + entry.duration_us, 0)
   }
   return report
 }
