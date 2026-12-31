@@ -4,6 +4,7 @@
 > - `src/main.rs` — 命令行入口及桌面与 stdio 模式选择
 > - `crates/apikit-core/src/mcp.rs` — 消息协议和连接生命周期
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具发现、权限与调用参数
+> - `crates/apikit-core/src/mcp/tools/inspect.rs` — 结构摘要、离线校验和场景预检
 > - `crates/apikit-core/src/runner/plan.rs` — 场景分支、循环和执行计划
 > - `crates/apikit-core/src/contract.rs`、`crates/apikit-core/src/contract/prepare.rs` — 结构校验与支持的关键字
 > - `skills/apikit/SKILL.md` — 客户端可加载的操作说明
@@ -46,10 +47,10 @@
 先核对本机数据目录和权限，再用只读调用验证连接。桌面未保存的修改和会话私密值不在外部进程的可见范围内。
 
 1. 使用 `apikit --version` 和 `apikit --help` 核对正在使用的可执行文件。
-2. 按 [MCP 接入说明](../04-modules/04-mcp.md) 启动 `apikit --mcp`，完成 `initialize` 后调用 `tools/list`。默认可以看到六个只读工具。
+2. 按 [MCP 接入说明](../04-modules/04-mcp.md) 启动 `apikit --mcp`，完成 `initialize` 后调用 `tools/list`。默认可以看到九个只读工具。
 3. 调用 `list_projects` 核对项目 ID 和版本。用 `list_requests` 返回的 `module_id` 和 `quick` 区分同名接口与快捷请求。空模块 ID 表示默认模块。工具新增请求落在默认模块，修改已有请求保留其模块。写入和联网分别授权。
-4. 用 `list_requests` 返回的 `has_request_schema`、`has_response_schema` 核对结构是否已填写，用 `validate_response` 核对是否启用响应校验。`run_request` 的 `response_valid` 返回校验是否通过，未校验时为 `null`。
-5. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和每个场景的执行规则摘要。运行前核对数据行数 `rows` 和展开循环后的计划值。MCP 要求步骤位置数 `planned_positions` 和计划请求数 `planned_steps` 各为 1 至 100。总等待 `planned_wait_ms` 包含步骤等待和请求等待，须小于 120,000 毫秒。
+4. 用 `list_requests` 的 `has_request_schema`、`has_response_schema` 查看结构是否已填写。用 `get_request_contract` 查公开字段，用 `validate_example` 离线校验脱敏 JSON。响应校验开关见 `validate_response`。`run_request` 返回 `response_valid`，未校验时为 `null`。
+5. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和执行规则摘要。用 `plan_scenario` 核对数据行数 `rows`、循环范围和每行开销。步骤位置数 `planned_positions` 和计划请求数 `planned_steps` 各为 1 至 100，总等待 `planned_wait_ms` 须小于 120,000 毫秒。结构摘要、离线校验和场景预检都支持传入 `revision` 核对版本，无需写入或联网授权。
 6. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。`get_report` 的 `suite_duration_us` 为整轮耗时（微秒），`suite_parallelism` 为并发上限。两项可为 `null`。同一轮只统计一次套件耗时。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。循环轮次 `cycle` 从 1 开始，0 表示未循环。
 7. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
 
@@ -90,7 +91,7 @@
 | `GET /api/projects/{id}/versions` | 返回最近 100 个版本的 `versions` 列表，含 `version`、`username` 和以 Unix 秒计的 `created_at` |
 | `GET /api/projects/{id}/versions/{version}` | 读取指定版本详情。恢复时以当前版本号和历史快照写入新版本 |
 | `GET /api/projects/{id}/members` | 项目成员查询 `members`，含 `id`、`username`、`role`、`disabled` |
-| `PUT /api/projects/{id}/members/{user_id}` | 所有者和维护者可分配 `editor`、`runner` 或 `viewer`。只有所有者可授予或变更 `maintainer` |
+| `PUT /api/projects/{id}/members/{user_id}` | 所有者和维护者可分配 `editor`、`runner` 或 `viewer`。只有所有者可授予或变更 `maintainer`。`{"role":"viewer"}` 新增或更新，`{"create_role":"viewer"}` 仅新增，二者互斥。只新增时，若目标已是可管理的成员则返回 409 并保留原角色 |
 | `DELETE /api/projects/{id}/members/{user_id}` | 所有者可移除其他成员，维护者仅可移除编辑者、执行者和查看者。所有者角色固定 |
 
 以 `?base=7` 拉取版本 7 之后的变化。若返回 `project`，按完整快照处理。增量响应包含 `id`、`name`、`version`、`role`、`base` 和 `delta`。只对相同项目、相同基准版本的共享快照应用增量。请用[快照还原实现](../../crates/apikit-core/src/cloud/delta.rs)校验基准与结果，校验失败时重新读取项目详情。
