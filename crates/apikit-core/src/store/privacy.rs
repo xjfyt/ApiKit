@@ -3,7 +3,7 @@
 //! explicitly, or supplied via a variable in a private environment row.
 
 use super::{MAX_AGE, MAX_HISTORY, MAX_REPORTS};
-use crate::{Project, Request, Row, now};
+use crate::{Project, Request, Row, Vars, now};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
@@ -68,10 +68,15 @@ pub fn sensitive(key: &str) -> bool {
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:basic|bearer|token)\s+)?\{\{[^{}\r\n]+\}\}$").unwrap()
 });
-static ASSIGNMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)([\w.-]+)["']?\s*[:=]\s*["']?([^\r\n&<,;"']+)"#).unwrap());
+// Markdown code spans use backticks (\x60) as delimiters. Keep them outside
+// the value when deciding whether a sample references a template variable.
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([\w.-]+)["'\x60]*\s*[:=]\s*["'\x60]*([^\r\n&<,;"'\x60]+)"#).unwrap()
+});
 static XML_OPEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<([\w.:-]+)(?:\s+[^>]*)?>\s*[^<\s]").unwrap());
+static DOC_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"'\x60)]+"#).unwrap());
 
 fn needs_mask(s: &str) -> bool {
     !s.is_empty() && !VARIABLE.is_match(s.trim())
@@ -296,6 +301,7 @@ impl Filter {
         }
         self.text(&mut req.example, false);
         self.text(&mut req.schema, true);
+        self.documentation(&mut req.description);
         for rule in &mut req.rules {
             // The expected field can hold the *name* of a capture variable.
             if matches!(rule.op.as_str(), "capture" | "exists" | "type") {
@@ -309,15 +315,57 @@ impl Filter {
         }
     }
 
+    // Filter individual examples, not an entire Markdown document for a single
+    // literal header. Preserve line endings and all untouched text verbatim.
+    fn documentation(&mut self, text: &mut String) {
+        if !text.contains([':', '=', '<']) {
+            return;
+        }
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            let mut value = DOC_URL
+                .replace_all(body, |m: &regex::Captures<'_>| {
+                    let mut url = m[0].to_owned();
+                    self.url(&mut url);
+                    url
+                })
+                .into_owned();
+            self.text(&mut value, false);
+            output.push_str(&value);
+            output.push_str(&line[body.len()..]);
+        }
+        *text = output;
+    }
+
+    fn dataset(&mut self, rows: &mut [Vars]) {
+        for row in rows {
+            for (key, v) in row {
+                if sensitive(key) {
+                    self.mask(v);
+                } else if v.contains("://") && !v.trim_start().starts_with(['{', '[']) {
+                    self.url(v);
+                } else {
+                    self.text(v, false);
+                }
+            }
+        }
+    }
+
     fn project(&mut self, p: &Project, portable: bool) -> Project {
         // Explicit allowlist so new private fields don't enter a portable archive.
         let mut out = Project {
             id: p.id.clone(),
             name: p.name.clone(),
+            description: p.description.clone(),
             active_env: p.active_env.clone(),
             revision: p.revision,
             requests: p.requests.clone(),
             folders: p.folders.clone(),
+            modules: p.modules.clone(),
+            documents: p.documents.clone(),
+            model_modules: p.model_modules.clone(),
+            datasets: p.datasets.clone(),
             environments: p.environments.clone(),
             scenarios: p.scenarios.clone(),
             models: p.models.clone(),
@@ -330,15 +378,17 @@ impl Filter {
             self.request(req, portable);
         }
         for scene in &mut out.scenarios {
-            for row in &mut scene.data {
-                for (key, v) in row {
-                    if sensitive(key) {
-                        self.mask(v);
-                    } else if v.contains("://") {
-                        self.url(v);
-                    }
-                }
-            }
+            self.dataset(&mut scene.data);
+        }
+        for set in &mut out.datasets {
+            self.dataset(&mut set.rows);
+        }
+        self.documentation(&mut out.description);
+        for module in &mut out.modules {
+            self.documentation(&mut module.description);
+        }
+        for doc in &mut out.documents {
+            self.documentation(&mut doc.body);
         }
         for model in out.models.values_mut() {
             self.json(model, true, false);
@@ -388,6 +438,8 @@ pub(super) fn history_request(req: &Request) -> Request {
     let mut out = Request {
         id: req.id.clone(),
         name: req.name.clone(),
+        module_id: req.module_id.clone(),
+        quick: req.quick,
         folder: req.folder.clone(),
         method: req.method.clone(),
         url: req.url.clone(),

@@ -11,6 +11,64 @@ fn project() -> Project {
 }
 
 #[test]
+fn new_resources_and_history_round_trip_with_filtered_examples() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p: Project = serde_json::from_value(json!({
+        "id":"book","name":"书店","description":"# 书店\r\npassword=MARKER\r\n文档",
+        "modules":[{"id":"m","name":"销售","description":"[登录](https://u:MARKER@example.test)","folders":["订单"]}],
+        "documents":[{"id":"d","name":"接入","module_id":"m",
+            "body":"## 鉴权\nAuthorization: Bearer MARKER\n\nAuthorization: Bearer {{token}}\n# 查询"}],
+        "requests":[{"id":"r","quick":true,"module_id":"m","description":"cookie=MARKER"}],
+        "models":{"Sale":{"type":"object"}},"model_modules":{"Sale":"m"},
+        "datasets":[{"id":"set","name":"书单","rows":[{
+            "token":"MARKER","isbn":"123","nested":"{\"api_key\":\"MARKER\",\"n\":1}",
+            "endpoint":"https://example.test?key=MARKER"
+        }]}],
+        "scenarios":[{"id":"s","dataset_id":"set","steps":["r"],"folder":"回归"}]
+    })).unwrap();
+    p.history
+        .push(history(&p.requests[0], &Response::default()));
+    assert!(db.save(&mut p).unwrap());
+    let saved = db.projects().unwrap().remove(0);
+    assert!(p.documents[0].body.contains("MARKER"));
+    assert!(!serde_json::to_string(&saved).unwrap().contains("MARKER"));
+    assert!(!crate::import::export(&p).unwrap().contains("MARKER"));
+    assert_eq!(saved.description, format!("# 书店\r\n{PRIVATE}\r\n文档"));
+    assert_eq!(saved.modules[0].folders, ["订单"]);
+    assert_eq!(saved.model_modules, p.model_modules);
+    assert_eq!(saved.scenarios, p.scenarios);
+    assert_eq!(saved.datasets[0].rows[0]["isbn"], "123");
+    assert_eq!(saved.datasets[0].rows[0]["token"], PRIVATE);
+    assert!(saved.documents[0].body.starts_with("## 鉴权\n"));
+    assert!(
+        saved.documents[0]
+            .body
+            .ends_with("Authorization: Bearer {{token}}\n# 查询")
+    );
+    assert!(saved.history[0].request.quick);
+    assert_eq!(saved.history[0].request.module_id, "m");
+    assert_eq!(privacy::local_copy(&saved), (saved, false));
+}
+
+#[test]
+fn legacy_sqlite_projects_keep_default_module_and_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.0.execute(
+        "INSERT INTO projects VALUES ('a', 7, ?1)",
+        [r#"{"id":"a","revision":7,"name":"旧项目","requests":[{"id":"q","folder":"订单"}]}"#],
+    )
+    .unwrap();
+    let mut p = db.projects().unwrap().remove(0);
+    assert!(p.modules.is_empty() && p.requests[0].module_id.is_empty());
+    assert!(!p.requests[0].quick);
+    db.save(&mut p).unwrap();
+    assert_eq!(p.revision, 8);
+    assert_eq!(db.projects().unwrap()[0], p);
+}
+
+#[test]
 fn stale_writes_conflict_without_advancing_the_revision() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Database::open(dir.path()).unwrap();

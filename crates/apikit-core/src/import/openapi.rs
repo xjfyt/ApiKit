@@ -8,6 +8,7 @@ const MAX_PARAMS: usize = 512;
 
 pub(super) fn convert(doc: &Value) -> Result<Draft, String> {
     let mut draft = Draft::new(text(&doc["info"]["title"]));
+    draft.project.description = text(&doc["info"]["description"]).into();
     if let Some(models) = doc["components"]["schemas"].as_object() {
         if models.len() > MAX_ITEMS {
             return Err("模型数量超过上限".into());

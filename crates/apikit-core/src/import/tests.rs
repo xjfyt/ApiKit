@@ -2,6 +2,119 @@ use super::*;
 use crate::{History, Report, Scenario};
 use serde_json::json;
 
+fn resource_package() -> Value {
+    json!({
+        "format": "apikit",
+        "version": 1,
+        "project": {
+            "name": "书店",
+            "description": "接口与示例",
+            "folders": ["商品"],
+            "modules": [{"id": "m1", "name": "仓库", "folders": ["商品"]}],
+            "documents": [
+                {"id":"intro", "name":"入门", "body":"# 使用指南"},
+                {"id":"guide", "name":"出入库", "module_id":"m1", "body":"# 库存"}
+            ],
+            "models":{"Item":{"type":"object"}, "Title":{"type":"string"}},
+            "model_modules":{"Item":"m1"},
+            "requests":[
+                {"id":"a","folder":"商品"},
+                {"id":"b","quick":true,"module_id":"m1"},
+                {"id":"c","module_id":"m1","folder":"商品","schema":"{\"$ref\":\"#/components/schemas/Item\"}"}
+            ],
+            "datasets":[{"id":"set","name":"书单","rows":[{"isbn":"1001"}]}],
+            "scenarios":[{"id":"s","name":"盘点","folder":"回归","steps":["b","c","b"],"dataset_id":"set"}]
+        }
+    })
+}
+
+#[test]
+fn project_copy_rebinds_module_owners_and_reusable_datasets() {
+    let (p, notes) = parse(&resource_package().to_string()).unwrap();
+    assert!(notes.is_empty());
+    let (copy, notes) = parse(&export(&p).unwrap()).unwrap();
+    assert!(notes.is_empty());
+    assert_ne!(p.modules[0].id, copy.modules[0].id);
+    assert_ne!(p.documents[1].id, copy.documents[1].id);
+    assert_ne!(p.datasets[0].id, copy.datasets[0].id);
+    assert_eq!(copy.description, "接口与示例");
+    assert_eq!(copy.folders, copy.modules[0].folders);
+    assert!(copy.requests[0].module_id.is_empty());
+    assert!(copy.documents[0].module_id.is_empty());
+    assert_eq!(copy.documents[1].body, "# 库存");
+    assert_eq!(copy.documents[1].module_id, copy.modules[0].id);
+    assert_eq!(copy.model_modules["Item"], copy.modules[0].id);
+    assert!(copy.requests[1].quick);
+    assert_eq!(copy.requests[1].module_id, copy.modules[0].id);
+    assert_eq!(copy.requests[2].module_id, copy.modules[0].id);
+    assert_eq!(copy.requests[2].schema, p.requests[2].schema);
+    assert_eq!(copy.scenarios[0].folder, "回归");
+    assert_eq!(copy.scenarios[0].dataset_id, copy.datasets[0].id);
+    assert_eq!(copy.datasets[0].rows[0]["isbn"], "1001");
+    assert_eq!(copy.scenarios[0].steps[2], copy.requests[1].id);
+}
+
+#[test]
+fn reject_ambiguous_or_dangling_resource_references() {
+    for path in [
+        "/modules/0/id",
+        "/documents/1/module_id",
+        "/requests/1/module_id",
+        "/model_modules/Item",
+        "/scenarios/0/dataset_id",
+        "/datasets/0/id",
+    ] {
+        let mut input = resource_package();
+        *input["project"].pointer_mut(path).unwrap() = json!("absent");
+        assert!(parse(&input.to_string()).is_err(), "{path}");
+    }
+    let mut input = resource_package();
+    input["project"]["model_modules"]["missing"] = json!("m1");
+    assert!(parse(&input.to_string()).is_err());
+    for key in ["modules", "documents", "datasets"] {
+        let mut input = resource_package();
+        let rows = input["project"][key].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        assert!(parse(&input.to_string()).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn legacy_packages_default_to_normal_requests_and_inline_data() {
+    let input = json!({"format":"apikit","version":1,"project":{
+        "name":"旧项目","requests":[{"id":"a","folder":"商品"}],
+        "scenarios":[{"id":"s","steps":["a"],"data":[{"size":"4"}]}]
+    }});
+    let (p, notes) = parse(&input.to_string()).unwrap();
+    assert!(notes.is_empty());
+    assert!(!p.requests[0].quick);
+    assert!(p.requests[0].module_id.is_empty());
+    assert!(p.scenarios[0].dataset_id.is_empty());
+    assert_eq!(p.scenarios[0].data[0]["size"], "4");
+    assert_eq!(p.scenarios[0].steps[0], p.requests[0].id);
+}
+
+#[test]
+fn documentation_only_package_is_not_an_empty_import() {
+    let input = json!({"format":"apikit","version":1,"project":{
+        "name":"资料库","requests":[],"documents":[{"id":"d","name":"手册","body":"# 指南"}]
+    }});
+    let (p, notes) = parse(&input.to_string()).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(p.documents[0].body, "# 指南");
+}
+
+#[test]
+fn markdown_inline_templates_survive_but_literal_credentials_do_not() {
+    let mut package = resource_package();
+    let guide = "示例 `Authorization: Bearer {{token}}`\nhttps://example.test?q=1\n";
+    package["project"]["documents"][0]["body"] = json!(format!("{guide}password=`MARKER`"));
+    let (p, notes) = parse(&package.to_string()).unwrap();
+    assert!(!notes.is_empty());
+    assert_eq!(p.documents[0].body, format!("{guide}{}", store::PRIVATE));
+    assert!(!export(&p).unwrap().contains("MARKER"));
+}
+
 #[test]
 fn package_roundtrip_rekeys_every_owner_and_preserves_step_order() {
     let r1 = Request {
@@ -136,7 +249,7 @@ fn rejects_unsupported_or_malformed_data_without_echoing_source() {
 #[test]
 fn openapi_local_refs_form_parameters_and_overrides() {
     let doc = json!({
-        "openapi":"3.0.3","info":{"title":"商品"},
+        "openapi":"3.0.3","info":{"title":"商品","description":"商品手册"},
         "servers":[{"url":"https://{sub}.test/v1/","variables":{"sub":{"default":"shop"}}}],
         "components":{
             "parameters":{"id":{"name":"id","in":"path","required":true,"schema":{"example":42}}},
@@ -161,6 +274,7 @@ fn openapi_local_refs_form_parameters_and_overrides() {
     });
     let (p, _) = parse(&doc.to_string()).unwrap();
     let r = &p.requests[0];
+    assert_eq!(p.description, "商品手册");
     assert_eq!(r.url, "{{baseUrl}}/items/{{id}}?tag=a+b&tag=100%25");
     assert_eq!(p.values()["baseUrl"], "https://shop.test/v1");
     assert_eq!(r.method, "POST");
@@ -255,7 +369,7 @@ fn project_scale_preview_and_reimport_preserve_counts() {
 #[test]
 fn postman_collection_preserves_public_variables_and_drops_scripts() {
     let doc = json!({
-        "info":{"schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json","name":"示例"},
+        "info":{"schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json","name":"示例","description":{"content":"集合说明"}},
         "variable":[{"key":"host","value":"https://example.test"}],
         "auth":{"type":"bearer","bearer":[{"key":"token","value":"MARKER"}]},
         "item":[{"name":"目录","item":[{"name":"查询","event":[{"script":{"exec":["MARKER"]}}],
@@ -269,6 +383,7 @@ fn postman_collection_preserves_public_variables_and_drops_scripts() {
     });
     let (p, notes) = parse(&doc.to_string()).unwrap();
     let r = &p.requests[0];
+    assert_eq!(p.description, "集合说明");
     assert_eq!(r.folder, "目录");
     assert_eq!(r.method, "POST");
     assert_eq!(r.url, "{{host}}/users/{{id}}?x=1");

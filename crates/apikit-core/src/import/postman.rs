@@ -9,6 +9,7 @@ pub(super) fn convert(doc: &Value) -> Result<Draft, String> {
         return Err("仅支持 Postman Collection v2.1 JSON".into());
     }
     let mut d = Draft::new(text(&doc["info"]["name"]));
+    d.project.description = description(&doc["info"]["description"]).into();
     let vars = array(&doc["variable"]).iter().map(row).collect();
     d.environment("集合变量", vars);
     items(doc, "", &doc["auth"], &mut d)?;

@@ -41,7 +41,7 @@ record!(QueryState {
     notes: BTreeMap<String, BTreeMap<usize, String>>,
 });
 record!(Request{
- id:String,name:String,folder:String,method:String,url:String,query_state:QueryState,headers:Vec<Row>,cookies:Vec<Row>,body_kind:String,body:String,form:Vec<Row>,auth_kind:String,auth_key:String,auth_value:String,timeout_ms:u64,follow:bool,description:String,rules:Vec<Rule>,pre:Vec<Row>,wait_ms:u64, example:String, schema:String
+ id:String,name:String,folder:String,method:String,url:String,query_state:QueryState,headers:Vec<Row>,cookies:Vec<Row>,body_kind:String,body:String,form:Vec<Row>,auth_kind:String,auth_key:String,auth_value:String,timeout_ms:u64,follow:bool,description:String,rules:Vec<Rule>,pre:Vec<Row>,wait_ms:u64, example:String, schema:String, module_id:String, quick:bool
 });
 impl Request {
     pub fn new() -> Self {
@@ -88,9 +88,9 @@ record!(Response{
     checks: Vec<Check>,
     error: String
 });
-record!(Scenario{id:String,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool});
+record!(Scenario{id:String,name:String,steps:Vec<String>,data:Vec<Vars>,stop_on_fail:bool,dataset_id:String,folder:String});
 record!(StepResult{row:usize,step:usize,name:String,request_id:String,state:String,status:u16,elapsed_ms:u64,checks:Vec<Check>,error:String});
-record!(Report{id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
+record!(Report{id:String,scene_id:String,name:String,created:u64,steps:Vec<StepResult>,passed:bool});
 record!(Environment{id:String,name:String,vars:Vec<Row>});
 impl Environment {
     pub fn values(&self) -> Vars {
@@ -109,7 +109,15 @@ record!(History {
     size: usize,
     error: String
 });
-record!(Project{id:String,name:String,requests:Vec<Request>,scenarios:Vec<Scenario>,environments:Vec<Environment>,active_env:String,folders:Vec<String>,history:Vec<History>,reports:Vec<Report>,revision:u64,models:BTreeMap<String,serde_json::Value>});
+record!(Module {id:String,name:String,description:String,folders:Vec<String>});
+record!(ProjectDoc {
+    id: String,
+    name: String,
+    module_id: String,
+    body: String
+});
+record!(Dataset {id:String,name:String,rows:Vec<Vars>});
+record!(Project{id:String,name:String,requests:Vec<Request>,scenarios:Vec<Scenario>,environments:Vec<Environment>,active_env:String,folders:Vec<String>,history:Vec<History>,reports:Vec<Report>,revision:u64,models:BTreeMap<String,serde_json::Value>,description:String,modules:Vec<Module>,documents:Vec<ProjectDoc>,model_modules:BTreeMap<String,String>,datasets:Vec<Dataset>});
 impl Project {
     pub fn values(&self) -> Vars {
         self.environments
