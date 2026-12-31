@@ -3,7 +3,10 @@
 use super::*;
 use apikit_core::Request;
 
-const ROW: f32 = 78.;
+mod card;
+mod rules;
+
+const ROW: f32 = 82.;
 
 pub(super) fn selector(p: &Project, single: bool) -> A {
     let modules: HashMap<_, _> = p.modules.iter().map(|m| (&m.id, &m.name)).collect();
@@ -45,134 +48,6 @@ pub(super) fn selector(p: &Project, single: bool) -> A {
     A::Select(choices)
 }
 
-fn draw_step(
-    ui: &mut Ui<'_, '_>,
-    b: Rect,
-    index: usize,
-    n: usize,
-    request: Option<(usize, &Request)>,
-) {
-    let x = b.x + 17.;
-    let mid = b.y + b.h * 0.5;
-    if index > 0 {
-        ui.fill(
-            r(x - 0.7, b.y, 1.4, mid - b.y - 12.),
-            ACCENT.alpha(0.18),
-            0.,
-        )
-    }
-    if index + 1 < n {
-        ui.fill(
-            r(x - 0.7, mid + 12., 1.4, b.bottom() - mid - 12.),
-            ACCENT.alpha(0.18),
-            0.,
-        )
-    }
-    let no = r(x - 13., mid - 13., 26., 26.);
-    ui.fill(no, PALE, 13.);
-    ui.center(
-        no,
-        &(index + 1).to_string(),
-        if index < 999 { 12. } else { 9. },
-        ACCENT,
-        true,
-    );
-    let card = r(b.x + 46., b.y + 5., b.w - 48., b.h - 10.);
-    let hover = ui.hover(card);
-    ui.gradient(
-        card,
-        13.,
-        WHITE,
-        if hover {
-            PALE.alpha(0.53)
-        } else {
-            BACK.alpha(0.63)
-        },
-        164.,
-    );
-    ui.border(card, if hover { ACCENT.alpha(0.42) } else { LINE }, 13.);
-    let control = card.right() - 99.;
-    if let Some((req_idx, req)) = request {
-        let color = method_color(&req.method);
-        let badge = r(card.x + 13., mid - 12., 65., 24.);
-        ui.fill(badge, color.alpha(0.09), 8.);
-        ui.center(badge, &req.method, 11.7, color, true);
-        let text_x = card.x + 92.;
-        let detail = b.w > 610.;
-        let w = control - text_x - if detail { 137. } else { 32. };
-        let title = if req.name.trim().is_empty() {
-            "未命名接口"
-        } else {
-            &req.name
-        };
-        ui.text(r(text_x, mid - 23., w, 23.), title, 14., INK, true);
-        let url = req.url.split(['?', '#']).next().unwrap_or("");
-        let safe = if url.contains('@') {
-            "含私密参数的地址"
-        } else {
-            url
-        };
-        ui.mono(r(text_x, mid + 1., w, 20.), safe, 11.8, MUTED, false);
-        let action = A::Open(req_idx);
-        let open = r(card.x, card.y, control - card.x - 6., card.h);
-        ui.hit(open, action.clone());
-        if ui.hover(open) {
-            ui.io.hint = "打开引用的接口，编辑请求和后置操作".into()
-        }
-        if detail {
-            let extracts = req
-                .rules
-                .iter()
-                .filter(|rule| rule.op == "capture" || !rule.capture.is_empty())
-                .count();
-            let asserts = req.rules.iter().filter(|rule| rule.op != "capture").count();
-            ui.center(
-                r(control - 136., mid - 11., 102., 22.),
-                &format!("{asserts} 断言   {extracts} 提取"),
-                12.,
-                MUTED,
-                false,
-            );
-        }
-        ui.tool(
-            r(control - 32., mid - 14., 28., 28.),
-            "edit",
-            action,
-            "编辑原接口",
-        );
-    } else {
-        ui.text(
-            r(card.x + 12., mid - 12., control - card.x - 17., 24.),
-            "接口已移除，请重新添加步骤",
-            13.,
-            RED,
-            true,
-        );
-    }
-    if index > 0 {
-        ui.tool(
-            r(control, mid - 14., 28., 28.),
-            "up",
-            view(Action::Up(index)),
-            "上移步骤",
-        );
-    }
-    if index + 1 < n {
-        ui.tool(
-            r(control + 30., mid - 14., 28., 28.),
-            "down",
-            view(Action::Down(index)),
-            "下移步骤",
-        );
-    }
-    ui.tool(
-        r(control + 60., mid - 14., 28., 28.),
-        "trash",
-        view(Action::Remove(index)),
-        "从场景移除，不删除接口",
-    );
-}
-
 pub(super) fn draw(
     ui: &mut Ui<'_, '_>,
     area: Rect,
@@ -185,7 +60,7 @@ pub(super) fn draw(
     let y = area.y;
     let right = area.right();
     let n = scene.steps.len();
-    let rows = runner::scenario_data(project, scene).map(|v| v.len().max(1));
+
     ui.text(r(x, y + 16., 65., 34.), "场景名称", 13., MUTED, false);
     let input = r(
         x + 69.,
@@ -237,9 +112,18 @@ pub(super) fn draw(
     if !running && auto.delete_target.as_ref() == Some(&Source::Scene(scene.id.clone())) {
         let confirm = r(x, y + 70., area.w, 56.);
         ui.fill(confirm, RED.alpha(0.06), 12.);
+        let used = project
+            .suites
+            .iter()
+            .any(|suite| suite.scene_ids.contains(&scene.id));
+        let message = if used {
+            "此场景被套件引用，请先从测试套件中移除。"
+        } else {
+            "删除场景和内嵌数据？原接口、静态数据和报告将保留。"
+        };
         ui.text(
             r(x + 15., y + 70., area.w - 212., 56.),
-            "删除场景和内嵌数据？原接口、静态数据和报告将保留。",
+            message,
             13.,
             INK,
             true,
@@ -251,13 +135,23 @@ pub(super) fn draw(
             false,
             view(Action::CancelDelete),
         );
-        ui.button(
-            r(right - 100., y + 82., 88., 32.),
-            "删除",
-            "trash",
-            true,
-            view(Action::ConfirmDelete),
-        );
+        if used {
+            ui.button(
+                r(right - 100., y + 82., 88., 32.),
+                "查看套件",
+                "",
+                true,
+                A::OpenSuites,
+            );
+        } else {
+            ui.button(
+                r(right - 100., y + 82., 88., 32.),
+                "删除",
+                "trash",
+                true,
+                view(Action::ConfirmDelete),
+            );
+        }
         return;
     }
     let policy = r(right - 205., y + 17., 205., 32.);
@@ -296,8 +190,11 @@ pub(super) fn draw(
     ui.text(r(x, y + 72., 94., 32.), "测试步骤", 16., INK, true);
     if area.w > 488. {
         let details = r(x + 80., y + 72., area.w - 204., 32.);
-        let (label, color) = match rows {
-            Ok(rows) => {
+        let plan = auto.flow.planned(project, scene);
+        let (label, color) = match plan {
+            Ok(0) if n > 0 => ("全部步骤已停用".to_owned(), MUTED),
+            Ok(max) => {
+                let rows = runner::scenario_data(project, scene).map_or(1, |d| d.len().max(1));
                 let source = project
                     .datasets
                     .iter()
@@ -305,10 +202,7 @@ pub(super) fn draw(
                     .map(|t| format!("    ·    {}", t.name))
                     .unwrap_or_default();
                 (
-                    format!(
-                        "{n} 步  ×  {rows} 轮    ·    预计 {} 次请求{source}",
-                        n.saturating_mul(rows)
-                    ),
+                    format!("{n} 步  ×  {rows} 行    ·    最多 {max} 次请求{source}"),
                     MUTED,
                 )
             }
@@ -358,30 +252,46 @@ pub(super) fn draw(
         }
         return;
     }
-    let h = n as f32 * ROW + 44.;
+    let editor = &mut auto.flow;
+    let open = editor.opened.filter(|&i| i < n);
+    let target = if open.is_some() { rules::HEIGHT } else { 0. };
+    let slide = ui.slide("step-panel", r(0., 0., 0., target)).h;
+    if slide == 0. {
+        editor.folding = None;
+    }
+    let expanded = open.or(editor.folding).filter(|i| *i < n).unwrap_or(n);
+    let extra = if expanded < n { slide } else { 0. };
+    if editor.reveal
+        && let Some(i) = open
+    {
+        let top = i as f32 * ROW;
+        let lower = (top + ROW + extra - area.h).max(0.).min(top);
+        auto.offset = auto.offset.clamp(lower, top);
+        editor.reveal = extra < target;
+    }
+    let h = n as f32 * ROW + extra + 44.;
     auto.offset = auto.offset.clamp(0., (h - area.h).max(0.));
     let prev = ui.clip;
     ui.clip = prev.intersect(area);
-    let start = (auto.offset / ROW).floor() as usize;
-    let end = (start + (area.h / ROW).ceil() as usize + 1).min(n);
+    let start = ((auto.offset - extra).max(0.) / ROW).floor() as usize;
+    let end = (((auto.offset + area.h) / ROW).ceil() as usize).min(n);
     for i in start..end {
+        let top = area.y + i as f32 * ROW - auto.offset + if i > expanded { extra } else { 0. };
+        let height = ROW + if i == expanded { extra } else { 0. };
+        if top + height < area.y || top >= area.bottom() {
+            continue;
+        }
         let req = project
             .requests
             .iter()
             .enumerate()
             .find(|(_, r)| r.id == scene.steps[i]);
-        draw_step(
-            ui,
-            r(x, area.y + i as f32 * ROW - auto.offset, area.w - 9., ROW),
-            i,
-            n,
-            req,
-        );
+        card::draw(ui, r(x, top, area.w - 9., height), i, scene, editor, req);
     }
-    let hint_y = area.y + n as f32 * ROW - auto.offset + 8.;
+    let hint_y = area.y + n as f32 * ROW + extra - auto.offset + 8.;
     ui.text(
         r(x + 46., hint_y, area.w - 55., 27.),
-        "点击步骤编辑原接口。保存后，引用它的场景将使用最新配置。",
+        "点击接口名称编辑原接口。执行规则仅对当前步骤生效。",
         12.2,
         SOFT,
         false,

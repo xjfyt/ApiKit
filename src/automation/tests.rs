@@ -282,3 +282,198 @@ fn cells_keep_source_and_row_counts_in_sync_and_ignore_stale_focus() {
     assert_eq!(project.datasets[0].rows[0]["a"], "ok\"test");
     assert!(apply(Action::NewRow, &mut auto, &mut project).is_err());
 }
+
+#[test]
+fn rules_follow_each_occurrence_through_moves_duplication_and_removal() {
+    let (mut a, mut p) = fixture();
+    let mut apply_step = |action| apply(action, &mut a, &mut p).unwrap();
+    apply_step(Action::Append(0));
+    apply_step(Action::EditStep(0));
+    apply_step(Action::StepCondition(0, "contains"));
+    assert!(validate_save(&a, &p).is_err());
+    for (field, text) in [
+        (StepField::Variable, "sku"),
+        (StepField::Expected, "A"),
+        (StepField::Repeat, "3"),
+        (StepField::Delay, "125"),
+    ] {
+        change(&Field::Step(0, field), text.into(), &mut a, &mut p);
+    }
+    apply(Action::Down(0), &mut a, &mut p).unwrap();
+    assert_eq!(a.flow.opened, Some(1));
+    assert_eq!(p.scenarios[0].options[0], Default::default());
+    assert_eq!(p.scenarios[0].options[1].variable, "sku");
+    assert_eq!(p.scenarios[0].options[1].expected, "A");
+    assert_eq!(runner::planned_steps(&p, &p.scenarios[0]).unwrap(), 4);
+    assert_eq!(runner::planned_delay_ms(&p, &p.scenarios[0]).unwrap(), 375);
+    apply(Action::ToggleStep(0), &mut a, &mut p).unwrap();
+    assert_eq!(runner::planned_steps(&p, &p.scenarios[0]).unwrap(), 3);
+    apply(Action::Duplicate, &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[0].options, p.scenarios[1].options);
+    apply(Action::Remove(0), &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[1].options[0], p.scenarios[0].options[1]);
+    apply(Action::ToggleStep(0), &mut a, &mut p).unwrap();
+    assert!(validate(&a, &p).is_err());
+    assert!(validate_save(&a, &p).is_ok());
+    assert!(!p.scenarios[0].options[1].disabled);
+}
+
+#[test]
+fn malformed_step_drafts_do_not_send_or_disappear_when_reordering() {
+    let (mut a, mut p) = fixture();
+    apply(Action::Append(1), &mut a, &mut p).unwrap();
+    apply(Action::EditStep(1), &mut a, &mut p).unwrap();
+    let repeat = Field::Step(1, StepField::Repeat);
+    change(&repeat, "2".into(), &mut a, &mut p);
+    let wait = Field::Step(1, StepField::Delay);
+    for invalid in ["", "0", "-1", "101", "abc", "5.2"] {
+        change(&repeat, invalid.into(), &mut a, &mut p);
+        assert_eq!(p.scenarios[0].options[1].repeat, 2);
+        assert!(validate(&a, &p).is_err());
+        assert!(validate_save(&a, &p).is_err());
+    }
+    change(&wait, "60001".into(), &mut a, &mut p);
+    change(&repeat, "100".into(), &mut a, &mut p);
+    assert!(validate_save(&a, &p).is_err());
+    apply(Action::Up(1), &mut a, &mut p).unwrap();
+    change(&wait, "1".into(), &mut a, &mut p); // old focus
+    assert!(a.flow.invalid(&p.scenarios[0], 0).is_some());
+    assert!(a.flow.invalid(&p.scenarios[0], 1).is_none());
+    apply(Action::Page(1), &mut a, &mut p).unwrap();
+    assert!(validate(&a, &p).is_err());
+    a.open_scene(0);
+    apply(Action::EditStep(0), &mut a, &mut p).unwrap();
+    change(
+        &Field::Step(0, StepField::Delay),
+        "60000".into(),
+        &mut a,
+        &mut p,
+    );
+    assert!(validate(&a, &p).is_ok());
+    apply(Action::StepCondition(0, "missing"), &mut a, &mut p).unwrap();
+    change(
+        &Field::Step(0, StepField::Variable),
+        "{{sku}}".into(),
+        &mut a,
+        &mut p,
+    );
+    assert!(validate_save(&a, &p).is_err());
+    apply(Action::ResetStep(0), &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[0].options[0], Default::default());
+    assert!(validate(&a, &p).is_ok());
+}
+
+#[test]
+fn suite_references_prevent_deleting_a_saved_scene() {
+    let (mut a, mut p) = fixture();
+    p.suites.push(apikit_core::Suite {
+        scene_ids: vec![p.scenarios[0].id.clone()],
+        ..Default::default()
+    });
+    apply(Action::AskDelete, &mut a, &mut p).unwrap();
+    assert!(apply(Action::ConfirmDelete, &mut a, &mut p).is_err());
+    assert_eq!(p.scenarios.len(), 1);
+}
+
+#[test]
+fn inline_rule_controls_fit_and_remain_reachable_after_scrolling() {
+    use crate::tests::{fixture as desktop, snap};
+    use folio_render::Renderer;
+    let (_rt, mut app) = desktop();
+    app.work.motion = false;
+    app.act(A::Nav(1));
+    app.act(A::Scene(0));
+    app.act(view(Action::EditStep(1)));
+    app.act(view(Action::StepCondition(1, "eq")));
+    for (field, text) in [
+        (StepField::Variable, "sku"),
+        (StepField::Expected, "A17"),
+        (StepField::Repeat, "2"),
+        (StepField::Delay, "250"),
+    ] {
+        app.work
+            .change(&F::Auto(Field::Step(1, field)), text.into());
+    }
+    let mut renderer = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    app.act(A::Theme(crate::theme::Mode::Light));
+    snap(&mut renderer, &mut app, "automation-flow");
+    assert!(app.io.hits.rect_of(&A::OpenSuites).is_some());
+    let mut narrow = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.act(A::Theme(crate::theme::Mode::Dark));
+    snap(&mut narrow, &mut app, "automation-flow-dark");
+    let input = |k| A::Focus(F::Auto(Field::Step(1, k)));
+    let pos = |a: A| app.io.hits.rect_of(&a).unwrap();
+    let repeat = pos(input(StepField::Repeat));
+    let wait = pos(input(StepField::Delay));
+    let key = pos(input(StepField::Variable));
+    let value = pos(input(StepField::Expected));
+    assert!(key.right() < value.x && key.h >= 30. && value.bottom() < repeat.y);
+    assert!(repeat.right() < wait.x && wait.right() < pos(view(Action::ResetStep(1))).x);
+    assert!(pos(view(Action::EditStep(1))).right() < pos(view(Action::Up(1))).x);
+    let picker = view(Action::ChooseVariable(1));
+    let anchor = pos(picker.clone());
+    assert!(key.right() < anchor.x && anchor.right() < value.x);
+    app.dispatch(picker, anchor);
+    snap(&mut narrow, &mut app, "automation-condition-keys");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&view(Action::PickVariable(1, "itemId".into())))
+            .is_some()
+    );
+    app.act(A::Dismiss);
+    for _ in 0..8 {
+        app.act(view(Action::Append(0)));
+    }
+    app.act(view(Action::EditStep(10)));
+    snap(&mut narrow, &mut app, "automation-flow-scroll");
+    assert!(app.io.hits.rect_of(&view(Action::ResetStep(10))).is_some());
+    assert!(app.io.hits.rect_of(&input(StepField::Repeat)).is_none());
+}
+
+#[test]
+fn variable_picker_only_lists_names_available_before_the_current_step() {
+    use apikit_core::{Environment, Row, Rule};
+    let (mut a, mut p) = fixture();
+    apply(Action::Append(1), &mut a, &mut p).unwrap();
+    apply(Action::EditStep(1), &mut a, &mut p).unwrap();
+    apply(Action::StepCondition(1, "exists"), &mut a, &mut p).unwrap();
+    p.requests[0].rules.push(Rule {
+        op: "capture".into(),
+        expected: "itemId".into(),
+        ..Default::default()
+    });
+    p.requests[1].rules.push(Rule {
+        op: "capture".into(),
+        capture: "notYet".into(),
+        ..Default::default()
+    });
+    p.scenarios[0]
+        .data
+        .push(Vars::from([("sku".into(), "PRIVATE ROW".into())]));
+    p.environments.push(Environment {
+        id: p.active_env.clone(),
+        vars: vec![
+            Row::new("sku", "PRIVATE FALLBACK"),
+            Row::new("base", "PRIVATE ORIGIN"),
+            Row {
+                key: "inactive".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let A::Select(items) = variable_menu(&p, &a, 1).unwrap() else {
+        panic!("missing picker");
+    };
+    assert_eq!(items.len(), 3);
+    let text = format!("{items:?}");
+    assert!(!text.contains("PRIVATE") && !text.contains("notYet") && !text.contains("inactive"));
+    let A::Auto(choice) = items[0].1.clone() else {
+        panic!("missing action");
+    };
+    apply(choice, &mut a, &mut p).unwrap();
+    assert_eq!(p.scenarios[0].options[1].variable, "itemId");
+    apply(Action::ToggleStep(0), &mut a, &mut p).unwrap();
+    assert!(!format!("{:?}", variable_menu(&p, &a, 1).unwrap()).contains("itemId"));
+}

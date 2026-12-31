@@ -90,14 +90,16 @@ pub(super) fn draw(
         } else if data.rows.is_empty() {
             ("引用的静态数据为空，运行前请先添加数据。".into(), RED)
         } else {
-            (
-                format!(
-                    "共 {} 行，每行执行 {} 步。编辑数据后，所有引用此数据的场景都会更新。",
-                    data.rows.len(),
-                    scene.steps.len()
+            match auto.flow.planned(project, scene) {
+                Ok(max) => (
+                    format!(
+                        "共 {} 行，最多发送 {max} 次请求。编辑数据会影响所有引用它的场景。",
+                        data.rows.len()
+                    ),
+                    MUTED,
                 ),
-                MUTED,
-            )
+                Err(message) => (message, RED),
+            }
         };
         ui.text(r(x, body.y, area.w, 24.), &note, 13., color, false);
         grid::table(

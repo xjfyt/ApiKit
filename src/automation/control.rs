@@ -17,6 +17,13 @@ fn parse(auto: &mut Automation, source: Source, rows: &mut Vec<Vars>, text: Stri
 
 pub fn change(field: &Field, value: String, auto: &mut Automation, project: &mut Project) {
     match field {
+        Field::Step(i, kind) => {
+            if auto.page == 0
+                && let Some(scene) = project.scenarios.get_mut(auto.scene)
+            {
+                auto.flow.change(scene, *i, *kind, value);
+            }
+        }
         Field::Cell(row, column) => grid::edit(auto, project, *row, *column, value),
         Field::Name | Field::Folder | Field::Data => {
             let Some(scene) = project.scenarios.get_mut(auto.scene) else {
@@ -69,7 +76,10 @@ fn check(auto: &Automation, name: &str, source: &Source) -> Result<(), String> {
 }
 
 fn check_draft(auto: &Automation, scene: &Scenario) -> Result<(), String> {
-    check(auto, &scene.name, &Source::Scene(scene.id.clone()))
+    check(auto, &scene.name, &Source::Scene(scene.id.clone()))?;
+    auto.flow
+        .check(scene)
+        .map_err(|e| format!("{} · {e}", scene.name))
 }
 
 fn check_dataset(auto: &Automation, data: &Dataset) -> Result<(), String> {
@@ -127,9 +137,8 @@ pub fn validate(auto: &Automation, project: &Project) -> Result<(), String> {
     {
         check_dataset(auto, data)?;
     }
-    let rows = runner::scenario_data(project, scene)?.len().max(1);
-    if scene.steps.len().saturating_mul(rows) > 10_000 {
-        return Err("一次运行最多执行 10,000 个步骤，请减少数据行或步骤数".into());
+    if runner::planned_steps(project, scene)? == 0 {
+        return Err("请至少启用一个测试步骤".into());
     }
     let ids: HashSet<_> = project.requests.iter().map(|request| &request.id).collect();
     if scene.steps.iter().any(|id| !ids.contains(id)) {
@@ -195,7 +204,11 @@ fn delete(auto: &mut Automation, p: &mut Project, pending: Option<Source>) -> Re
                 auto.open_dataset(auto.dataset.min(p.datasets.len() - 1));
             }
         }
-        Source::Scene(_) => {
+        Source::Scene(id) => {
+            if p.suites.iter().any(|suite| suite.scene_ids.contains(id)) {
+                return Err("有测试套件引用此场景，请先从套件中移除".into());
+            }
+            auto.flow.discard(id);
             p.scenarios.remove(auto.scene);
             auto.open_scene(auto.scene.min(p.scenarios.len().saturating_sub(1)));
         }
@@ -345,12 +358,8 @@ pub fn apply(action: Action, auto: &mut Automation, p: &mut Project) -> Result<(
                     scene.steps.push(request.id.clone());
                     auto.offset = f32::MAX;
                 }
-                Remove(i) if i < size => {
-                    scene.steps.remove(i);
-                }
-                Up(i) if i > 0 && i < size => scene.steps.swap(i, i - 1),
-                Down(i) if i < size.saturating_sub(1) => scene.steps.swap(i, i + 1),
                 StopOnFail => scene.stop_on_fail = !scene.stop_on_fail,
+                edit if auto.page == 0 => auto.flow.apply(scene, edit)?,
                 _ => return Err("步骤已发生变化，请重新选择".into()),
             }
         }

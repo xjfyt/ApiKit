@@ -2,6 +2,7 @@
 //! that these controls edit. Invalid drafts never replace a valid data table.
 mod control;
 mod data;
+mod flow;
 mod grid;
 mod report;
 mod steps;
@@ -11,6 +12,7 @@ use crate::ui::*;
 use apikit_core::{Dataset, Project, Scenario, Vars, runner};
 use control::associated_scene;
 pub use control::{apply, change, validate, validate_save};
+pub use flow::{StepField, variable_menu};
 pub use runner::destinations;
 use std::collections::{HashMap, HashSet};
 pub use tree::{reveal, sidebar};
@@ -29,6 +31,7 @@ pub struct Automation {
     // Keep the literal CSV or JSON while editing. The persisted form is the
     // parsed table, so a half-typed quote cannot corrupt a saved scenario.
     drafts: HashMap<Source, Draft>,
+    flow: flow::Editor,
     report_id: String,
     selected: Option<usize>,
     only_failed: bool,
@@ -54,6 +57,7 @@ impl Automation {
         self.table_size = None;
         self.table = false;
         self.delete_target = None;
+        self.flow.collapse();
     }
 
     pub fn open_scene(&mut self, index: usize) {
@@ -85,6 +89,7 @@ pub enum Field {
     DatasetName,
     DatasetRows,
     Cell(usize, usize),
+    Step(usize, StepField),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +111,12 @@ pub enum Action {
     Up(usize),
     Down(usize),
     Remove(usize),
+    EditStep(usize),
+    ToggleStep(usize),
+    StepCondition(usize, &'static str),
+    ChooseVariable(usize),
+    PickVariable(usize, String),
+    ResetStep(usize),
     StopOnFail,
     ImportData,
     RevertData,
@@ -132,6 +143,10 @@ pub fn modifies(action: &Action) -> bool {
             | Action::Up(_)
             | Action::Down(_)
             | Action::Remove(_)
+            | Action::ToggleStep(_)
+            | Action::StepCondition(_, _)
+            | Action::PickVariable(_, _)
+            | Action::ResetStep(_)
             | Action::StopOnFail
             | Action::Duplicate
             | Action::ConfirmDelete
