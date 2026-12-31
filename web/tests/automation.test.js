@@ -142,8 +142,8 @@ function controls(ctx) {
   return {
     root, notices,
     click: (au, attrs = {}) => root.onclick({ target: { closest: () => ({ dataset: { au, ...attrs } }) } }),
-    input: (field, value, index) => root.oninput({ target: { dataset: { field, index }, value } }),
-    change: (field, value, checked, index) => root.onchange({ target: { dataset: { field, index }, value, checked } }),
+    input: (field, value, index, coords) => root.oninput({ target: { dataset: { field, index, ...coords }, value } }),
+    change: (field, value, checked, index, coords) => root.onchange({ target: { dataset: { field, index, ...coords }, value, checked } }),
   }
 }
 
@@ -720,5 +720,229 @@ test('只读成员无法修改和运行套件，执行者也不能运行带有�
     assert.equal(ctx.automation.tabs[0].draft.stop_on_fail, false)
     assert.equal(ctx.meta.version, 7)
     assert.deepEqual(calls, [])
+  }
+})
+
+test('组合执行条件承接原值、支持组内且和组间或，随步骤移动且不覆盖已保存对象', async () => {
+  const { ctx, click, input, change, root, notices } = suiteWorkspace()
+  const first = { variable: 'sku', op: 'contains', expected: ' <sku> ' }
+  ctx.project.scenarios[0].options = [{ ...first, repeat: 2 }]
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  change('op', 'groups', false, '0')
+  const [tab] = ctx.automation.tabs
+  const option = tab.draft.options[0]
+  assert.deepEqual(option, { op: 'groups', variable: '', expected: '', groups: [[first]], repeat: 2 })
+  assert.match(root.innerHTML, /&lt;sku&gt;/)
+  await click('add-term', { index: '0', group: '0' })
+  await click('add-group', { index: '0' })
+  assert.doesNotMatch(root.innerHTML, /切回单条件/)
+  await click('ungroup', { index: '0' })
+  await click('save')
+  assert.match(notices.at(-1).text, /第 1 组第 2 条/)
+  assert.equal(ctx.meta.version, 7)
+  const extra = { group: '0', term: '1' }
+  const other = { group: '1', term: '0' }
+  change('op', 'exists', false, '0', extra)
+  input('variable', 'flag', '0', extra)
+  input('variable', 'qty', '0', other)
+  input('expected', '3', '0', other)
+  await click('down', { index: '0' })
+  assert.equal(tab.settings, 1)
+  assert.match(root.innerHTML, /2 组条件/)
+  assert.deepEqual(ctx.project.scenarios[0].options[0], { ...first, repeat: 2 })
+  await click('save')
+  assert.deepEqual(ctx.project.scenarios[0].options[1].groups, [
+    [first, { variable: 'flag', op: 'exists', expected: '' }],
+    [{ variable: 'qty', op: 'eq', expected: '3' }],
+  ])
+  await click('delete-term', { index: '1', ...extra })
+  await click('delete-group', { index: '1', group: '1' })
+  assert.match(root.innerHTML, /切回单条件/)
+  await click('ungroup', { index: '1' })
+  assert.deepEqual(tab.draft.options[1], { ...first, repeat: 2 })
+  assert.equal(ctx.project.scenarios[0].options[1].groups.length, 2)
+})
+
+test('组合执行条件必须与服务端边界一致，拒绝混用、空条件和脱敏比较值', () => {
+  const { project } = workspace()
+  const term = { variable: 'sku', op: 'eq', expected: 'A' }
+  const groups = Array(8).fill(Array(8).fill(term))
+  const check = option => validateRun(project, { ...project.scenarios[0], options: [option] })
+  assert.equal(check({ op: 'groups', groups }), 2)
+  for (const invalid of [
+    undefined, null, [], [[]], [...groups, [term]], [Array(9).fill(term)], [[null]],
+    [[{ ...term, op: '' }]], [[{ ...term, op: 'groups' }]], [[{ ...term, variable: '{{sku}}' }]],
+    [[term], [{ ...term, expected: '{{__APIKIT_PRIVATE__}}' }]],
+  ]) assert.throws(() => check({ op: 'groups', groups: invalid }))
+  assert.throws(() => check({ op: 'groups', variable: 'sku', groups }))
+  assert.throws(() => check({ op: 'groups', expected: 'A', groups }))
+  assert.throws(() => check({ ...term, groups }))
+  assert.throws(() => check({ groups }))
+})
+
+test('组合条件只读时不提供增删或切换，执行者执行保存版本', async () => {
+  const { ctx, root, click, change, calls } = suiteWorkspace()
+  ctx.readonly = true
+  ctx.meta.role = 'runner'
+  ctx.project.scenarios[0].options = [{ op: 'groups', groups: [[{ variable: 'sku', op: 'exists' }]] }]
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  assert.match(root.innerHTML, /满足任一条件组/)
+  assert.doesNotMatch(root.innerHTML, /data-au="(?:add-group|add-term|delete-group|delete-term|ungroup)"/)
+  await click('add-group', { index: '0' })
+  change('op', 'eq', false, '0', { group: '0', term: '0' })
+  await click('run')
+  assert.deepEqual(calls, [{ scenario_id: 'scene', version: 7 }])
+})
+
+test('拖动按落点上下半区精确插入，取消、原位和忙碌时不产生变更，键盘可逐步排序', async () => {
+  const { ctx, root, click } = suiteWorkspace()
+  const scene = ctx.project.scenarios[0]
+  scene.steps.push('get')
+  scene.options = [{ repeat: 1 }, { repeat: 2 }, { repeat: 3 }]
+  await click('open', { kind: 'scene', id: 'scene' })
+  const [tab] = ctx.automation.tabs
+  const row = step => ({
+    dataset: { step }, getBoundingClientRect: () => ({ top: 0, height: 60 }),
+    removeAttribute(name) { delete this.dataset[name.slice(5)] },
+  })
+  const source = row('0'), target = row('2')
+  const start = {
+    target: { closest: () => ({ closest: () => source }) },
+    dataTransfer: { setData() {} }, preventDefault() {},
+  }
+  const event = { target: { closest: () => target }, clientY: 20, preventDefault() {} }
+  root.ondragstart(start)
+  root.ondragover(event)
+  assert.equal(target.dataset.drop, 'before')
+  root.ondragover({ ...event, clientY: 56 })
+  assert.equal(target.dataset.drop, 'after')
+  root.ondragend()
+  assert.equal(target.dataset.drop, undefined)
+  assert.equal(source.dataset.dragging, undefined)
+  root.ondragstart(start)
+  root.ondrop({ ...event, target: { closest: () => row('1') } })
+  assert.equal(tab.dirty, false)
+  root.ondragstart(start)
+  tab.busy = 'run'
+  root.ondrop(event)
+  assert.equal(tab.dirty, false)
+  tab.busy = null
+  root.ondragstart(start)
+  root.ondrop(event)
+  assert.deepEqual(tab.draft.options.map(o => o.repeat), [2, 1, 3])
+  root.onkeydown({ ...start, altKey: true, key: 'ArrowDown' })
+  assert.deepEqual(tab.draft.options.map(o => o.repeat), [1, 2, 3])
+})
+
+
+function delayedSuite() {
+  const controls = suiteWorkspace()
+  const { ctx, calls } = controls
+  const { scenarios, suites } = ctx.project
+  for (const id of ['third', 'fourth', 'fifth']) {
+    scenarios.push({ ...structuredClone(scenarios[0]), id, name: id })
+    suites[0].scene_ids.push(id)
+  }
+  const jobs = []
+  ctx.api = (_, { body }) => new Promise((resolve, reject) => {
+    calls.push(body)
+    jobs.push({
+      finish(passed = true) {
+        resolve({ passed, duration_us: 3400, steps: [{ state: passed ? 'pass' : 'fail', row: 0, step: 0 }] })
+      },
+      fail() { reject(Error('中断')) },
+    })
+  })
+  return { ...controls, jobs }
+}
+
+const flushJobs = () => new Promise(resolve => setImmediate(resolve))
+
+test('手选并发只影响本次派发，按固定项目版本执行且乱序完成不影响报告顺序', async () => {
+  const { ctx, calls, jobs, click, change, root } = delayedSuite()
+  ctx.readonly = true
+  ctx.meta.role = 'runner'
+  await click('open', { kind: 'suite', id: 'all' })
+  const [tab] = ctx.automation.tabs
+  change('parallel', '2')
+  assert.equal(tab.dirty, false)
+  const pending = click('run')
+  assert.equal(jobs.length, 2)
+  assert.match(root.innerHTML, /停止派发/)
+  change('parallel', '4')
+  assert.equal(tab.parallel, 2)
+  for (const index of [1, 2, 3, 4]) {
+    jobs[index].finish(index !== 1)
+    await flushJobs()
+    assert.equal(jobs.length, Math.min(index + 2, 5))
+  }
+  assert.equal(ctx.automation.reports.length, 0)
+  jobs[0].finish()
+  await pending
+  const ids = ctx.project.suites[0].scene_ids
+  assert.deepEqual(calls, ids.map(scenario_id => ({ scenario_id, version: 7 })))
+  assert.equal(tab.parallel, 1)
+  assert.equal('parallel' in tab.draft, false)
+  assert.equal('parallel' in ctx.project.suites[0], false)
+  const [report] = ctx.automation.reports
+  assert.equal(report.passed, false)
+  assert.equal(report.parallel, 2)
+  assert.ok(report.wall_us > 0)
+  assert.equal(report.duration_us, 17000)
+  assert.deepEqual(report.steps.map(s => s.scene_id), ids)
+  assert.deepEqual(report.scenes.map(s => s.state), ['pass', 'fail', 'pass', 'pass', 'pass'])
+  assert.match(root.innerHTML, /并发上限 2 · 网页计时/)
+})
+
+test('套件在失败、停止、连接中断及版本更替时停止派发，保留已返回和在途结果', async () => {
+  for (const reason of ['assertion', 'stop', 'error', 'version', 'project']) {
+    const { ctx, calls, jobs, click, change } = delayedSuite()
+    ctx.project.suites[0].stop_on_fail = reason === 'assertion'
+    await click('open', { kind: 'suite', id: 'all' })
+    change('parallel', '3')
+    const pending = click('run')
+    assert.equal(jobs.length, 3)
+    if (reason === 'stop') await click('stop-suite')
+    if (reason === 'version') ctx.meta.version++
+    if (reason === 'project') ctx.isCurrent = () => false
+    if (reason === 'error') jobs[1].fail()
+    else jobs[1].finish(reason !== 'assertion')
+    await flushJobs()
+    assert.equal(ctx.automation.reports.length, 0)
+    assert.equal(jobs.length, 3)
+    jobs[2].finish()
+    jobs[0].finish()
+    await pending
+    assert.equal(calls.length, 3, reason)
+    if (reason === 'project') {
+      assert.equal(ctx.automation.reports.length, 0)
+      continue
+    }
+    const [report] = ctx.automation.reports
+    assert.equal(report.passed, false)
+    assert.ok(report.reason)
+    assert.equal(report.steps.length, reason === 'error' ? 2 : 3)
+    assert.deepEqual(report.scenes.slice(2).map(s => s.state), ['pass', 'skip', 'skip'])
+  }
+})
+
+test('套件未选择或并发数越界时串行执行，运行中编辑待派发场景不会覆盖草稿', async () => {
+  for (const width of [undefined, '5', '2.5', '4']) {
+    const { ctx, jobs, click, change, input } = delayedSuite()
+    await click('open', { kind: 'suite', id: 'all' })
+    if (width) change('parallel', width)
+    const pending = click('run')
+    assert.equal(jobs.length, width === '4' ? 4 : 1)
+    await click('open', { kind: 'scene', id: width === '4' ? 'fifth' : 'other' })
+    input('name', '正在修改')
+    for (const job of jobs) job.finish()
+    await pending
+    assert.equal(ctx.automation.kind, 'scene')
+    assert.equal(ctx.automation.tabs[1].draft.name, '正在修改')
+    assert.equal(ctx.automation.tabs[1].dirty, true)
+    assert.match(ctx.automation.reports[0].reason, /请先保存/)
+    assert.equal(jobs.length, width === '4' ? 4 : 1)
   }
 })

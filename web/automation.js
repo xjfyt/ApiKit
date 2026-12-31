@@ -1,6 +1,8 @@
 // Browser automation uses the same string-valued data and request IDs as the Rust runner.
 // Keep unfinished text per tab. Only validated snapshots can be saved or executed.
 import { esc, icon, uid } from './ui.js'
+import { editCondition, hasMaskedValue, stepSettings, stepSummary, validateOptions } from './automation-rules.js'
+import { renderTrend } from './automation-trend.js'
 
 function readCSV(text) {
   const records = []
@@ -62,10 +64,6 @@ export function parseDataset(input) {
   })
 }
 
-const operators = {
-  '': '始终执行', eq: '等于', ne: '不等于', contains: '包含', exists: '存在', missing: '不存在',
-}
-const requiresValue = op => ['eq', 'ne', 'contains'].includes(op)
 const defaultStep = () => ({ disabled: false, variable: '', op: '', expected: '', repeat: 1, delay_ms: 0 })
 
 // Options belong to a position, not a request ID. One request can be used in
@@ -74,21 +72,6 @@ function alignedOptions(scene) {
   const options = scene.options ??= []
   while (options.length < scene.steps.length) options.push(defaultStep())
   return options
-}
-
-function validateOptions(scene) {
-  const options = scene.options ?? []
-  if (!Array.isArray(options) || options.length > scene.steps.length) throw Error('步骤设置与接口数量不匹配')
-  options.forEach((option, index) => {
-    const title = `第 ${index + 1} 步`
-    if (!option) throw Error(title + '缺少步骤设置')
-    const { op = '', variable = '', repeat = 1, delay_ms = 0 } = option
-    if (!Object.hasOwn(operators, op)) throw Error(title + '的执行条件无效')
-    if (op && (!variable.trim() || new TextEncoder().encode(variable.trim()).length > 256 ||
-      /[{}\p{Cc}]/u.test(variable.trim()))) throw Error(title + '需要有效的变量名，请省略双花括号')
-    if (!Number.isInteger(repeat) || repeat < 0 || repeat > 100) throw Error(title + '的执行次数应为 1 至 100 的整数')
-    if (!Number.isInteger(delay_ms) || delay_ms < 0 || delay_ms > 60000) throw Error(title + '的等待应为 0 至 60000 毫秒的整数')
-  })
 }
 
 function requestIndex(project) {
@@ -108,7 +91,7 @@ function countRequests(project, scene, requests, inlineRows = scene.data?.length
     if (!request) throw Error('有步骤引用了已删除的接口，请重新添加')
     const option = scene.options?.[index]
     if (option?.disabled) return
-    if (requiresValue(option?.op) && option.expected?.includes('{{__APIKIT_PRIVATE__}}')) {
+    if (hasMaskedValue(option)) {
       throw Error(`第 ${index + 1} 步的比较值已脱敏，请重新填写`)
     }
     if (request.wait_ms > 5000) throw Error(`第 ${index + 1} 步的接口前置等待超过 5 秒`)
@@ -155,6 +138,7 @@ function moveStep(tab, from, to) {
   else if (from < tab.settings && tab.settings <= to) tab.settings--
   else if (from > tab.settings && tab.settings >= to) tab.settings++
   tab.dirty = true
+  return true
 }
 
 const canRun = ctx => ctx.canRun && (!ctx.readonly || ctx.meta.role === 'runner')
@@ -304,32 +288,6 @@ function variableChoices(project, tab, requests, index) {
     .map(name => `<option value="${esc(name)}"></option>`).join('')
 }
 
-function stepSettings(option, i, locked, choices) {
-  const { op = '', repeat = 1, delay_ms = 0, variable, expected } = option
-  const attrs = `data-index="${i}"${disabled(locked)}`
-  return `<div class="au-settings" id="step-settings-${i}">
-    <div class="au-fields">
-      <label>执行条件<select data-field="op" ${attrs}>${Object.entries(operators).map(([key, label]) =>
-        `<option value="${key}"${key === op ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
-      ${op ? `<label>变量名<input list="au-variables" spellcheck="false" data-field="variable" placeholder="例如 sku" value="${esc(variable)}" ${attrs}>
-        <datalist id="au-variables">${choices}</datalist></label>` : ''}
-      ${requiresValue(op) ? `<label>比较值<input spellcheck="false" data-field="expected" placeholder="按原文比较，可留空" value="${esc(expected)}" ${attrs}></label>` : ''}
-      <label>执行次数<input type="number" min="1" max="100" step="1" data-field="repeat" value="${esc(repeat === 0 ? 1 : repeat)}" ${attrs}></label>
-      <label>每次等待 (ms)<input type="number" min="0" max="60000" step="1" data-field="delay_ms" value="${esc(delay_ms)}" ${attrs}></label>
-    </div>
-    <div class="row au-explain">
-      <span class="muted">${op ? '每行进入步骤时判断一次，变量名无需双花括号。' : ''}每次执行前先等待，最多 60 秒。</span>
-      ${locked ? '' : `<button data-au="reset" data-index="${i}">恢复默认</button>`}
-    </div>
-  </div>`
-}
-
-function stepSummary(option) {
-  if (option.disabled) return '已停用'
-  return [option.op ? '有条件' : '', option.repeat > 1 ? '×' + option.repeat : '',
-    option.delay_ms > 0 ? option.delay_ms + ' ms' : ''].filter(Boolean).join(' · ') || '执行规则'
-}
-
 function executionPlan(project, scenes, inlineRows, requests = requestIndex(project)) {
   let calls = 0
   for (const scene of scenes) {
@@ -377,7 +335,7 @@ function stepsPanel(ctx, tab, locked) {
     const attrs = ` data-index="${i}"`
     return `<section class="au-step card${open ? ' au-editing' : ''}${option.disabled ? ' au-off' : ''}" data-step="${i}">
       <div class="au-step-row row">
-        <strong class="au-index"${locked ? '' : ' draggable="true" title="拖动调整步骤顺序"'}>${i + 1}</strong>
+        <strong class="au-index"${locked ? '' : ' draggable="true" tabindex="0" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" title="拖动排序，或按 Alt + ↑ / ↓"'}>${i + 1}</strong>
         ${suite ? glyph('scene') : `<input type="checkbox" aria-label="启用第 ${i + 1} 步" title="启用步骤" data-field="enabled"${attrs}${option.disabled ? '' : ' checked'}${disabled(locked)}>`}
         ${!item ? `<span class="au-bad">${resource}已删除</span><span class="spacer"></span>`
           : suite ? `<button class="au-link truncate" data-au="open" ${ref('scene', id)} title="查看场景">${esc(item.name)}</button>
@@ -486,6 +444,7 @@ function renderReport(ctx, tab) {
         <span class="au-ok">通过 ${pass}</span>
         <span class="au-bad">失败 ${count - pass - skip}</span>
         <span>跳过 ${skip}</span><span class="spacer"></span>
+        ${report.parallel > 1 && measured(report.wall_us) ? `<span>并发上限 ${esc(report.parallel)} · 网页计时 ${duration(report.wall_us)}</span>` : ''}
         <span>请求合计 ${esc(requestTime(report.steps))}</span>
         ${measured(report.duration_us) ? `<span>${report.scenes ? '场景合计' : '总耗时'}（含等待） ${duration(report.duration_us)}</span>` : ''}
       </div>
@@ -495,6 +454,7 @@ function renderReport(ctx, tab) {
         `<span class="${entry.state === 'pass' ? 'au-ok' : entry.state === 'fail' ? 'au-bad' : 'muted'}">${esc(entry.name)} · ${labels[entry.state]}${measured(entry.duration_us) ? ' · ' + duration(entry.duration_us) : ''}</span>`).join('')}</div>` : ''}
       ${report.reason ? `<p role="status">${esc(report.reason)}</p>` : ''}
     </div>
+    ${renderTrend(ctx, report)}
     <div class="au-tools row"><strong>执行明细</strong><span class="spacer"></span>
       <label class="row"><input type="checkbox" data-field="failed" ${tab.failed ? 'checked' : ''}>仅看失败</label>
     </div>
@@ -517,6 +477,23 @@ function renderReport(ctx, tab) {
     }).join('') || '<p class="muted">没有失败的步骤</p>'}`
 }
 
+// This is a one-run choice. Keep the saved suite portable and default to serial
+// execution even for someone reopening their own suite.
+const widths = [1, 2, 3, 4]
+const parallelism = tab => widths.includes(tab.parallel) ? tab.parallel : 1
+
+function suiteOptions(ctx, tab) {
+  const width = parallelism(tab)
+  return `<div class="row au-parallel">
+    ${canRun(ctx) ? `<label class="row">${icon('branch', 15)} 本次执行
+      <select data-field="parallel"${disabled(tab.busy)}>${widths.map(n =>
+        `<option value="${n}"${width === n ? ' selected' : ''}>${n === 1 ? '串行' : n + ' 个场景并发'}</option>`).join('')}</select>
+    </label>` : ''}
+    <span class="muted">${width === 1 ? '按顺序运行已保存的场景，各自使用独立的测试数据。' :
+      '仅适合互不依赖的场景。停止后不再启动新场景，已启动的场景会继续运行。'}请保持页面打开。</span>
+  </div>`
+}
+
 function renderEditor(ctx, tab) {
   const locked = ctx.readonly || tab.busy
   const d = tab.draft
@@ -534,7 +511,7 @@ function renderEditor(ctx, tab) {
         ${tab.fresh ? '' : tool('delete', '删除', 'trash', disabled(locked))}
         <button class="btn${runnable ? '' : ' primary'}" data-au="save"${disabled(locked || !tab.dirty)}>${icon('save')}保存</button>`}
       ${suite && running ? `<button class="btn danger" data-au="stop-suite"${disabled(tab.stop)}>
-        ${icon('stop')}${tab.stop ? '等待当前场景结束' : '本场景后停止'}</button>`
+        ${icon('stop')}${tab.stop ? '等待已启动场景结束' : parallelism(tab) > 1 ? '停止派发' : '本场景后停止'}</button>`
         : runnable && canRun(ctx) ? `<button class="btn primary" data-au="run"${disabled(tab.busy || !available)}>
           ${icon('play')}${running ? '运行中…' : tab.dirty ? '保存并运行' : '运行'}
         </button>` : ''}
@@ -549,7 +526,7 @@ function renderEditor(ctx, tab) {
       ${scene ? `<div class="au-switch">
         <button class="${tab.data ? '' : 'au-active'}" data-au="steps">步骤编排</button>
         <button class="${tab.data ? 'au-active' : ''}" data-au="data">测试数据</button>
-      </div>` : '<p class="muted">按顺序运行已保存的场景，分别使用各自的测试数据。运行期间请保持页面打开。</p>'}
+      </div>` : suiteOptions(ctx, tab)}
       ${scene && tab.data ? dataPanel(ctx, tab, locked) : stepsPanel(ctx, tab, locked)}
       <div class="au-limits">${icon('info', 14)}
         ${ctx.origins?.length ? '仅可运行允许的公网接口 · 每次最多 100 步 · 单场景限时 90 秒' : '尚未配置允许测试的公网来源，请联系管理员。'}
@@ -694,46 +671,62 @@ function preflight(ctx, tab, item) {
   return scenes
 }
 
-// A suite is a local sequence of ordinary online scene jobs, not a server job.
-// Never mix project versions or silently retry a request that could have written data.
+// Each worker claims one scene at a time. Keep the queue local to this run
+// and reserve the output slot before awaiting a response. Running requests
+// may have side effects, so stop dispatching without retrying or discarding them.
 async function runSuite(ctx, tab, scenes, current) {
   const suite = tab.draft
+  const started = performance.now()
   const report = {
     id: uid(), suite_id: suite.id, name: suite.name, version: ctx.meta.version,
-    steps: [], created: Math.floor(Date.now() / 1000), passed: true,
+    parallel: parallelism(tab), steps: [], created: Math.floor(Date.now() / 1000), passed: true,
     scenes: scenes.map(scene => ({ id: scene.id, name: scene.name, state: 'skip' })),
   }
-  for (const [index, scene] of scenes.entries()) {
-    if (!current()) return
-    if (tab.stop || ctx.meta.version !== report.version) {
-      report.reason = tab.stop ? '已按要求停止，后续场景未运行。' : '项目版本已变化，后续场景未运行。'
-      report.passed = false
-      break
-    }
-    tab.progress = `正在运行 ${index + 1} / ${scenes.length}`
-    // Avoid replacing the entire view and losing scroll position on every job.
+  const results = Array(scenes.length)
+  let next = 0, done = 0, halted = false
+  function halt(reason) {
+    halted = true
+    report.passed = false
+    report.reason ||= reason
+  }
+  function progress() {
+    tab.progress = `已完成 ${done} / ${scenes.length} · 执行中 ${next - done}`
     if (active(ctx.automation) === tab && ctx.page === 'automation') {
-      const progress = globalThis.document?.querySelector('.au-work .au-running')
-      if (progress) progress.textContent = tab.progress
-    }
-    try {
-      checkDrafts(ctx, scene, true)
-      const part = await runScenario(ctx, scene)
-      if (!current()) return
-      report.scenes[index].state = part.passed ? 'pass' : 'fail'
-      if (measured(part.duration_us)) report.scenes[index].duration_us = part.duration_us
-      for (const step of part.steps) report.steps.push({ ...step, scene_id: scene.id, scene_name: scene.name })
-      if (!part.passed) {
-        report.passed = false
-        if (suite.stop_on_fail) break
-      }
-    } catch (error) {
-      report.passed = false
-      report.scenes[index].state = 'fail'
-      report.reason = `场景「${scene.name}」执行中断，已停止套件。${error.message}`
-      break
+      const live = globalThis.document?.querySelector('.au-work .au-running')
+      if (live) live.textContent = tab.progress
     }
   }
+  async function worker() {
+    while (!halted && next < scenes.length && current()) {
+      if (tab.stop) return halt('已按要求停止，后续场景未运行。')
+      if (ctx.meta.version !== report.version) return halt('项目版本已变化，后续场景未运行。')
+      const index = next++
+      const scene = scenes[index]
+      progress()
+      try {
+        checkDrafts(ctx, scene, true)
+        const part = await runScenario(ctx, scene)
+        if (!current()) return
+        results[index] = part.steps.map(step => ({ ...step, scene_id: scene.id, scene_name: scene.name }))
+        report.scenes[index].state = part.passed ? 'pass' : 'fail'
+        if (measured(part.duration_us)) report.scenes[index].duration_us = part.duration_us
+        if (!part.passed) {
+          report.passed = false
+          if (suite.stop_on_fail && next < scenes.length) halt('场景未通过，已停止启动后续场景。')
+        }
+      } catch (error) {
+        if (!current()) return
+        report.scenes[index].state = 'fail'
+        halt(`场景「${scene.name}」执行中断，已停止套件。${error?.message || ''}`)
+      }
+      done++
+      progress()
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(report.parallel, scenes.length) }, worker))
+  if (!current()) return
+  report.steps = results.flat()
+  report.wall_us = Math.max(1, Math.round((performance.now() - started) * 1000))
   // Sum server-measured scene durations only. A partial sum on interrupted
   // jobs or older servers would understate the time spent in the suite.
   const ran = report.scenes.filter(entry => entry.state !== 'skip')
@@ -775,6 +768,7 @@ async function submit(ctx, state, tab, action) {
       ctx.toast(report.passed ? '测试通过' : '测试未通过，请查看运行报告', report.passed ? 'success' : 'error')
     } else ctx.toast('已保存', 'success')
   } finally {
+    if (action === 'run' && tab.kind === 'suite') tab.parallel = 1
     tab.busy = tab.progress = null
     if (current() && ctx.page === page) ctx.redraw()
   }
@@ -799,38 +793,63 @@ export function mountAutomation(root, ctx) {
       if (pickerOffset) root.querySelector('.au-options').scrollTop = pickerOffset
     }
   }
-  // Dragging the step index is a shortcut. The up/down buttons work without a pointer.
+  // Compute insertion at the pointer, then compensate for removing the source.
   let drag, target
-  root.ondragstart = event => {
-    const row = event.target.closest('.au-index[draggable]')?.closest('[data-step]')
-    const tab = active(state)
-    if (!row || ctx.readonly || tab?.busy) return
-    drag = { tab, from: Number(row.dataset.step) }
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', row.dataset.step)
+  const movable = tab => tab && ['suite', 'scene'].includes(tab.kind) && !ctx.readonly && !tab.busy
+  const handleRow = event => event.target.closest('.au-index[draggable]')?.closest('[data-step]')
+  function reorder(tab, from, to, focus = false) {
+    if (!movable(tab) || !moveStep(tab, from, to)) return
+    render(true)
+    const row = root.querySelector(`[data-step="${to}"]`)
+    row?.classList?.add('au-arrived')
+    if (focus) row?.querySelector?.('.au-index')?.focus()
   }
-  root.ondragover = event => {
-    if (!drag || drag.tab !== active(state)) return
+  root.onkeydown = event => {
+    if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
+    const row = handleRow(event)
+    if (!row) return
+    event.preventDefault()
+    const from = Number(row.dataset.step)
+    reorder(active(state), from, from + (event.key === 'ArrowUp' ? -1 : 1), true)
+  }
+  root.ondragstart = event => {
+    const source = handleRow(event)
+    const tab = active(state)
+    if (!source || !movable(tab)) return
+    drag = { tab, source, from: Number(source.dataset.step) }
+    source.dataset.dragging = 'true'
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', source.dataset.step)
+  }
+  function insertion(event) {
     const row = event.target.closest('[data-step]')
     if (target !== row) target?.removeAttribute('data-drop')
     target = row
-    if (!row) return
+    if (!row || !drag || drag.source.isConnected === false ||
+      drag.tab !== active(state) || !movable(drag.tab)) return
     event.preventDefault()
     const to = Number(row.dataset.step)
-    if (to !== drag.from) row.dataset.drop = to > drag.from ? 'after' : 'before'
+    const box = row.getBoundingClientRect?.()
+    const before = box && box.height ? event.clientY < box.top + box.height / 2 : to <= drag.from
+    const gap = before ? to : to + 1
+    const at = gap > drag.from ? gap - 1 : gap
+    if (at === drag.from) row.removeAttribute('data-drop')
+    else row.dataset.drop = before ? 'before' : 'after'
+    return at
   }
+  root.ondragover = event => { if (drag) insertion(event) }
   root.ondragend = () => {
     target?.removeAttribute('data-drop')
+    drag?.source.removeAttribute('data-dragging')
     drag = target = null
   }
   root.ondrop = event => {
-    const row = event.target.closest('[data-step]')
     if (!drag) return
     event.preventDefault()
-    if (!row || ctx.readonly || drag.tab !== active(state) || drag.tab.busy) return
-    moveStep(drag.tab, drag.from, Number(row.dataset.step))
+    const { tab, from } = drag
+    const to = insertion(event)
     root.ondragend()
-    render(true)
+    if (to !== undefined) reorder(tab, from, to)
   }
   let pendingPreview
   function mark(tab) {
@@ -840,7 +859,7 @@ export function mountAutomation(root, ctx) {
     const run = root.querySelector('[data-au="run"]')
     if (run) run.innerHTML = icon('play') + '保存并运行'
   }
-  function updateOption(tab, index, field, value) {
+  function updateOption(tab, index, field, value, coords = {}) {
     const i = Number(index)
     if (tab?.kind !== 'scene' || ctx.readonly || tab.busy || !Number.isInteger(i)
         || i < 0 || i >= tab.draft.steps.length) return false
@@ -852,7 +871,7 @@ export function mountAutomation(root, ctx) {
       // Leave intermediate input invalid until the user finishes the field.
       // A stored repeat of zero is the legacy default, not a valid edit.
       option[field] = !value.trim() || (field === 'repeat' && Number(value) === 0) ? value : Number(value)
-    } else option[field] = value
+    } else if (!editCondition(option, field, value, coords)) return false
     mark(tab)
     return true
   }
@@ -864,7 +883,7 @@ export function mountAutomation(root, ctx) {
       root.querySelector('.au-tree').innerHTML = tree(ctx)
     } else if (field === 'pick') root.querySelector('.au-options').innerHTML = picker(ctx.project, tab, value)
     else if (['repeat', 'delay_ms', 'variable', 'expected'].includes(field)) {
-      if (updateOption(tab, index, field, value)) {
+      if (updateOption(tab, index, field, value, event.target.dataset)) {
         const label = root.querySelector(`[data-step="${Number(index)}"] .au-tune span`)
         if (label) label.textContent = stepSummary(tab.draft.options[Number(index)])
         const plan = root.querySelector('.au-estimate')
@@ -896,8 +915,12 @@ export function mountAutomation(root, ctx) {
     const { value, checked, dataset: { field, index } } = event.target
     if (field === 'filter') { state.filter = value; render(); return }
     if (field === 'failed') { tab.failed = checked; render(); return }
+    if (field === 'parallel' && canRun(ctx) && tab?.kind === 'suite' && !tab.busy) {
+      tab.parallel = widths.includes(Number(value)) ? Number(value) : 1
+      return render(true)
+    }
     if (field === 'op' || field === 'enabled') {
-      if (updateOption(tab, index, field, field === 'enabled' ? checked : value)) render(true)
+      if (updateOption(tab, index, field, field === 'enabled' ? checked : value, event.target.dataset)) render(true)
       return
     }
     if (!tab || ctx.readonly || tab.busy || !['source', 'stop'].includes(field)) return
@@ -931,6 +954,15 @@ export function mountAutomation(root, ctx) {
       else if (act === 'settings' && tab?.kind === 'scene') {
         tab.settings = tab.settings === Number(index) ? undefined : Number(index)
         return render(true)
+      } else if (['add-group', 'add-term', 'delete-group', 'delete-term', 'ungroup'].includes(act)) {
+        if (!updateOption(tab, index, act, null, button.dataset)) return
+        render(true)
+        if (act.startsWith('add-')) {
+          const groups = tab.draft.options[Number(index)].groups
+          const g = act === 'add-group' ? groups.length - 1 : Number(button.dataset.group)
+          root.querySelector(`[data-field="variable"][data-group="${g}"][data-term="${groups[g].length - 1}"]`)?.focus()
+        }
+        return
       } else if (act === 'reset') {
         if (updateOption(tab, index, 'reset')) render(true)
         return
@@ -973,11 +1005,11 @@ export function mountAutomation(root, ctx) {
           if (tab.settings === i) tab.settings = undefined
           else if (tab.settings > i) tab.settings--
         } else if (act === 'up' || act === 'down') {
-          moveStep(tab, i, i + (act === 'up' ? -1 : 1))
+          return reorder(tab, i, i + (act === 'up' ? -1 : 1), true)
         } else return
         tab.dirty = true
       }
-      render(['up', 'down', 'remove', 'add'].includes(act))
+      render(['remove', 'add'].includes(act))
       root.querySelector('.au-tab.au-active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
       if (['new-data', 'new-scene', 'new-suite'].includes(act)) root.querySelector('[data-field="name"]').select()
       if (act === 'pick') root.querySelector('[data-field="pick"]')?.focus()
