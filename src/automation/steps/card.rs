@@ -186,11 +186,12 @@ pub(super) fn draw(
     }
     ui.hit(enabled, view(Action::ToggleStep(i)));
     let controls = card.right() - 99.;
-    let pill = rules::disclosure(ui, controls - 9., mid, i, opt, opened, error.as_deref());
+    let (left, pill_y) = branches::caption(ui, controls - 9., mid, scene, i);
+    let pill = rules::disclosure(ui, controls - 9., pill_y, i, opt, opened, error.as_deref());
     let open = r(
         enabled.right(),
         mid - 29.,
-        pill.x - enabled.right() - 8.,
+        left.min(pill.x) - enabled.right() - 8.,
         58.,
     );
     if let Some((idx, item)) = req {
@@ -228,6 +229,7 @@ pub(super) fn draw(
                 rules::panel(
                     ui,
                     panel,
+                    scene,
                     i,
                     opt,
                     editor.invalid(scene, i),

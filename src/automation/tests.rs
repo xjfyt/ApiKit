@@ -675,3 +675,255 @@ fn grouped_rule_inputs_and_variable_picker_remain_reachable_at_minimum_size() {
     );
     assert!(app.io.hits.rect_of(&last).is_none());
 }
+
+#[test]
+fn grouped_branch_cannot_be_orphaned_by_reset_reorder_or_delete() {
+    use Action::*;
+    let (mut auto, mut p) = fixture();
+    for action in [
+        Append(1),
+        Append(0),
+        EditStep(0),
+        StepCondition(0, "exists"),
+    ] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    change(
+        &Field::Step(0, StepField::Variable),
+        "sku".into(),
+        &mut auto,
+        &mut p,
+    );
+    for action in [
+        Group(0, GroupAction::Start),
+        EditStep(1),
+        StepCondition(1, "else"),
+    ] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    validate(&auto, &p).unwrap();
+    for action in [
+        Group(1, GroupAction::Start),
+        ToggleLoop(1),
+        Down(0),
+        Up(1),
+        MoveStep(2, 1),
+        Remove(0),
+        Remove(1),
+    ] {
+        assert!(apply(action, &mut auto, &mut p).is_err());
+    }
+    change(
+        &Field::Step(1, StepField::Variable),
+        "stale".into(),
+        &mut auto,
+        &mut p,
+    );
+    assert!(p.scenarios[0].options[1].variable.is_empty());
+    apply(EditStep(0), &mut auto, &mut p).unwrap();
+    for action in [ResetStep(0), Group(0, GroupAction::Remove(0, 0))] {
+        assert!(apply(action, &mut auto, &mut p).is_err());
+    }
+    apply(Group(0, GroupAction::Flatten), &mut auto, &mut p).unwrap();
+    assert!(apply(StepCondition(0, ""), &mut auto, &mut p).is_err());
+    assert_eq!(p.scenarios[0].options[0].op, "exists");
+    // Explicitly unlinking is always possible, even after disabling the IF.
+    for action in [
+        ToggleStep(0),
+        EditStep(1),
+        StepCondition(1, ""),
+        Remove(0),
+        Down(0),
+    ] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    validate_save(&auto, &p).unwrap();
+    assert_eq!(auto.flow.opened, Some(1));
+}
+
+#[test]
+fn loop_drafts_guard_range_boundaries_and_follow_the_occurrence() {
+    use Action::*;
+    let (mut auto, mut p) = fixture();
+    for action in [
+        Append(1),
+        Append(0),
+        Append(1),
+        Append(0),
+        EditStep(1),
+        StepCondition(1, "eq"),
+        PickVariable(1, "sku".into()),
+        EditStep(2),
+        StepCondition(2, "else"),
+        EditStep(1),
+        ToggleLoop(1),
+    ] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    let opt = &p.scenarios[0].options[1];
+    assert_eq!((opt.loop_steps, opt.loop_count), (2, 2));
+    let end = Field::Step(1, StepField::LoopEnd);
+    for value in ["", "1", "2", "6", "99999999999999999999999999999999999"] {
+        change(&end, value.into(), &mut auto, &mut p);
+        assert_eq!(p.scenarios[0].options[1].loop_steps, 2);
+        assert!(validate_save(&auto, &p).is_err());
+        assert!(validate(&auto, &p).is_err());
+    }
+    change(&end, "4".into(), &mut auto, &mut p);
+    apply(EditStep(3), &mut auto, &mut p).unwrap();
+    assert!(apply(ToggleLoop(3), &mut auto, &mut p).is_err());
+    for action in [EditStep(4), ToggleLoop(4), EditStep(1)] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    change(&end, "5".into(), &mut auto, &mut p);
+    assert!(validate_save(&auto, &p).unwrap_err().contains("重叠"));
+    change(&end, "4".into(), &mut auto, &mut p);
+    let rounds = Field::Step(1, StepField::LoopCount);
+    change(&rounds, "100".into(), &mut auto, &mut p);
+    validate_save(&auto, &p).unwrap();
+    for value in ["", "1", "101"] {
+        change(&rounds, value.into(), &mut auto, &mut p);
+        assert_eq!(p.scenarios[0].options[1].loop_count, 100);
+        assert!(validate_save(&auto, &p).is_err());
+    }
+    apply(MoveStep(0, 4), &mut auto, &mut p).unwrap();
+    assert_eq!(auto.flow.opened, Some(0));
+    assert!(validate_save(&auto, &p).unwrap_err().contains("第 1 步"));
+    assert!(apply(Remove(2), &mut auto, &mut p).is_err());
+    apply(ToggleLoop(0), &mut auto, &mut p).unwrap();
+    assert_eq!(p.scenarios[0].options[0].loop_steps, 0);
+    apply(Remove(2), &mut auto, &mut p).unwrap();
+    validate_save(&auto, &p).unwrap();
+}
+
+#[test]
+fn loop_and_else_do_not_cross_an_existing_boundary() {
+    use Action::*;
+    let (mut auto, mut p) = fixture();
+    for action in [
+        Append(1),
+        EditStep(0),
+        StepCondition(0, "exists"),
+        PickVariable(0, "sku".into()),
+        ToggleLoop(0),
+        EditStep(1),
+    ] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    assert!(apply(StepCondition(1, "else"), &mut auto, &mut p).is_err());
+    apply(EditStep(0), &mut auto, &mut p).unwrap();
+    change(
+        &Field::Step(0, StepField::LoopEnd),
+        "2".into(),
+        &mut auto,
+        &mut p,
+    );
+    for action in [EditStep(1), StepCondition(1, "else"), ToggleGraph] {
+        apply(action, &mut auto, &mut p).unwrap();
+    }
+    assert!(auto.graph);
+    assert!(apply(EditStep(0), &mut auto, &mut p).is_err());
+    assert!(apply(GraphStep(usize::MAX), &mut auto, &mut p).is_err());
+    validate(&auto, &p).unwrap();
+    apply(GraphStep(0), &mut auto, &mut p).unwrap();
+    assert!(!auto.graph && auto.flow.reveal);
+    assert_eq!(auto.flow.opened, Some(0));
+    assert!(modifies(&ToggleLoop(1)) && !modifies(&GraphStep(0)) && !modifies(&ToggleGraph));
+}
+
+#[test]
+fn loop_inputs_and_else_unlink_fit_at_minimum_window_size() {
+    use crate::tests::{fixture as desktop, snap};
+    use Action::*;
+    use folio_render::Renderer;
+    let (_rt, mut app) = desktop();
+    app.work.motion = false;
+    app.act(A::Nav(1));
+    app.act(A::Scene(0));
+    app.act(A::Theme(crate::theme::Mode::Light));
+    for action in [
+        EditStep(1),
+        StepCondition(1, "exists"),
+        PickVariable(1, "itemId".into()),
+        EditStep(2),
+    ] {
+        app.act(view(action));
+    }
+    let mut desktop = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    snap(&mut desktop, &mut app, "automation-branch-bind");
+    let click = |app: &mut crate::App, action| {
+        let b = app.io.hits.rect_of(&view(action)).unwrap();
+        let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5);
+        app.moved(x, y);
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+    };
+    click(&mut app, StepCondition(2, "else"));
+    app.act(view(EditStep(1)));
+    app.act(view(ToggleLoop(1)));
+    app.work
+        .change(&F::Auto(Field::Step(1, StepField::LoopCount)), "3".into());
+    snap(&mut desktop, &mut app, "automation-loop");
+    let head = &app.work.p().scenarios[0].options[1];
+    assert_eq!((head.loop_steps, head.loop_count), (2, 3));
+    let mut narrow = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.act(A::Theme(crate::theme::Mode::Dark));
+    snap(&mut narrow, &mut app, "automation-loop-dark");
+    let pos = |a: A| app.io.hits.rect_of(&a).unwrap();
+    let input = |k| pos(A::Focus(F::Auto(Field::Step(1, k))));
+    let end = input(StepField::LoopEnd);
+    let count = input(StepField::LoopCount);
+    assert!(end.right() < count.x && end.h >= 30. && count.h >= 30.);
+    assert!(pos(view(ToggleLoop(1))).right() < end.x);
+    assert!(input(StepField::Delay).bottom() < end.y);
+    assert!(pos(view(ToggleGraph)).right() < pos(A::Save).x);
+    app.act(view(EditStep(2)));
+    snap(&mut narrow, &mut app, "automation-else-dark");
+    assert!(app.io.hits.rect_of(&view(ToggleLoop(2))).is_none());
+    click(&mut app, StepCondition(2, ""));
+    assert!(app.work.p().scenarios[0].options[2].op.is_empty());
+}
+
+#[test]
+fn dragging_into_a_branch_pair_preserves_the_order_and_editor() {
+    use crate::tests::{fixture as desktop, snap};
+    use Action::*;
+    use folio_render::Renderer;
+    let (_rt, mut app) = desktop();
+    app.work.motion = false;
+    app.act(A::Nav(1));
+    app.act(A::Scene(0));
+    app.act(A::Theme(crate::theme::Mode::Light));
+    for action in [
+        EditStep(1),
+        StepCondition(1, "exists"),
+        PickVariable(1, "itemId".into()),
+        EditStep(2),
+        StepCondition(2, "else"),
+    ] {
+        app.act(view(action));
+    }
+    let mut screen = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    snap(&mut screen, &mut app, "automation-drag-branch-ready");
+    let before = app.work.p().scenarios[0].steps.clone();
+    let handle = |i| app.io.hits.rect_of(&view(DragStep(i))).unwrap();
+    let a = handle(0);
+    let b = handle(1);
+    let x = a.x + a.w * 0.5;
+    let y = a.y + a.h * 0.5;
+    let destination = b.y + b.h * 0.5 + 2.;
+    app.moved(x, y);
+    app.pointer_down(x, y);
+    app.moved(x, destination);
+    snap(&mut screen, &mut app, "automation-drag-branch-blocked");
+    app.pointer_up(x, destination);
+    assert!(
+        app.work
+            .toast
+            .as_ref()
+            .is_some_and(|(text, _)| text.contains("ELSE"))
+    );
+    assert_eq!(app.work.p().scenarios[0].steps, before);
+    assert_eq!(app.work.auto.flow.opened, Some(2));
+    assert!(!app.work.auto.cancel_drag());
+}

@@ -3,6 +3,7 @@
 use super::*;
 use apikit_core::Request;
 
+mod branches;
 mod card;
 mod groups;
 mod rules;
@@ -192,6 +193,7 @@ pub(super) fn draw(
     if area.w > 488. {
         let details = r(x + 80., y + 72., area.w - 204., 32.);
         let plan = auto.flow.planned(project, scene);
+        let invalid = plan.is_err();
         let (label, color) = match plan {
             Ok(0) if n > 0 => ("全部步骤已停用".to_owned(), MUTED),
             Ok(max) => {
@@ -203,7 +205,7 @@ pub(super) fn draw(
                     .map(|t| format!("    ·    {}", t.name))
                     .unwrap_or_default();
                 (
-                    format!("{n} 步  ×  {rows} 行    ·    最多 {max} 次请求{source}"),
+                    format!("{n} 步  ×  {rows} 行    ·    请求预算上限 {max} 次{source}"),
                     MUTED,
                 )
             }
@@ -218,7 +220,11 @@ pub(super) fn draw(
         );
         ui.hit(details, view(Action::Page(1)));
         if ui.hover(details) {
-            ui.io.hint = "配置测试数据".into();
+            ui.io.hint = if invalid {
+                label
+            } else {
+                "预检计入全部数据行、循环、重复次数和两个分支。点击配置测试数据。".into()
+            };
         }
     }
     if !project.requests.is_empty() && n > 0 {
@@ -332,7 +338,7 @@ pub(super) fn draw(
         SOFT,
         false,
     );
-    auto.drag.paint(ui, auto.offset);
+    auto.drag.paint(ui, auto.offset, scene);
     ui.clip = prev;
     ui.scrollbar(r(area.x, area.y, area.w + 6., area.h), h, auto.offset);
 }

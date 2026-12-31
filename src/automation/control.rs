@@ -19,6 +19,7 @@ pub fn change(field: &Field, value: String, auto: &mut Automation, project: &mut
     match field {
         Field::Step(i, kind) => {
             if auto.page == 0
+                && !auto.graph
                 && let Some(scene) = project.scenarios.get_mut(auto.scene)
             {
                 auto.flow.change(scene, *i, *kind, value);
@@ -323,6 +324,19 @@ pub fn apply(action: Action, auto: &mut Automation, p: &mut Project) -> Result<(
         Inspect(i) => auto.selected = (auto.selected != Some(i)).then_some(i),
         TrendFailures => auto.trend_failures = !auto.trend_failures,
         TrendReport(id) => report::select_related(auto, p, &id)?,
+        ToggleGraph if auto.page == 0 && p.scenarios.get(auto.scene).is_some() => {
+            let graph = !auto.graph;
+            auto.page(0);
+            auto.graph = graph;
+        }
+        GraphStep(i) if auto.page == 0 && auto.graph => {
+            let scene = p.scenarios.get_mut(auto.scene).ok_or("请选择场景")?;
+            if i >= scene.steps.len() {
+                return Err("步骤已发生变化，请重新选择".into());
+            }
+            auto.page(0);
+            auto.flow.apply(scene, EditStep(i))?;
+        }
         DragStep(_) => {}
         OnlyFailed => {
             auto.only_failed = !auto.only_failed;
@@ -362,7 +376,7 @@ pub fn apply(action: Action, auto: &mut Automation, p: &mut Project) -> Result<(
                     auto.offset = f32::MAX;
                 }
                 StopOnFail => scene.stop_on_fail = !scene.stop_on_fail,
-                edit if auto.page == 0 => auto.flow.apply(scene, edit)?,
+                edit if auto.page == 0 && !auto.graph => auto.flow.apply(scene, edit)?,
                 _ => return Err("步骤已发生变化，请重新选择".into()),
             }
         }

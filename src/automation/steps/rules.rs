@@ -2,7 +2,7 @@
 use super::*;
 use apikit_core::StepOptions;
 
-pub(super) const BASE: f32 = 126.;
+pub(super) const BASE: f32 = 168.;
 
 pub(super) fn height(opt: Option<&StepOptions>) -> f32 {
     BASE + opt.map_or(0., groups::height)
@@ -14,13 +14,31 @@ pub(super) fn input(ui: &mut Ui, b: Rect, field: Field, value: &str, hint: &str,
     ui.input(b, F::Auto(field), value, hint, false, false);
 }
 
-fn condition(ui: &mut Ui, b: Rect, i: usize, opt: &StepOptions) {
+fn condition(ui: &mut Ui, b: Rect, scene: &Scenario, i: usize, opt: &StepOptions) {
     ui.text(r(b.x, b.y, 60., b.h), "执行条件", 12.8, MUTED, false);
     if opt.op == "groups" {
         groups::draw(ui, b, i, opt);
         return;
     }
     let more = r(b.right() - 87., b.y, 87., b.h);
+    if opt.op == "else" {
+        let tag = r(b.x + 72., b.y, 110., b.h);
+        ui.fill(tag, BLUE.alpha(0.09), 8.);
+        ui.center(tag, "否则 · ELSE", 12.8, BLUE, true);
+        let description = r(tag.right() + 13., b.y, more.x - tag.right() - 20., b.h);
+        let text = if i == 0 {
+            "缺少对应的 IF 条件".into()
+        } else {
+            format!("第 {i} 步条件不成立时执行")
+        };
+        ui.text(description, &text, 12.6, INK, false);
+        if ui.hover(more) {
+            ui.fill(more, PALE, 8.);
+        }
+        ui.center(more, "解除分支", 12.7, ACCENT, true);
+        ui.hit(more, view(Action::StepCondition(i, "")));
+        return;
+    }
     groups::mode(ui, more, "条件组", i, GroupAction::Start);
     let b = r(b.x, b.y, b.w - 96., b.h);
     let menu = r(b.x + 72., b.y, 110., b.h);
@@ -37,6 +55,13 @@ fn condition(ui: &mut Ui, b: Rect, i: usize, opt: &StepOptions) {
         };
         choices.push((format!("{mark}{name}"), view(Action::StepCondition(i, op))));
     }
+    let can_else = flow::allow_else(scene, i).is_ok();
+    if can_else {
+        choices.push((
+            "否则（ELSE）".into(),
+            view(Action::StepCondition(i, "else")),
+        ));
+    }
     ui.text(menu.inset(11., 0.), label, 13., INK, true);
     ui.icon(r(menu.right() - 25., b.y + 8., 16., 16.), "down", MUTED);
     ui.hit(menu, A::Select(choices));
@@ -44,6 +69,23 @@ fn condition(ui: &mut Ui, b: Rect, i: usize, opt: &StepOptions) {
     let x = menu.right() + 10.;
     let width = b.right() - x;
     if opt.op.is_empty() {
+        if can_else {
+            let bind = r(x, b.y, width.min(200.), b.h);
+            ui.fill(
+                bind,
+                BLUE.alpha(if ui.hover(bind) { 0.14 } else { 0.075 }),
+                8.,
+            );
+            ui.center(
+                bind,
+                &format!("设为第 {i} 步的 ELSE 分支"),
+                12.5,
+                BLUE,
+                true,
+            );
+            ui.hit(bind, view(Action::StepCondition(i, "else")));
+            return;
+        }
         ui.text(
             r(x + 3., b.y, width - 3., b.h),
             "每行数据都会执行此步骤",
@@ -97,6 +139,7 @@ fn condition(ui: &mut Ui, b: Rect, i: usize, opt: &StepOptions) {
 pub(super) fn panel(
     ui: &mut Ui,
     b: Rect,
+    scene: &Scenario,
     i: usize,
     opt: &StepOptions,
     invalid: Option<&flow::Invalid>,
@@ -106,7 +149,7 @@ pub(super) fn panel(
     let y = b.y + 12.;
     let w = b.w - 32.;
     ui.line(x, b.y, w);
-    condition(ui, r(x, y, w, 32.), i, opt);
+    condition(ui, r(x, y, w, 32.), scene, i, opt);
     let second = y + 42. + groups::height(opt);
     let repeat = invalid.and_then(|v| v.repeat.as_deref());
     let delay = invalid.and_then(|v| v.delay.as_deref());
@@ -151,24 +194,58 @@ pub(super) fn panel(
         false,
     );
     let reset = r(b.right() - 103., second, 88., 32.);
+    let paired = flow::has_else(scene, i);
     if ui.hover(reset) {
         ui.fill(reset, PALE, 8.);
-        ui.io.hint = "清除执行条件和等待时间，恢复为执行一次".into();
+        ui.io.hint = if paired {
+            "打开下一步，编辑或解除 ELSE 分支"
+        } else {
+            "清除当前步骤的条件、循环和等待时间，恢复为执行一次"
+        }
+        .into();
     }
-    ui.center(reset, "恢复默认", 12.7, ACCENT, true);
+    ui.center(
+        reset,
+        if paired {
+            "编辑 ELSE"
+        } else {
+            "恢复默认"
+        },
+        12.7,
+        ACCENT,
+        true,
+    );
     let reset_action = view(Action::ResetStep(i));
-    if opt.op == "groups" {
+    if paired {
+        ui.hit(reset, view(Action::EditStep(i + 1)));
+    } else if opt.op == "groups" || flow::looping(opt) || opt.op == "else" {
         ui.hit(
             reset,
-            A::Select(vec![("移除全部条件并恢复默认".into(), reset_action)]),
+            A::Select(vec![("清除本步规则并恢复默认".into(), reset_action)]),
         );
     } else {
         ui.hit(reset, reset_action);
     }
+    let third = second + 42.;
+    branches::loop_row(ui, r(x, third, w, 32.), scene, i, opt, invalid);
     let (note, color) = if let Some(msg) = error {
         (msg, RED)
+    } else if opt.disabled && paired {
+        ("此 IF 已停用，对应的 ELSE 也会跳过。", MUTED)
+    } else if opt.disabled && flow::looping(opt) {
+        ("已停用本步请求，循环中的其他步骤仍按设置执行。", MUTED)
     } else if opt.disabled {
         ("此步骤已停用。勾选步骤后，以上规则生效。", MUTED)
+    } else if opt.op == "else" {
+        (
+            "按上一条 IF 进入时的判断执行。IF 停用时，ELSE 也会跳过。",
+            MUTED,
+        )
+    } else if flow::looping(opt) || flow::loop_owner(scene, i).is_some() {
+        (
+            "每轮重新判断条件，沿用上一轮提取的变量。执行次数只作用于当前步骤。",
+            MUTED,
+        )
     } else if !opt.op.is_empty() {
         (
             "每行只判断一次条件，满足时按次数执行，每次请求前先等待。",
@@ -177,7 +254,7 @@ pub(super) fn panel(
     } else {
         ("执行 1 至 100 次，每次请求前最多等待 60,000 毫秒。", MUTED)
     };
-    ui.text(r(x, second + 36., w, 22.), note, 12., color, false);
+    ui.text(r(x, third + 36., w, 22.), note, 12., color, false);
 }
 
 pub(super) fn disclosure(
@@ -192,7 +269,7 @@ pub(super) fn disclosure(
     let mut parts = Vec::new();
     if opt.op == "groups" {
         parts.push(format!("{} 组", opt.groups.len()));
-    } else if !opt.op.is_empty() {
+    } else if !opt.op.is_empty() && opt.op != "else" {
         parts.push("条件".to_owned());
     }
     if opt.repeat > 1 {
@@ -214,7 +291,9 @@ pub(super) fn disclosure(
     };
     let width = (ui.width(&text, 12.3) + 60.).clamp(113., 210.);
     let b = r(right - width, mid - 15., width, 30.);
-    let active = ui.hover(b) || opened || !parts.is_empty() && !opt.disabled;
+    let active = ui.hover(b)
+        || opened
+        || (!parts.is_empty() || opt.op == "else" || flow::looping(opt)) && !opt.disabled;
     let c = if error.is_some() {
         RED
     } else if active {
@@ -236,7 +315,7 @@ pub(super) fn disclosure(
     );
     if ui.hover(b) {
         ui.io.hint = error
-            .unwrap_or("设置执行条件、执行次数和每次请求前的等待时间")
+            .unwrap_or("设置 IF / ELSE、循环区段、执行次数和等待时间")
             .into();
     }
     ui.hit(b, view(Action::EditStep(i)));

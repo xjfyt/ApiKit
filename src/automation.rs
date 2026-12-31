@@ -4,6 +4,7 @@ mod control;
 mod data;
 mod drag;
 mod flow;
+mod graph;
 mod grid;
 mod report;
 mod steps;
@@ -35,6 +36,7 @@ pub struct Automation {
     drafts: HashMap<Source, Draft>,
     drag: drag::Drag,
     flow: flow::Editor,
+    graph: bool,
     report_id: String,
     selected: Option<usize>,
     only_failed: bool,
@@ -64,6 +66,7 @@ impl Automation {
         self.table = false;
         self.delete_target = None;
         self.flow.collapse();
+        self.graph = false;
     }
 
     pub fn open_scene(&mut self, index: usize) {
@@ -114,6 +117,8 @@ pub enum Action {
     Column(usize),
     NewRow,
     Append(usize),
+    ToggleGraph,
+    GraphStep(usize),
     DragStep(usize),
     MoveStep(usize, usize),
     Up(usize),
@@ -121,6 +126,7 @@ pub enum Action {
     Remove(usize),
     EditStep(usize),
     ToggleStep(usize),
+    ToggleLoop(usize),
     StepCondition(usize, &'static str),
     ChooseVariable(usize),
     ChooseClause(usize, usize, usize),
@@ -158,6 +164,7 @@ pub fn modifies(action: &Action) -> bool {
             | Action::Down(_)
             | Action::Remove(_)
             | Action::ToggleStep(_)
+            | Action::ToggleLoop(_)
             | Action::StepCondition(_, _)
             | Action::PickVariable(_, _)
             | Action::ResetStep(_)
@@ -215,6 +222,23 @@ fn section_tabs(
                 selected,
             );
             ui.hit(b, view(Action::Page(index)));
+        }
+        if active == 0
+            && auto.delete_target.is_none()
+            && project.scenarios.get(auto.scene).is_some()
+        {
+            let (icon, label) = if auto.graph {
+                ("list", "步骤列表")
+            } else {
+                ("automation", "流程图")
+            };
+            let action = view(Action::ToggleGraph);
+            let left = bar.right() + 10.;
+            if area.right() - MARGIN - 210. - left >= 98. {
+                ui.button(r(left, bar.y, 98., bar.h), label, icon, false, action);
+            } else {
+                ui.tool(r(left, bar.y, 32., bar.h), icon, action, label);
+            }
         }
     }
     let x = area.right() - MARGIN;
@@ -340,6 +364,8 @@ pub fn draw(
     } else if let Some(scene) = project.scenarios.get(auto.scene) {
         if auto.page == 1 {
             data::draw(ui, body, auto, scene, project);
+        } else if auto.graph {
+            graph::draw(ui, body, auto, scene, project, running);
         } else {
             steps::draw(ui, body, auto, scene, project, running);
         }

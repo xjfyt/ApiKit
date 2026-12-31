@@ -69,6 +69,7 @@ impl Layout {
 fn current(w: &Work) -> Option<&Scenario> {
     if w.nav != 1
         || w.auto.page != 0
+        || w.auto.graph
         || w.suites.open
         || w.running.is_some()
         || w.modal.is_some()
@@ -158,7 +159,7 @@ impl Drag {
         }
     }
 
-    pub(super) fn paint(&self, ui: &mut Ui, offset: f32) {
+    pub(super) fn paint(&self, ui: &mut Ui, offset: f32, scene: &Scenario) {
         let Some(h) = self.held.as_ref().filter(|h| h.active) else {
             return;
         };
@@ -175,11 +176,13 @@ impl Drag {
             return;
         }
         let line = line.clamp(area.y + 4., area.bottom() - 4.);
-        ui.fill(r(area.x + 17., line - 1.3, area.w - 27., 2.6), ACCENT, 1.3);
-        ui.fill(r(area.x + 13., line - 4., 8., 8.), ACCENT, 4.);
+        let reason = flow::can_move(scene, h.from, to).err();
+        let tint = if reason.is_some() { RED } else { ACCENT };
+        ui.fill(r(area.x + 17., line - 1.3, area.w - 27., 2.6), tint, 1.3);
+        ui.fill(r(area.x + 13., line - 4., 8., 8.), tint, 4.);
         // Anchor the label to the gap, leaving the destination's name and
         // method visible even when dragging directly over its handle.
-        let label = format!("第 {} 步  →  第 {} 步", h.from + 1, to + 1);
+        let label = reason.unwrap_or_else(|| format!("第 {} 步  →  第 {} 步", h.from + 1, to + 1));
         let width = (ui.width(&label, 12.5) + 26.).min(area.w - 54.);
         let badge = r(
             area.x + 45.,
@@ -188,7 +191,7 @@ impl Drag {
             28.,
         );
         ui.glass(badge, 10.);
-        ui.fill(badge, ACCENT, 10.);
+        ui.fill(badge, tint, 10.);
         ui.center(badge, &label, 12.5, Color::hex(0xfefeff), true);
     }
 }
