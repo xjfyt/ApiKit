@@ -132,7 +132,7 @@ fn offscreen_visible_field_exposes_an_assertion_action() {
                 clip: area,
                 io: state,
             };
-            draw(&mut ui, area, &mut viewer, None, &req, false, None);
+            draw(&mut ui, area, &mut viewer, None, &req, false, None, &[]);
         });
     };
     paint(&mut state, (-1., -1.));

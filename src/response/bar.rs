@@ -17,6 +17,7 @@ pub(super) fn draw(
     res: Option<&Response>,
     req: &Request,
     running: bool,
+    peers: bool,
 ) -> f32 {
     let ready = res.is_some() || (!running && !req.example.is_empty());
     let actual = v.page == Page::Actual;
@@ -58,6 +59,8 @@ pub(super) fn draw(
             res.is_some_and(|r| r.llm.is_some()),
         ),
         (Page::Events, "SSE 事件", stream),
+        (Page::Replay, "回放", stream && !running),
+        (Page::Duel, "模型对比", peers && !running),
         (
             Page::Agent,
             "Agent",
@@ -97,6 +100,8 @@ pub(super) fn draw(
             let short = match t.page {
                 Page::Model => "模型",
                 Page::Events => "SSE",
+                Page::Duel => "并排",
+                Page::Compare => "前后",
                 Page::Headers => "头部",
                 Page::Actual => "请求",
                 Page::Checks => "断言",

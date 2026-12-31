@@ -978,6 +978,8 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             response::Page::Model
                 | response::Page::Timing
                 | response::Page::Compare
+                | response::Page::Replay
+                | response::Page::Duel
                 | response::Page::Events
                 | response::Page::Agent
                 | response::Page::Decision
@@ -1027,7 +1029,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
     w.resp_area = r(x, split, b.w, b.bottom() - split);
     let a = w.resp_area;
     w.refresh_preview();
-    let t = w.t();
+    let (t, peers) = w.active_response();
     if t.running.is_none()
         && let Some(draft) = t.draft.as_deref_mut()
     {
@@ -1042,6 +1044,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
         &t.request,
         t.running.is_some(),
         t.sent.as_deref_mut(),
+        &peers,
     );
 }
 fn footer(u: &mut Ui, w: &Work, b: Rect) {

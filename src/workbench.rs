@@ -362,6 +362,29 @@ impl Work {
     pub fn t(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
+    pub fn active_response(&mut self) -> (&mut Tab, Vec<response::Peer<'_>>) {
+        let (before, rest) = self.tabs.split_at_mut(self.active);
+        let (current, after) = rest.split_first_mut().expect("workbench has an active tab");
+        let peers = if current.running.is_none()
+            && current.response.as_ref().is_some_and(|r| r.llm.is_some())
+        {
+            before
+                .iter()
+                .chain(after.iter())
+                .filter_map(|t| {
+                    let res = t.response.as_ref()?;
+                    (t.running.is_none() && res.llm.is_some()).then(|| response::Peer {
+                        uid: &t.uid,
+                        name: t.name(),
+                        res,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (current, peers)
+    }
     pub fn notice(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), Instant::now()))
     }
@@ -389,7 +412,11 @@ impl Work {
         Ok(())
     }
     fn select_tab(&mut self, i: usize) {
+        if let Some(old) = self.tabs.get_mut(self.active) {
+            old.view.pause_replay();
+        }
         self.active = i;
+        response::budget::trim(&mut self.tabs, self.active);
         self.nav = 0;
         self.expanded = false;
         self.reveal_tab = true
@@ -404,8 +431,16 @@ impl Work {
         self.tabs.push(t);
         self.select_tab(self.tabs.len() - 1);
     }
+    fn invalidate_peers(&mut self) {
+        for tab in &mut self.tabs {
+            tab.view.peers_changed();
+        }
+    }
     fn close(&mut self, i: usize) {
         let t = self.tabs.remove(i);
+        if t.response.as_ref().is_some_and(|r| r.llm.is_some()) {
+            self.invalidate_peers();
+        }
         if let Some((_, token)) = t.running {
             token.cancel()
         }
@@ -510,6 +545,14 @@ impl Work {
         let Some(proxy) = self.proxy.clone() else {
             return Err("当前未连接桌面窗口".into());
         };
+        if self
+            .tab()
+            .response
+            .as_ref()
+            .is_some_and(|r| r.llm.is_some())
+        {
+            self.invalidate_peers();
+        }
         let tab = self.t();
         tab.view
             .begin(tab.response.take().as_ref(), tab.draft.is_some());
@@ -875,6 +918,7 @@ impl Work {
                 self.reveal_tab = true;
             }
             A::Nav(n) => {
+                self.t().view.pause_replay();
                 if self.nav == 1 && self.scene_dirty {
                     self.save_project()?
                 }
@@ -960,8 +1004,21 @@ impl Work {
             A::Resp(a) => {
                 let copied = matches!(
                     a,
-                    response::Action::Copy | response::Action::Events(response::EventAction::Copy)
+                    response::Action::Copy
+                        | response::Action::Events(response::EventAction::Copy)
+                        | response::Action::Read(
+                            response::ReadAction::CopyValue(_)
+                                | response::ReadAction::CopySelection
+                                | response::ReadAction::CopyLine(_)
+                        )
                 );
+                if a == response::Action::Copy && self.tab().view.page == response::Page::Duel {
+                    let (t, peers) = self.active_response();
+                    let text = t
+                        .view
+                        .duel_text(t.response.as_ref().ok_or("暂无模型输出")?, &peers);
+                    return self.command(A::Copy(text), anchor);
+                }
                 let t = self.t();
                 response::apply(a, &mut t.view, t.response.as_ref(), &mut t.request)?;
                 if copied {

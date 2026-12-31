@@ -1,6 +1,14 @@
 //! Response tabs share a bounded, lazily materialized document. Scrolling and
 //! hover never reparse the full response and only lay out visible lines.
 mod bar;
+pub(crate) mod budget;
+mod duel;
+mod reader;
+mod replay;
+pub use duel::Action as DuelAction;
+pub(crate) use duel::Peer;
+pub use reader::Action as ReadAction;
+pub use replay::Action as ReplayAction;
 mod compare;
 mod document;
 mod events;
@@ -39,6 +47,7 @@ impl Received {
         } else {
             media::prepare(&res).map(Arc::new)
         };
+        budget::compact(&mut res);
         Self { res, media }
     }
 }
@@ -65,10 +74,16 @@ pub enum Page {
     Media,
     Timing,
     Compare,
+    Replay,
+    Duel,
 }
 
 #[derive(Default)]
 pub struct Viewer {
+    reader: reader::Reader,
+    replay: replay::Replay,
+    duel: duel::Panel,
+    touched: Option<std::time::Instant>,
     pub offset: f32,
     pub horizontal: f32,
     pub search: bool,
@@ -108,6 +123,9 @@ pub enum Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Read(ReadAction),
+    Replay(ReplayAction),
+    Duel(DuelAction),
     Tab(Page),
     Section(Section),
     Split,
@@ -150,6 +168,7 @@ impl Viewer {
     }
 
     pub fn receive(&mut self, res: &Response, finished: bool) {
+        self.reader = Default::default();
         if finished {
             self.started = None;
         }
@@ -208,10 +227,40 @@ impl Viewer {
         self.split_ratio = Some(((x - area.x) / area.w.max(1.)).clamp(0., 1.));
     }
 
+    pub fn pause_replay(&mut self) {
+        self.replay.pause();
+        if self.page == Page::Duel {
+            self.document = None;
+        }
+    }
+
+    pub fn peers_changed(&mut self) {
+        self.duel.release_layout();
+        if self.page == Page::Duel {
+            self.invalidate();
+        }
+    }
+
+    pub fn seek_replay(&mut self, x: f32) {
+        self.replay.seek(x);
+    }
+
+    pub fn duel_text(&self, res: &Response, peers: &[Peer<'_>]) -> String {
+        self.duel.text(res, peers)
+    }
+
     pub fn events_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        !self.search
-            && (self.page == Page::Events || self.page == Page::Model && !self.split_off)
-            && self.events.wheel(x, y, dx, dy)
+        if self.search {
+            return false;
+        }
+        match self.page {
+            Page::Duel => self.duel.wheel(x, y, dx, dy),
+            Page::Replay => self.replay.wheel(x, y, dx, dy),
+            Page::Events | Page::Model if self.page == Page::Events || !self.split_off => {
+                self.events.wheel(x, y, dx, dy)
+            }
+            _ => false,
+        }
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
@@ -227,6 +276,7 @@ impl Viewer {
     }
 
     fn invalidate(&mut self) {
+        self.reader = Default::default();
         self.document = None;
         self.current = 0;
         self.selected = None;
@@ -288,6 +338,18 @@ pub fn apply(
     req: &mut Request,
 ) -> Result<(), String> {
     match action {
+        Action::Read(action) => viewer.read_action(
+            action,
+            resp.map_or(req.example.as_str(), |r| r.body.as_str()),
+        )?,
+        Action::Replay(a) => {
+            viewer.replay.apply(a, resp.ok_or("未收到响应")?);
+            viewer.document = None;
+        }
+        Action::Duel(a) => {
+            viewer.duel.apply(a);
+            viewer.document = None;
+        }
         Action::Locate(seq) => {
             let event = resp
                 .and_then(|r| r.stream.events.iter().find(|e| e.seq == seq))
@@ -303,6 +365,7 @@ pub fn apply(
         Action::Tab(page) => {
             viewer.manual_page = true;
             if viewer.page != page {
+                viewer.pause_replay();
                 viewer.page = page;
                 viewer.search = false;
                 viewer.find.clear();
@@ -362,9 +425,19 @@ pub fn apply(
             viewer.invalidate();
         }
         Action::Search => {
+            viewer.pause_replay();
             viewer.manual_page = true;
             viewer.search = !viewer.search;
-            if viewer.page == Page::Model {
+            if matches!(
+                viewer.page,
+                Page::Model
+                    | Page::Replay
+                    | Page::Duel
+                    | Page::Events
+                    | Page::Agent
+                    | Page::Decision
+                    | Page::Media
+            ) {
                 viewer.invalidate();
             }
             if !viewer.search {
@@ -387,7 +460,10 @@ pub fn apply(
                     summary = viewer.events.text(res);
                     &summary
                 }
-                (Page::Events | Page::Agent | Page::Decision | Page::Media, Some(res)) => {
+                (
+                    Page::Events | Page::Agent | Page::Decision | Page::Media | Page::Replay,
+                    Some(res),
+                ) => {
                     summary = viewer.summary(res);
                     &summary
                 }
@@ -428,6 +504,7 @@ pub fn apply(
 impl Viewer {
     fn summary(&self, res: &Response) -> String {
         match self.page {
+            Page::Replay => self.replay.text(res),
             Page::Events => self.events.text(res),
             Page::Agent | Page::Decision => self.insights.text(res, self.page == Page::Decision),
             Page::Media => self
@@ -535,6 +612,7 @@ fn placeholder(ui: &mut Ui<'_, '_>, area: Rect, label: &str, icon: &str) {
 }
 
 /// The caller supplies a fresh viewer when replacing the response.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui<'_, '_>,
     area: Rect,
@@ -543,11 +621,24 @@ pub fn draw(
     req: &Request,
     running: bool,
     sent: Option<&mut crate::snippets::State>,
+    peers: &[Peer<'_>],
 ) {
     let clip = ui.clip;
+    viewer.reader.hide();
     viewer.events.hide();
+    if viewer.page == Page::Duel && peers.is_empty() {
+        viewer.duel.release_layout();
+        viewer.page = if resp.is_some_and(|r| r.llm.is_some()) {
+            Page::Model
+        } else {
+            Page::Raw
+        };
+        viewer.search = false;
+        viewer.find.clear();
+        viewer.invalidate();
+    }
     ui.clip = clip.intersect(area);
-    let mut y = bar::draw(ui, area, viewer, resp, req, running);
+    let mut y = bar::draw(ui, area, viewer, resp, req, running, !peers.is_empty());
     if resp.is_none() && (running || req.example.is_empty()) {
         let body = r(area.x, y, area.w, area.bottom() - y);
         if running {
@@ -570,6 +661,16 @@ pub fn draw(
     let mut area = area;
     if let Some(res) = resp {
         match viewer.page {
+            Page::Duel if !viewer.search => {
+                viewer.duel.draw(ui, below(y), res, peers);
+                ui.clip = clip;
+                return;
+            }
+            Page::Replay if !viewer.search => {
+                viewer.replay.draw(ui, below(y), res, &mut viewer.offset);
+                ui.clip = clip;
+                return;
+            }
             Page::Events if !viewer.search => {
                 viewer.events.draw(ui, below(y), res, running, false);
                 ui.clip = clip;
@@ -598,16 +699,28 @@ pub fn draw(
             }
             Page::Model if res.llm.is_some() => {
                 y = model::header(ui, below(y), viewer, res, running);
-                if !viewer.search && !viewer.split_off && !res.stream.is_empty() {
+                let blend = ui
+                    .slide(
+                        "stream-reveal",
+                        r(if viewer.split_off { 0. } else { 1. }, 0., 0., 0.),
+                    )
+                    .x;
+                if !viewer.search && blend > 0. && !res.stream.is_empty() {
                     let pad = area.w.min(600.) * 0.46;
                     let min_right = (area.w * 0.5).min(312.);
                     let left = (area.w * viewer.split_ratio.unwrap_or(0.59))
                         .clamp(pad, area.w - min_right)
                         .round();
-                    let x = area.x + left;
+                    let x = area.right() - ((area.w - left) * blend).round();
                     let h = (area.bottom() - y - 4.).max(0.);
-                    let side = r(x + 4., y, (area.right() - x - 10.).max(0.), h);
-                    viewer.events.draw(ui, side, res, running, true);
+                    let side = r(x + 4., y, (area.w - left - 10.).max(0.), h);
+                    if blend < 1. {
+                        ui.layer(side.intersect(ui.clip), blend, |u| {
+                            viewer.events.draw(u, side, res, running, true)
+                        });
+                    } else {
+                        viewer.events.draw(ui, side, res, running, true);
+                    }
                     let grip = r(x - 4., y, 8., h);
                     let hot = ui.hover(grip) || ui.io.pressed == Some(A::ResizeEvents);
                     ui.fill(
@@ -624,7 +737,7 @@ pub fn draw(
                     if hot {
                         ui.io.hint = "拖动调整正文与 SSE 的宽度".into();
                     }
-                    area.w = left;
+                    area.w = x - area.x;
                     ui.clip = ui.clip.intersect(area);
                 }
                 if !viewer.search && matches!(viewer.section, Section::Answer | Section::Reasoning)
@@ -660,9 +773,11 @@ pub fn draw(
     }
     if viewer.document.is_none() {
         viewer.document = Some(match (viewer.page, resp) {
-            (Page::Events | Page::Decision | Page::Agent | Page::Media, Some(res)) => {
-                Document::plain(&viewer.summary(res))
-            }
+            (Page::Duel, Some(res)) => Document::plain(&viewer.duel_text(res, peers)),
+            (
+                Page::Events | Page::Decision | Page::Agent | Page::Media | Page::Replay,
+                Some(res),
+            ) => Document::plain(&viewer.summary(res)),
             (Page::Model, Some(res)) => Document::plain(model::source(res, viewer.section)),
             (Page::Timing, Some(res)) => Document::plain(&timing::text(res)),
             (Page::Compare, _) => Document::plain(viewer.comparison.text()),
