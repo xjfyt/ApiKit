@@ -5,7 +5,8 @@ use apikit_core::Request;
 
 const ROW: f32 = 78.;
 
-fn selector(p: &Project) -> A {
+pub(super) fn selector(p: &Project, single: bool) -> A {
+    let modules: HashMap<_, _> = p.modules.iter().map(|m| (&m.id, &m.name)).collect();
     let choices = p
         .requests
         .iter()
@@ -16,12 +17,29 @@ fn selector(p: &Project) -> A {
             } else {
                 &req.name
             };
-            let label = if req.folder.is_empty() {
-                format!("{}   {name}", req.method)
-            } else {
-                format!("{}   {} / {name}", req.method, req.folder)
-            };
-            (label, view(Action::Append(i)))
+            let group = modules.get(&req.module_id).map_or("", |v| v.as_str());
+            let path = [
+                group,
+                if req.quick {
+                    "快捷请求"
+                } else {
+                    &req.folder
+                },
+                name,
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+            let label = format!("{}   {path}", req.method);
+            (
+                label,
+                view(if single {
+                    Action::Single(i)
+                } else {
+                    Action::Append(i)
+                }),
+            )
         })
         .collect();
     A::Select(choices)
@@ -167,9 +185,14 @@ pub(super) fn draw(
     let y = area.y;
     let right = area.right();
     let n = scene.steps.len();
-    let rows = scene.data.len().max(1);
+    let rows = runner::scenario_data(project, scene).map(|v| v.len().max(1));
     ui.text(r(x, y + 16., 65., 34.), "场景名称", 13., MUTED, false);
-    let input = r(x + 69., y + 16., (area.w - 318.).clamp(104., 355.), 34.);
+    let input = r(
+        x + 69.,
+        y + 16.,
+        ((area.w - 370.) * 0.59).clamp(104., 355.),
+        34.,
+    );
     ui.fill(input, BACK, 9.);
     ui.border(input, LINE, 9.);
     ui.input(
@@ -191,12 +214,32 @@ pub(super) fn draw(
             "场景操作",
         );
     }
-    if !running && auto.delete_target.as_ref() == Some(&scene.id) {
+    let folder = r(
+        input.right() + 44.,
+        input.y,
+        (right - 224. - input.right() - 44.).min(264.),
+        input.h,
+    );
+    ui.fill(folder, BACK, 9.);
+    ui.border(folder, LINE, 9.);
+    ui.icon(r(folder.x + 9., folder.y + 9., 16., 16.), "folder", SOFT);
+    ui.input(
+        r(folder.x + 24., folder.y, folder.w - 24., folder.h),
+        F::Auto(Field::Folder),
+        &scene.folder,
+        "目录名称（可选）",
+        false,
+        false,
+    );
+    if ui.hover(folder) {
+        ui.io.hint = "使用相同的目录名称，将场景分组显示在侧栏中".into();
+    }
+    if !running && auto.delete_target.as_ref() == Some(&Source::Scene(scene.id.clone())) {
         let confirm = r(x, y + 70., area.w, 56.);
         ui.fill(confirm, RED.alpha(0.06), 12.);
         ui.text(
             r(x + 15., y + 70., area.w - 212., 56.),
-            "删除当前场景和测试数据？原接口与历史报告将保留。",
+            "删除场景和内嵌数据？原接口、静态数据和报告将保留。",
             13.,
             INK,
             true,
@@ -252,16 +295,36 @@ pub(super) fn draw(
     }
     ui.text(r(x, y + 72., 94., 32.), "测试步骤", 16., INK, true);
     if area.w > 488. {
+        let details = r(x + 80., y + 72., area.w - 204., 32.);
+        let (label, color) = match rows {
+            Ok(rows) => {
+                let source = project
+                    .datasets
+                    .iter()
+                    .find(|t| t.id == scene.dataset_id)
+                    .map(|t| format!("    ·    {}", t.name))
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{n} 步  ×  {rows} 轮    ·    预计 {} 次请求{source}",
+                        n.saturating_mul(rows)
+                    ),
+                    MUTED,
+                )
+            }
+            Err(error) => (error, RED),
+        };
         ui.text(
-            r(x + 80., y + 72., area.w - 204., 32.),
-            &format!(
-                "{n} 步  ×  {rows} 轮    ·    预计 {} 次请求",
-                n.saturating_mul(rows)
-            ),
+            details,
+            &label,
             12.5,
-            SOFT,
+            if ui.hover(details) { ACCENT } else { color },
             false,
         );
+        ui.hit(details, view(Action::Page(1)));
+        if ui.hover(details) {
+            ui.io.hint = "配置测试数据".into();
+        }
     }
     if !project.requests.is_empty() && n > 0 {
         ui.button(
@@ -269,7 +332,7 @@ pub(super) fn draw(
             "添加步骤",
             "plus",
             false,
-            selector(project),
+            view(Action::Choose(false)),
         );
     }
     let area = r(x, y + 113., area.w, area.h - 120.);
@@ -290,7 +353,7 @@ pub(super) fn draw(
                 "layers",
                 "编排第一个测试步骤",
                 "选择要引用的接口，后置断言和提取规则会一同执行。",
-                Some(("添加步骤", selector(project))),
+                Some(("添加步骤", view(Action::Choose(false)))),
             );
         }
         return;

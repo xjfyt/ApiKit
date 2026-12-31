@@ -1,12 +1,19 @@
 //! Desktop scenario editor. The runner receives the same Project and Scenario
 //! that these controls edit. Invalid drafts never replace a valid data table.
+mod control;
 mod data;
+mod grid;
 mod report;
 mod steps;
+mod tree;
 
 use crate::ui::*;
-use apikit_core::{Project, Scenario, runner};
+use apikit_core::{Dataset, Project, Scenario, Vars, runner};
+use control::associated_scene;
+pub use control::{apply, change, validate, validate_save};
+pub use runner::destinations;
 use std::collections::{HashMap, HashSet};
+pub use tree::{reveal, sidebar};
 
 const BACK: Color = Color::hex(0xf6f7fc);
 const MARGIN: f32 = 18.0;
@@ -16,14 +23,53 @@ pub struct Automation {
     pub scene: usize,
     pub page: usize,
     pub report: usize,
+    pub dataset: usize,
+    pub filter: usize,
     pub offset: f32,
     // Keep the literal CSV or JSON while editing. The persisted form is the
     // parsed table, so a half-typed quote cannot corrupt a saved scenario.
-    drafts: HashMap<String, Draft>,
+    drafts: HashMap<Source, Draft>,
     report_id: String,
     selected: Option<usize>,
     only_failed: bool,
-    delete_target: Option<String>,
+    delete_target: Option<Source>,
+    table: bool,
+    column: usize,
+    columns: Option<Vec<String>>,
+    table_size: Option<usize>,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+enum Source {
+    Scene(String),
+    Dataset(String),
+}
+
+impl Automation {
+    fn page(&mut self, p: usize) {
+        self.page = p;
+        self.offset = 0.;
+        self.column = 0;
+        self.columns = None;
+        self.table_size = None;
+        self.table = false;
+        self.delete_target = None;
+    }
+
+    pub fn open_scene(&mut self, index: usize) {
+        self.page(0);
+        self.scene = index;
+    }
+
+    pub fn open_report(&mut self, index: usize) {
+        self.page(2);
+        self.report = index;
+    }
+
+    fn open_dataset(&mut self, index: usize) {
+        self.page(3);
+        self.dataset = index;
+    }
 }
 
 struct Draft {
@@ -35,11 +81,27 @@ struct Draft {
 pub enum Field {
     Name,
     Data,
+    Folder,
+    DatasetName,
+    DatasetRows,
+    Cell(usize, usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Page(usize),
+    Library,
+    Choose(bool),
+    Single(usize),
+    Filter(usize),
+    NewDataset,
+    Dataset(usize),
+    Bind(Option<usize>),
+    UseInScene(usize),
+    Promote,
+    ToggleTable,
+    Column(usize),
+    NewRow,
     Append(usize),
     Up(usize),
     Down(usize),
@@ -61,6 +123,12 @@ pub fn modifies(action: &Action) -> bool {
     matches!(
         action,
         Action::Append(_)
+            | Action::Single(_)
+            | Action::NewDataset
+            | Action::NewRow
+            | Action::Bind(_)
+            | Action::UseInScene(_)
+            | Action::Promote
             | Action::Up(_)
             | Action::Down(_)
             | Action::Remove(_)
@@ -71,176 +139,12 @@ pub fn modifies(action: &Action) -> bool {
     )
 }
 
-pub fn change(field: &Field, value: String, auto: &mut Automation, project: &mut Project) {
-    let Some(scene) = project.scenarios.get_mut(auto.scene) else {
-        return;
-    };
-    match field {
-        Field::Name => scene.name = value,
-        Field::Data => {
-            let error = match runner::dataset(&value) {
-                Ok(rows) => {
-                    scene.data = rows;
-                    None
-                }
-                Err(error) => Some(error),
-            };
-            auto.drafts
-                .insert(scene.id.clone(), Draft { text: value, error });
-        }
-    }
-}
-
-fn check_draft(auto: &Automation, scene: &Scenario) -> Result<(), String> {
-    if scene.name.trim().is_empty() {
-        return Err("请填写场景名称".into());
-    }
-    if let Some(message) = auto
-        .drafts
-        .get(&scene.id)
-        .and_then(|draft| draft.error.as_ref())
-    {
-        return Err(format!("{} · {message}", scene.name));
-    }
-    Ok(())
-}
-
-pub fn validate_save(auto: &Automation, project: &Project) -> Result<(), String> {
-    for scene in &project.scenarios {
-        check_draft(auto, scene)?;
-    }
-    Ok(())
-}
-
-// Historical reports only carry a name. Ambiguous or orphaned reports
-// cannot implicitly choose an unrelated scenario for a keyboard shortcut.
-fn associated_scene(auto: &Automation, project: &Project) -> Option<usize> {
-    let report = project.reports.get(auto.report)?;
-    let mut scenes = project
-        .scenarios
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.name == report.name);
-    let (index, _) = scenes.next()?;
-    scenes.next().is_none().then_some(index)
-}
-
-pub fn validate(auto: &Automation, project: &Project) -> Result<(), String> {
-    if auto.page == 2 && associated_scene(auto, project) != Some(auto.scene) {
-        return Err("请先从左侧选择要运行的场景".into());
-    }
-    if auto.delete_target.is_some() {
-        return Err("请先确认或取消删除场景".into());
-    }
-    let scene = project
-        .scenarios
-        .get(auto.scene)
-        .ok_or("请先创建测试场景")?;
-    check_draft(auto, scene)?;
-    if scene.steps.is_empty() {
-        return Err("请先添加测试步骤".into());
-    }
-    if scene.steps.len().saturating_mul(scene.data.len().max(1)) > 10_000 {
-        return Err("一次运行最多执行 10,000 个步骤，请减少数据行或步骤数".into());
-    }
-    let ids: HashSet<_> = project.requests.iter().map(|request| &request.id).collect();
-    if scene.steps.iter().any(|id| !ids.contains(id)) {
-        return Err("部分步骤的接口已删除，请重新添加".into());
-    }
-    Ok(())
-}
-
-pub fn apply(action: Action, auto: &mut Automation, project: &mut Project) -> Result<(), String> {
-    use Action::*;
-    let pending = auto.delete_target.take();
-    match action {
-        Duplicate => {
-            let scene = project.scenarios.get(auto.scene).ok_or("请选择场景")?;
-            check_draft(auto, scene)?;
-            let mut duplicate = scene.clone();
-            duplicate.id = apikit_core::id();
-            duplicate.name = format!("{} 副本", scene.name.trim());
-            auto.scene = project.scenarios.len();
-            project.scenarios.push(duplicate);
-            auto.page = 0;
-            auto.offset = 0.;
-        }
-        AskDelete => {
-            auto.delete_target = project.scenarios.get(auto.scene).map(|s| s.id.clone());
-        }
-        CancelDelete => {}
-        ConfirmDelete => {
-            let scene = project.scenarios.get(auto.scene).ok_or("请选择场景")?;
-            if pending.as_ref() != Some(&scene.id) {
-                return Err("场景已切换，未执行删除".into());
-            }
-            auto.drafts.remove(&scene.id);
-            project.scenarios.remove(auto.scene);
-            auto.scene = auto.scene.min(project.scenarios.len().saturating_sub(1));
-            auto.page = 0;
-            auto.offset = 0.;
-        }
-        Page(p) => {
-            auto.page = p.min(2);
-            auto.offset = 0.;
-            if auto.page == 2
-                && let Some(scene) = project.scenarios.get(auto.scene)
-            {
-                auto.report = project
-                    .reports
-                    .iter()
-                    .position(|report| report.name == scene.name)
-                    .unwrap_or(project.reports.len());
-            }
-        }
-        Inspect(i) => {
-            auto.selected = (auto.selected != Some(i)).then_some(i);
-        }
-        OnlyFailed => {
-            auto.only_failed = !auto.only_failed;
-            auto.selected = None;
-            auto.offset = 0.;
-        }
-        Export => report::export(project.reports.get(auto.report).ok_or("请选择运行报告")?)?,
-        ImportData => {
-            if let Some(text) = data::load()? {
-                change(&Field::Data, text, auto, project);
-            }
-        }
-        other => {
-            let scene = project.scenarios.get_mut(auto.scene).ok_or("请选择场景")?;
-            let size = scene.steps.len();
-            match other {
-                RevertData => {
-                    auto.drafts.remove(&scene.id);
-                }
-                FormatJson => {
-                    check_draft(auto, scene)?;
-                    auto.drafts.remove(&scene.id);
-                }
-                Append(i) => {
-                    let request = project.requests.get(i).ok_or("选择的接口已不存在")?;
-                    if size >= 10_000 {
-                        return Err("最多添加 10,000 个步骤".into());
-                    }
-                    scene.steps.push(request.id.clone());
-                    auto.offset = f32::MAX;
-                }
-                Remove(i) if i < size => {
-                    scene.steps.remove(i);
-                }
-                Up(i) if i > 0 && i < size => scene.steps.swap(i, i - 1),
-                Down(i) if i < size.saturating_sub(1) => scene.steps.swap(i, i + 1),
-                StopOnFail => scene.stop_on_fail = !scene.stop_on_fail,
-                _ => return Err("步骤已发生变化，请重新选择".into()),
-            }
-        }
-    }
-    Ok(())
-}
-
 fn view(a: Action) -> A {
     A::Auto(a)
+}
+
+pub fn request_menu(project: &Project, single: bool) -> A {
+    steps::selector(project, single)
 }
 
 fn section_tabs(
@@ -253,24 +157,36 @@ fn section_tabs(
     let active = auto.page;
     let entry = project.reports.get(auto.report);
     let associated = associated_scene(auto, project);
-    let bar = r(area.x + MARGIN, area.y + 14., 288., 34.);
-    ui.fill(bar, Color::hex(0xf0f1f8), 13.);
-    let pill = ui.slide("test-page", r(3. + active as f32 * 94., 3., 94., 28.));
-    ui.glass(r(bar.x + pill.x, bar.y + pill.y, pill.w, pill.h), 10.);
-    for (index, label) in ["步骤编排", "测试数据", "运行报告"].into_iter().enumerate() {
-        let b = r(bar.x + 3. + index as f32 * 94., bar.y + 3., 94., 28.);
-        let selected = active == index;
-        if !selected && ui.hover(b) {
-            ui.fill(b, WHITE.alpha(0.55), 10.)
-        }
-        ui.center(
-            b,
-            label,
-            13.,
-            if selected { ACCENT } else { MUTED },
-            selected,
+    let standalone = active == 2 && entry.is_some() && associated.is_none();
+    if standalone {
+        ui.button(
+            r(area.x + MARGIN, area.y + 14., 112., 34.),
+            "返回概览",
+            "left",
+            false,
+            view(Action::Library),
         );
-        ui.hit(b, view(Action::Page(index)));
+    } else {
+        let bar = r(area.x + MARGIN, area.y + 14., 288., 34.);
+        ui.fill(bar, Color::hex(0xf0f1f8), 13.);
+        let pill = ui.slide("test-page", r(3. + active as f32 * 94., 3., 94., 28.));
+        ui.glass(r(bar.x + pill.x, bar.y + pill.y, pill.w, pill.h), 10.);
+        for (index, label) in ["步骤编排", "测试数据", "运行报告"].into_iter().enumerate()
+        {
+            let b = r(bar.x + 3. + index as f32 * 94., bar.y + 3., 94., 28.);
+            let selected = active == index;
+            if !selected && ui.hover(b) {
+                ui.fill(b, WHITE.alpha(0.55), 10.)
+            }
+            ui.center(
+                b,
+                label,
+                13.,
+                if selected { ACCENT } else { MUTED },
+                selected,
+            );
+            ui.hit(b, view(Action::Page(index)));
+        }
     }
     let x = area.right() - MARGIN;
     let can_run = active != 2 || associated == Some(auto.scene);
@@ -351,15 +267,24 @@ pub fn draw(
 ) {
     let before = ui.clip;
     ui.clip = before.intersect(area);
-    if (project.scenarios.is_empty() && project.reports.is_empty()) || area.h < 90. {
-        empty(
-            ui,
-            area,
-            "automation",
-            "创建第一个测试场景",
-            "把已保存的接口串成步骤，用同一套规则反复验证。",
-            Some(("新建场景", A::NewScene)),
-        );
+    if auto.page == 3
+        && let Some(entry) = project.datasets.get(auto.dataset)
+    {
+        data::standalone(ui, area, auto, project, entry, running);
+        ui.clip = before;
+        return;
+    }
+    if auto.page == 4 || (project.scenarios.is_empty() && auto.page != 2) {
+        tree::landing(ui, area);
+        if running {
+            ui.button(
+                r(area.right() - 123., area.y + 14., 105., 34.),
+                "停止",
+                "stop",
+                true,
+                A::Run,
+            );
+        }
         ui.clip = before;
         return;
     }
@@ -385,7 +310,7 @@ pub fn draw(
         }
     } else if let Some(scene) = project.scenarios.get(auto.scene) {
         if auto.page == 1 {
-            data::draw(ui, body, auto, scene);
+            data::draw(ui, body, auto, scene, project);
         } else {
             steps::draw(ui, body, auto, scene, project, running);
         }
