@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   readQuery, writeQuery, formatJson, renderRequest, requestMarkdown, requestPreview, mountRequest,
-  protocolTemplate, protocolFields, protocolPatch,
+  protocolTemplate, protocolFields, protocolPatch, pathParameters,
 } from '../request.js';
 
 const request = url => ({ url, query_state: { disabled: [], notes: {} } });
@@ -80,6 +80,174 @@ function editor(extra, ui = {}) {
     editor: ui, canRun: true, readonly: false,
   };
 }
+
+test('路径参数仅取路径并去重，最后启用的前置赋值优先，不显示变量值', () => {
+  const pre = [
+    { key: 'id', value: 'ignored', enabled: true },
+    { key: ' id ', value: 'private-value', enabled: true, secret: true },
+    { key: 'id', value: 'backup', enabled: false },
+    { key: '未填', value: '{{__APIKIT_PRIVATE__}}', enabled: true },
+    { key: 'lang', enabled: false },
+  ];
+  for (const prefix of ['https://{{host}}:{{port}}', '{{baseUrl}}', '']) {
+    const url = prefix + '/{{ id }}/{{id}}-{{lang}}/{{未填}}/{{sku}}?id={{filter}}#{{fragment}}';
+    const ctx = editor({ url, pre });
+    const before = structuredClone(ctx.request);
+    assert.deepEqual(pathParameters(ctx.request), [
+      { key: 'id', index: 1, state: '已赋值' },
+      { key: 'lang', index: 4, state: '已停用' },
+      { key: '未填', index: 3, state: '待填写' },
+      { key: 'sku', index: undefined, state: '待绑定' },
+    ]);
+    const html = renderRequest(ctx);
+    assert.equal(html.match(/data-path=/g).length, 4);
+    assert.doesNotMatch(html, /private-value|backup|ignored/);
+    assert.match(html, /data-rq-tab="query" aria-pressed="true">Params<small>5/);
+    assert.deepEqual(ctx.request, before);
+  }
+  for (const url of ['{{baseUrl}}', 'https://{{host}}?v={{k}}', '//{{host}}/{{id}}', '/{{}}/{{__APIKIT_PRIVATE__}}/{{no',
+    '/{{' + '中'.repeat(86) + '}}']) assert.deepEqual(pathParameters({ url }), []);
+  const ctx = editor({ url: '/{{<img src=x>}}' });
+  ctx.readonly = true;
+  assert.match(renderRequest(ctx), /data-path="0"[^>]*disabled/);
+  assert.doesNotMatch(renderRequest(ctx), /<img/);
+});
+
+test('手动添加路径赋值仅预填停用行，定位已有行不修改项目、URL 或 Query', () => {
+  const ctx = editor({ url: '/{{id}}/{{sku}}?q={{sku}}#one', pre: [{ key: 'id', enabled: true, value: '1' }] });
+  const before = structuredClone(ctx.request);
+  let edits = 0, focused, toast;
+  ctx.dirty = () => edits++;
+  ctx.toast = message => { toast = message; };
+  const panel = { querySelector: selector => selector.startsWith('[data-index')
+    ? { focus() { focused = selector; } } : null };
+  const view = { querySelector: selector => selector === '.rq-panel' ? panel : null, querySelectorAll: () => [] };
+  mountRequest({ querySelector: () => view }, ctx);
+  const click = dataset => view.onclick({ target: { closest: () => ({ dataset }) } });
+  click({ path: '0' });
+  assert.equal(ctx.editor.tab, 'pre');
+  assert.match(focused, /data-index="0"/);
+  assert.equal(edits, 0);
+  assert.deepEqual(ctx.request, before);
+  click({ rqTab: 'query' });
+  click({ path: '1' });
+  assert.match(focused, /data-index="1"/);
+  assert.match(toast, /勾选启用/);
+  before.pre.push({ key: 'sku', enabled: false, value: '', file: false, secret: false, description: '' });
+  assert.deepEqual(ctx.request, before);
+  click({ rqTab: 'query' });
+  click({ path: '1' });
+  assert.equal(edits, 1);
+  assert.deepEqual(ctx.request, before);
+});
+
+test('补全与响应结构编辑仅对相应的可编辑区域开放', () => {
+  const ctx = editor({ body_kind: 'json' }, { tab: 'body' });
+  assert.match(renderRequest(ctx), /data-complete/);
+  ctx.request.body_kind = 'text';
+  assert.doesNotMatch(renderRequest(ctx), /data-complete/);
+  ctx.request.body_kind = 'json';
+  ctx.editor.mode = 'design';
+  assert.match(renderRequest(ctx), /data-visual/);
+  ctx.readonly = true;
+  assert.doesNotMatch(renderRequest(ctx), /data-visual/);
+  ctx.editor.mode = 'debug';
+  assert.doesNotMatch(renderRequest(ctx), /data-complete/);
+});
+
+test('修改地址后 Params 计数始终包含唯一的路径参数及所有查询行', () => {
+  const ctx = editor({ url: '' });
+  ctx.dirty = () => {};
+  const badge = {};
+  const panel = { querySelector: () => ({ dataset: { table: 'query' } }) };
+  const view = { querySelector: key => key === '.rq-panel' ? panel
+    : key === '[data-rq-tab="query"] small' ? badge : null };
+  mountRequest({ querySelector: () => view }, ctx);
+  function change(value) {
+    view.oninput({ target: { dataset: { field: 'url' }, value, closest: () => null } });
+  }
+  change('/items/{{id}}/{{id}}?n=1&n=2');
+  assert.equal(badge.textContent, 3);
+  assert.match(panel.innerHTML, /data-path="0"/);
+  change('/items/{{other}}');
+  assert.equal(badge.textContent, 1);
+  change('/items');
+  assert.equal(badge.textContent, '');
+  assert.doesNotMatch(panel.innerHTML, /data-path=/);
+});
+
+test('地址补全兼容输入法、键盘与鼠标，接受后走正常的 Query 更新且不触发发送', () => {
+  const ctx = editor({
+    url: '/items?name={{', pre: ['编号', '分类'].map(key => ({ key, value: 'synthetic', enabled: true })),
+  });
+  let menu, sent = 0, edits = 0;
+  const events = {}, attrs = {};
+  ctx.dirty = () => edits++;
+  ctx.send = () => sent++;
+  const url = {
+    dataset: { field: 'url' }, value: ctx.request.url, closest: () => null, scrollLeft: 0,
+    getBoundingClientRect: () => ({ bottom: 120, top: 90, left: 120, right: 680 }),
+    setAttribute(name, value) { attrs[name] = value; },
+    removeAttribute(name) { delete attrs[name]; },
+    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+    dispatchEvent() { view.oninput({ target: this }); },
+  };
+  url.setSelectionRange(url.value.length, url.value.length);
+  const panel = { querySelector: () => ({ dataset: { table: 'query' } }) };
+  const view = {
+    querySelector: selector => selector === '.rq-panel' ? panel : selector === '[data-field=url]' ? url : null,
+    addEventListener(type, fn) { events[type] = fn; },
+    append(el) { menu = el; },
+    ownerDocument: {
+      defaultView: { innerWidth: 960, innerHeight: 640, getComputedStyle: () => ({ paddingLeft: 0 }) },
+      createElement: tag => tag === 'canvas' ? { getContext: () => null } : {
+        setAttribute() {}, remove() { menu = null; }, style: {}, offsetWidth: 300, offsetHeight: 80,
+        set innerHTML(text) {
+          assert.doesNotMatch(text, /synthetic/);
+          this.children = Array.from(text.matchAll(/id="(rq-option-\d+)"/g), m => ({ id: m[1], setAttribute() {} }));
+        },
+      },
+    },
+  };
+  mountRequest({ querySelector: () => view }, ctx);
+  const key = (key, extra) => {
+    const ev = { target: url, key, ...extra,
+      preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+    events.keydown(ev);
+    if (!ev.stopped) url.onkeydown(ev);
+    return !!ev.defaultPrevented;
+  };
+  events.compositionstart();
+  view.oninput({ target: url, isComposing: true });
+  assert.ok(!menu);
+  assert.equal(key('Enter', { isComposing: true }), false);
+  assert.equal(key('Enter'), false);
+  assert.equal(sent, 0);
+  events.compositionend({ target: url });
+  assert.equal(menu.children.length, 2);
+  assert.equal(key('ArrowDown'), true);
+  assert.equal(attrs['aria-activedescendant'], 'rq-option-1');
+  assert.equal(key('Enter'), true);
+  assert.equal(sent, 0);
+  assert.equal(edits, 2);
+  assert.deepEqual(attrs, {});
+  assert.equal(ctx.request.url, '/items?name={{分类}}');
+  assert.match(panel.innerHTML, /value="{{分类}}"/);
+  assert.equal(key(' ', { ctrlKey: true, code: 'Space' }), true);
+  assert.equal(key('Escape'), true);
+  assert.ok(!menu);
+  view.oninput({ target: Object.assign(url, { value: '/items/{{' }) });
+  assert.ok(!menu); // Stale offsets must not replace text.
+  url.setSelectionRange(url.value.length, url.value.length);
+  view.oninput({ target: url });
+  menu.onclick({ target: { closest: () => ({ dataset: { choice: '0' } }) } });
+  assert.equal(ctx.request.url, '/items/{{编号}}');
+  assert.match(panel.innerHTML, /data-path="0"/);
+  assert.equal(sent, 0);
+  key('Enter');
+  assert.equal(sent, 1);
+});
 
 test('调试、设计与文档预览使用同一份草稿，文档不输出真实参数值', () => {
   const ctx = editor({

@@ -1,4 +1,6 @@
 import { esc, icon, markdown, uid } from './ui.js';
+import { suggestions } from './completion.js';
+import { openSchema } from './schema.js';
 
 // Keep the wire URL authoritative, as in apikit_core::http::query. Query metadata
 // records only disabled rows and notes indexed by occurrence of each decoded key.
@@ -152,6 +154,48 @@ function tableRows(req, name) {
 }
 
 const privateMarker = '{{__APIKIT_PRIVATE__}}';
+
+// Do not round-trip the address through URL: it may be incomplete, templated,
+// or contain query fields whose original spelling is significant.
+export function pathParameters(req) {
+  const address = (req.url || '').trim();
+  if (!address || address.length > 65536) return [];
+  const base = address.split(/[?#]/, 1)[0];
+  const path = base.replace(/^(?:https?:\/\/[^/]+|\{\{[^{}]+\}\}(?=\/))/i, '');
+  if (!path.includes('{{') || !path.startsWith('/') || (path === base && path.startsWith('//'))) return [];
+  const bindings = new Map();
+  for (const [index, row] of (req.pre || []).entries()) {
+    const key = row.key?.trim();
+    // Pre assignments are sequential. Last enabled binding wins.
+    if (row.enabled || !req.pre[bindings.get(key)]?.enabled) bindings.set(key, index);
+  }
+  const unique = new Set();
+  const out = [];
+  for (const match of path.matchAll(/\{\{([^{}\r\n]+)\}\}/g)) {
+    const key = match[1].trim();
+    if (!key || unique.has(key) || key === '__APIKIT_PRIVATE__' || key.length > 256 ||
+        /[\u0000-\u001f\u007f]/.test(key) || new TextEncoder().encode(key).length > 256) continue;
+    unique.add(key);
+    const index = bindings.get(key);
+    const row = index == null ? null : req.pre[index];
+    const state = !row ? '待绑定' : !row.enabled ? '已停用'
+      : row.value === privateMarker || !row.value ? '待填写' : '已赋值';
+    out.push({ key, index, state });
+  }
+  return out;
+}
+
+function pathBar(ctx, fields) {
+  if (!fields.length) return '';
+  return `<div class="rq-path" aria-label="路径参数">
+    <strong>Path 路径参数</strong><div>${fields.map(({ key, index, state }, i) =>
+      `<button data-path="${i}" class="${state === '已赋值' ? 'is-bound' : ''}"${disabled(ctx.readonly)}
+        title="${ctx.readonly ? state : index == null ? '在前置操作中新增停用的变量，填写后手动启用' : '定位到前置操作中的变量'}">
+        <code>${esc(key)}</code><span>${state}</span>${ctx.readonly ? '' : icon(index == null ? 'plus' : 'arrow-right', 13)}
+      </button>`).join('')}</div>
+    </div>`;
+}
+
 function masked(name, row) {
   return row.secret || row.file || name === 'cookies' || row.value === privateMarker ||
     /(?:token|password|passwd|secret|signature|authorization|cookie|api[-_]?key|session(?:[-_]?id)?|auth|密码|令牌|密钥)$/i.test(row.key);
@@ -416,6 +460,7 @@ function bodyPanel(ctx) {
   return `<div class="rq-tools">${choices('body', bodyKinds, kind, ctx.readonly)}
     <span class="spacer"></span>
     ${kind === 'json' && !ctx.readonly ? `<span data-assist>${protocolButton(protocolFields(ctx.request))}</span>
+      <button class="btn ghost small" data-complete title="补全 JSON 或变量 · Ctrl + 空格" aria-keyshortcuts="Control+Space">${icon('code', 14)}补全</button>
       <button class="btn ghost small" data-format>${icon('braces', 14)}格式化</button>` : ''}
     </div>
     ${kind === 'multipart' || ctx.request.form?.some(row => row.file) ?
@@ -469,9 +514,10 @@ function design(ctx) {
     ${pick('folder', '所属目录', current.map(f => [f, f || '根目录']), req.folder || '')}
     <label class="rq-wide">接口说明${area(ctx, 'description', '接口说明', '支持 Markdown，可填写参数约束、调用说明等', 3)}</label>
     <label>响应示例${area(ctx, 'example', '响应示例', '添加脱敏后的响应示例', 8, 'mono')}</label>
-    <div><div class="rq-schema">响应结构
+    <div><div class="rq-schema"><span>响应结构</span>
       ${models.length && !ro ? `<select data-model aria-label="从数据模型填入响应结构">
-      <option value="">从数据模型填入</option>${options(models.map(name => [name, name]))}</select>` : ''}</div>
+      <option value="">从数据模型填入</option>${options(models.map(name => [name, name]))}</select>` : ''}
+      ${ro ? '' : `<button class="btn small rq-assist" data-visual>${icon('layers', 14)}可视化编辑</button>`}</div>
       ${area(ctx, 'schema', '响应结构', '填写 JSON Schema', 8, 'mono')}</div>
   </div>`;
 }
@@ -581,7 +627,7 @@ function settings(ctx) {
   </div>`;
 }
 
-function currentPanel(ctx, query) {
+function currentPanel(ctx, query, paths) {
   const tab = ctx.editor.tab || 'query';
   if (ctx.editor.mode === 'doc') return preview(ctx);
   if (ctx.editor.mode === 'design') return design(ctx);
@@ -589,7 +635,7 @@ function currentPanel(ctx, query) {
   if (tab === 'auth') return authPanel(ctx);
   if (tab === 'rules') return rulesPanel(ctx);
   if (tab === 'settings') return settings(ctx);
-  return editorTable(ctx, tab, tab === 'query' ? query : undefined);
+  return tab === 'query' ? pathBar(ctx, paths ?? pathParameters(ctx.request)) + editorTable(ctx, tab, query) : editorTable(ctx, tab);
 }
 
 export function renderRequest(ctx) {
@@ -597,7 +643,8 @@ export function renderRequest(ctx) {
   const mode = ctx.editor.mode || 'debug', tab = ctx.editor.tab || 'query';
   const query = readQuery(req), method = req.method || 'GET';
   const list = methods.includes(method) ? methods : [...methods, method];
-  const counts = { query: query.length, headers: req.headers?.length, cookies: req.cookies?.length, pre: req.pre?.length, rules: req.rules?.length };
+  const paths = mode === 'debug' ? pathParameters(req) : [];
+  const counts = { query: query.length + paths.length, headers: req.headers?.length, cookies: req.cookies?.length, pre: req.pre?.length, rules: req.rules?.length };
   return `<section class="rq" aria-label="请求编辑器">
     <div class="rq-mode-bar">${choices('mode', modes, mode)}
       <span class="rq-divider"></span>${icon(req.quick ? 'bolt' : 'api', 14)}
@@ -621,7 +668,7 @@ export function renderRequest(ctx) {
       ${Object.entries(tabs).map(([key, label]) =>
         `<button data-rq-tab="${key}" aria-pressed="${key === tab}">${label}<small>${counts[key] || ''}</small></button>`).join('')}
     </nav>` : ''}
-    <div class="rq-panel">${currentPanel(ctx, query)}</div>
+    <div class="rq-panel">${currentPanel(ctx, query, paths)}</div>
   </section>`;
 }
 
@@ -669,11 +716,137 @@ function bulkDialog(root, name, rows, apply) {
   dialog.showModal();
 }
 
+// The menu belongs to the editor, so replacing a tab also discards its
+// listeners and any open popover. Keep focus and selection on the input.
+function mountCompletions(view, ctx) {
+  const doc = view.ownerDocument;
+  let menu, field, value, caret, items, active, composing, accepting, canvas;
+  const eligible = el => !ctx.readonly && el.isConnected !== false && !el.readOnly && el.type !== 'password' &&
+    (['url', 'body'].includes(el.dataset.field) || el.dataset.cell === 'value' || el.dataset.rule === 'expected');
+  function close() {
+    if (!menu) return;
+    for (const attr of ['aria-autocomplete', 'aria-controls', 'aria-activedescendant']) field.removeAttribute(attr);
+    menu.remove();
+    menu = field = items = value = null;
+  }
+  function highlight(index) {
+    if (index === active) return;
+    if (active != null) menu.children[active].setAttribute('aria-selected', 'false');
+    active = (index + items.length) % items.length;
+    const option = menu.children[active];
+    field.setAttribute('aria-activedescendant', option.id);
+    option.setAttribute('aria-selected', 'true');
+    if (option.offsetTop < menu.scrollTop) menu.scrollTop = option.offsetTop;
+    const bottom = option.offsetTop + option.offsetHeight;
+    if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }
+  function accept(index) {
+    if (!menu || !eligible(field) || field.value !== value ||
+        field.selectionStart !== caret || field.selectionEnd !== caret) return close();
+    const el = field, { text, start, end, selectStart = start + text.length, selectEnd = selectStart } = items[index];
+    close();
+    el.setRangeText(text, start, end);
+    el.setSelectionRange(selectStart, selectEnd);
+    accepting = true;
+    try {
+      // Go through the same URL / table / dirty path as a typed edit.
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } finally { accepting = false; }
+  }
+  function position() {
+    const { innerHeight, innerWidth } = doc.defaultView;
+    const rect = field.getBoundingClientRect(), style = doc.defaultView.getComputedStyle(field);
+    const line = parseFloat(style.lineHeight) || 20;
+    const before = value.slice(0, caret), last = before.slice(before.lastIndexOf('\n') + 1);
+    canvas ??= doc.createElement('canvas').getContext('2d');
+    if (canvas) canvas.font = style.font;
+    const width = canvas?.measureText(last).width || 0;
+    const x = rect.left + parseFloat(style.paddingLeft) + width - field.scrollLeft;
+    const y = field.tagName === 'TEXTAREA'
+      ? rect.top + parseFloat(style.paddingTop) + before.split('\n').length * line - field.scrollTop
+      : rect.bottom;
+    const anchor = Math.min(rect.bottom, Math.max(rect.top + line, y));
+    const top = anchor + menu.offsetHeight + 12 < innerHeight ? anchor + 4 : anchor - line - menu.offsetHeight - 4;
+    menu.style.left = Math.max(8, Math.min(x, rect.right - 30, innerWidth - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(top, innerHeight - menu.offsetHeight - 8)) + 'px';
+  }
+  function open(el, manual = true) {
+    close();
+    if (composing || accepting || !eligible(el) || !Number.isInteger(el.selectionStart)) return;
+    if (el.selectionStart !== el.selectionEnd) {
+      if (manual) ctx.toast('请先将光标放在要补全的位置');
+      return;
+    }
+    const json = el.dataset.field === 'body' && ctx.request.body_kind === 'json';
+    const preRow = el.dataset.cell === 'value' && el.closest('[data-table=pre]') && el.closest('[data-index]');
+    // Pre-request assignments only see earlier rows, even while editing a duplicate key.
+    const request = preRow ? { pre: ctx.request.pre.slice(0, Number(preRow.dataset.index)) } : ctx.request;
+    items = suggestions({ value: el.value, caret: el.selectionStart, request, project: ctx.project, json, manual });
+    if (!items.length) {
+      if (manual) ctx.toast('当前位置没有可补全的内容');
+      return;
+    }
+    field = el;
+    value = el.value;
+    caret = el.selectionStart;
+    active = null;
+    menu = doc.createElement('div');
+    menu.id = 'rq-completions';
+    menu.className = 'rq-completions';
+    menu.setAttribute('popover', 'manual');
+    menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-label', '补全建议');
+    menu.innerHTML = items.map(({ label, detail }, i) =>
+      '<div role="option" id="rq-option-' + i + '" data-choice="' + i + '" aria-selected="false">' +
+      '<code>' + esc(label) + '</code><span>' + esc(detail) + '</span></div>').join('');
+    field.setAttribute('aria-controls', menu.id);
+    field.setAttribute('aria-autocomplete', 'list');
+    const choice = event => event.target.closest('[data-choice]')?.dataset.choice;
+    menu.onpointerdown = event => { if (choice(event) != null) event.preventDefault(); };
+    menu.onpointermove = event => { if (choice(event) != null) highlight(Number(choice(event))); };
+    menu.onclick = event => { if (choice(event) != null) accept(Number(choice(event))); };
+    view.append(menu);
+    menu.showPopover?.();
+    position();
+    highlight(0);
+  }
+  view.addEventListener?.('compositionstart', () => { composing = true; close(); });
+  view.addEventListener?.('compositionend', event => { composing = false; open(event.target, false); });
+  view.addEventListener?.('focusout', () => { composing = false; close(); });
+  view.onpointerdown = event => { if (!menu?.contains(event.target)) close(); };
+  view.addEventListener?.('scroll', event => {
+    if (event.target !== menu && event.target !== field) close();
+  }, true);
+  // Capture Enter before the URL's send handler.
+  view.addEventListener?.('keydown', event => {
+    if (composing || event.isComposing || event.keyCode === 229) {
+      if (event.key === 'Enter') event.stopPropagation();
+      return;
+    }
+    if (event.ctrlKey && event.code === 'Space' && eligible(event.target)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return open(event.target);
+    }
+    if (!menu || event.target !== field) return;
+    const { key } = event;
+    if (event.altKey || event.shiftKey || event.ctrlKey || event.metaKey ||
+        !['Escape', 'ArrowDown', 'ArrowUp', 'Tab', 'Enter'].includes(key)) return close();
+    event.preventDefault();
+    event.stopPropagation();
+    if (key === 'Escape') close();
+    else if (key === 'ArrowDown' || key === 'ArrowUp') highlight(active + (key === 'ArrowDown' ? 1 : -1));
+    else accept(active);
+  }, true);
+  return { open, close };
+}
+
 export function mountRequest(root, ctx) {
   const { request: req, editor: ui, readonly: ro } = ctx;
   const view = root.querySelector('.rq');
   const panel = view.querySelector('.rq-panel');
   const url = view.querySelector('[data-field=url]');
+  const completion = !ro && mountCompletions(view, ctx);
   let query = readQuery(req);
   const send = () => {
     if (!ctx.canRun || ctx.running) return;
@@ -682,10 +855,17 @@ export function mountRequest(root, ctx) {
   };
   const activeTable = () => panel.querySelector('[data-table]')?.dataset.table;
   const getRows = name => name === 'query' ? query : (req[name] ??= []);
-  const refresh = (reset = false) => {
+  const refresh = (reset = false, paths) => {
+    if (completion) completion.close();
     const top = panel.scrollTop;
-    panel.innerHTML = currentPanel(ctx, query);
+    panel.innerHTML = currentPanel(ctx, query, paths);
     panel.scrollTop = reset ? 0 : top;
+  };
+  const selectTab = (tab, limit = 100) => {
+    ui.tab = tab;
+    ui.limit = limit;
+    view.querySelectorAll('[data-rq-tab]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.rqTab === tab)));
+    refresh(true);
   };
   const updateBadge = (name, count) => {
     const badge = view.querySelector(`[data-rq-tab="${name}"] small`);
@@ -702,13 +882,13 @@ export function mountRequest(root, ctx) {
       all.disabled = !rows.length;
       all.checked = !!rows.length && rows.every(r => r.enabled);
     }
-    updateBadge(name, rows.length);
+    updateBadge(name, rows.length + (name === 'query' ? pathParameters(req).length : 0));
     ctx.dirty();
   };
 
   if (url && !ro) {
     url.onkeydown = event => {
-      if (event.key === 'Enter' && !event.isComposing && !event.ctrlKey && !event.metaKey) {
+      if (event.key === 'Enter' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229 && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
         send();
       }
@@ -749,8 +929,9 @@ export function mountRequest(root, ctx) {
       if (field === 'url') {
         query = readQuery(req);
         req.query_state = queryState(query);
-        updateBadge('query', query.length);
-        if (table === 'query') refresh();
+        const paths = pathParameters(req);
+        updateBadge('query', query.length + paths.length);
+        if (table === 'query') refresh(false, paths);
       } else if (field === 'method') {
         target.dataset.method = req.method;
       } else if (field === 'module_id') {
@@ -793,8 +974,11 @@ export function mountRequest(root, ctx) {
     ctx.dirty();
   }
 
-  view.oninput = ({ target }) => {
-    if (target.tagName !== 'SELECT' && target.type !== 'checkbox') edit(target);
+  view.oninput = event => {
+    const { target } = event;
+    if (target.tagName === 'SELECT' || target.type === 'checkbox') return;
+    edit(target);
+    if (completion && !event.isComposing) completion.open(target, false);
   };
   view.onchange = ({ target }) => {
     if (target.tagName === 'SELECT' || target.type === 'checkbox') edit(target);
@@ -816,13 +1000,7 @@ export function mountRequest(root, ctx) {
       ctx.redraw();
       return;
     }
-    if (d.rqTab) {
-      ui.tab = d.rqTab;
-      ui.limit = 100;
-      view.querySelectorAll('[data-rq-tab]').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
-      refresh(true);
-      return;
-    }
+    if (d.rqTab) return selectTab(d.rqTab);
     if ('more' in d) {
       ui.limit = (ui.limit || 100) + 100;
       refresh();
@@ -835,6 +1013,42 @@ export function mountRequest(root, ctx) {
     }
     if (ro) return;
     const name = activeTable();
+    if ('path' in d) {
+      const entry = pathParameters(req)[Number(d.path)];
+      if (!entry) return;
+      let index = entry.index;
+      if (index == null) {
+        const rows = getRows('pre');
+        if (rows.length >= 64) return ctx.toast('前置变量已达上限', 'error');
+        index = rows.length;
+        rows.push({ ...newRow(entry.key), enabled: false });
+        updateBadge('pre', rows.length);
+        ctx.dirty();
+        ctx.toast('已添加停用的变量，填写后勾选启用');
+      }
+      selectTab('pre', Math.max(100, index + 1));
+      panel.querySelector('[data-index="' + index + '"] [data-cell=value]')?.focus();
+      return;
+    }
+    if ('complete' in d) {
+      const body = panel.querySelector('[data-field=body]');
+      body.focus();
+      if (!body.selectionEnd && body.value.trimStart().startsWith('{') && body.value.trimEnd().endsWith('}')) {
+        body.setSelectionRange(body.value.length, body.value.length);
+      }
+      return completion.open(body);
+    }
+    if ('visual' in d) {
+      return openSchema({
+        source: req.schema || '', example: req.example || '', title: '响应结构', readonly: ro,
+        apply: text => {
+          if (!view.isConnected || ctx.request !== req || ctx.readonly) throw new Error('接口已切换，请重新打开');
+          req.schema = text;
+          ctx.dirty();
+          refresh();
+        },
+      });
+    }
     if ('focusKey' in d) return button.closest('[data-index]').querySelector('[data-cell=key]').focus();
     if ('protocol' in d) {
       const current = protocolFields(req);

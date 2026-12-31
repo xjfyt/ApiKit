@@ -213,9 +213,10 @@ test('只读用户可打开文档和模型，隐藏新建及保存入口', () =>
       : { name: 'Inventory', module_id: '', body: '{"type":"object"}' };
     ctx.tab = { kind, id: draft.id ?? draft.name, draft };
     assert.match(renderResource(ctx), /data-save-resource\b/);
+    assert.equal(renderResource(ctx).includes('data-visual-model'), kind === 'model');
     const html = renderResource({ ...ctx, readonly: true });
     assert.doesNotMatch(html, /data-save-resource\b/);
-    assert.doesNotMatch(html, /data-remove-resource\b/);
+    assert.doesNotMatch(html, /data-remove-resource\b|data-visual-model\b/);
     assert.match(html, /<textarea[^>]* readonly\b/);
     assert.match(html, /<select[^>]* disabled\b/);
     assert.match(html, kind === 'document' ? /入门/ : /Inventory/);

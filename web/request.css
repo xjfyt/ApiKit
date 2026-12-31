@@ -156,6 +156,34 @@
 .rq-tools label { display: flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--muted); }
 .rq-tools input[type=number] { width: 82px; height: 28px; }
 .rq-tools .btn.ghost { color: var(--accent); }
+.rq-path, .rq-path > div, .rq-path button { display: flex; align-items: center; gap: 6px; }
+.rq-path { padding: 8px 0; gap: 13px; border-bottom: 1px solid var(--border); }
+.rq-path strong { flex: none; font-size: 13px; }
+.rq-path > div { min-width: 0; flex-wrap: wrap; max-height: 100px; overflow: auto; }
+.rq-path button {
+  max-width: 100%; padding: 4px 8px; border-radius: 8px; color: var(--muted); font-size: 11px;
+  background: var(--rq-fill); border: 1px solid var(--border); white-space: nowrap;
+}
+.rq-path button:not(:disabled):hover { border-color: var(--accent); background: var(--accent-soft); }
+.rq-path code, .rq-completions code {
+  font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rq-path code { color: var(--text); max-width: 20ch; }
+.rq-path svg { color: var(--accent); flex: none; }
+.rq-path .is-bound span { color: var(--success); }
+.rq-completions {
+  position: fixed; inset: auto; margin: 0; padding: 4px; z-index: 20;
+  width: min(306px, 100vw - 16px); max-height: min(214px, 44vh); overflow: auto;
+  overscroll-behavior: contain; scrollbar-width: thin; border-radius: 12px;
+  color: var(--text); border: 1px solid var(--border); box-shadow: var(--shadow);
+  background: color-mix(in srgb, var(--surface) 94%, transparent); backdrop-filter: blur(16px);
+}
+.rq-completions [role=option] {
+  display: flex; align-items: center; justify-content: space-between;
+  height: 29px; padding: 0 9px; gap: 10px; border-radius: 8px; cursor: pointer;
+}
+.rq-completions span { color: var(--muted); font-size: 11px; flex: none; }
+.rq-completions [aria-selected=true] { background: var(--accent-soft); color: var(--accent); }
 .rq-note { display: flex; align-items: center; color: var(--muted); gap: 7px; margin: 10px 0; }
 .rq-table {
   min-width: 420px;
@@ -217,8 +245,10 @@
 .rq-design > * > * { width: 100%; }
 .rq-design textarea { resize: vertical; }
 .rq-design .rq-wide { grid-column: 1 / -1; }
-.rq-schema { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.rq-schema select { height: 25px; padding: 0 6px; font-size: 12px; max-width: 60%; margin: -3px 0; }
+.rq-schema { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rq-schema span { margin-right: auto; }
+.rq-schema select { height: 25px; padding: 0 6px; font-size: 12px; max-width: 48%; }
+.rq-schema .btn.small { height: 25px; padding: 0 7px; font-size: 12px; }
 .rq-doc { max-width: 920px; margin: auto; padding: 15px 5px; overflow-wrap: anywhere; }
 .rq-doc h2 { margin: 0 0 12px; font-size: 20px; }
 .rq-doc h3 { font-size: 14px; margin: 22px 0 10px; }
@@ -250,8 +280,8 @@
   @keyframes rq-in { from { opacity: .7; transform: translateY(3px); } }
 }
 .rq-tools [data-assist]:empty { display: none; }
-.rq-tools .rq-assist { color: var(--accent); background: var(--accent-soft); box-shadow: none; border-color: transparent; }
-.rq-tools .rq-assist:hover { border-color: var(--accent); }
+.rq .rq-assist { color: var(--accent); background: var(--accent-soft); box-shadow: none; border-color: transparent; }
+.rq .rq-assist:hover { border-color: var(--accent); }
 .rq-protocol { width: min(660px, 94vw); }
 .rq-protocol .rq-rpc { flex-wrap: wrap; align-items: start; }
 .rq-protocol .rq-rpc label { flex: 1 1 112px; }
@@ -260,7 +290,8 @@
 .rq-protocol textarea { resize: vertical; line-height: 1.6; }
 .rq-protocol h2 { display: flex; align-items: center; gap: 10px; }
 .rq-protocol h2::before { content: ""; width: 4px; height: 17px; border-radius: 4px; background: var(--accent); }
-@container request (max-width: 620px) {
-  .rq-tools:has(.rq-assist) { flex-wrap: wrap; padding-block: 5px; gap: 4px; }
-  .rq-tools:has(.rq-assist) .rq-body { width: 100%; }
+@container request (max-width: 730px) {
+  .rq-tools:has([data-complete]) { flex-wrap: wrap; padding-block: 5px; gap: 4px; }
+  .rq-tools:has([data-complete]) .rq-body { width: 100%; }
+  .rq-tools:has([data-complete]) + .rq-body-text { height: calc(100% - 76px); }
 }

@@ -1,4 +1,5 @@
 import { esc, icon, uid, copy, markdown } from './ui.js'
+import { openSchema } from './schema.js'
 import { protocolTemplate } from './request.js'
 
 const actions = {
@@ -649,7 +650,7 @@ export function renderResource({ project, tab, readonly }) {
     <div class="row lib-toolbar lib-view">
       <strong>${label}</strong>
       <span class="spacer"></span>
-      ${model && !readonly ? `<button class="btn ghost small" data-format-model>${icon('braces', 14)}格式化</button>` : ''}
+      ${model && !readonly ? `<button class="btn ghost small" data-visual-model>${icon('box', 14)}可视化编辑</button><button class="btn ghost small" data-format-model>${icon('braces', 14)}格式化</button>` : ''}
       <button class="icon-btn" data-copy-resource aria-label="复制原文" title="复制原文">${icon('copy', 15)}</button>
       ${readonly ? '' : `<button class="icon-btn" data-remove-resource aria-label="删除资源" title="删除资源">${icon('trash', 15)}</button>`}
       <div class="lib-modes">${modes.map(([key, name]) =>
@@ -695,6 +696,13 @@ export function mountResource(root, ctx) {
       } else if (action.copyResource != null) {
         await copy(tab.draft.body)
         ctx.toast('已复制原文', 'success')
+      } else if (!readonly && tab.kind === 'model' && action.visualModel != null) {
+        const source = tab.draft.body || ''
+        openSchema({ source, title: '数据模型', readonly, apply: text => {
+          if (!editor.isConnected || area.value !== source) throw new Error('模型已切换或变更，请重新打开')
+          area.value = text
+          area.dispatchEvent(new Event('input', { bubbles: true }))
+        } })
       } else if (!readonly && action.formatModel != null) {
         area.value = JSON.stringify(schema(tab.draft.body), null, 2)
         area.dispatchEvent(new Event('input'))
