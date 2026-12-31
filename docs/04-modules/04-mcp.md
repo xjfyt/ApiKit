@@ -64,7 +64,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | `list_projects` | 列出项目 ID、名称、当前已保存环境、请求数、场景数、套件数 `suites` 与 `revision`。 |
 | `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。 |
 | `list_scenarios` | 用 `project_id` 取得场景、执行摘要和套件列表。每个套件包含 `id`、`name`、有序的 `scene_ids` 和 `stop_on_fail`。 |
-| `list_reports` / `get_report` | 列出本地报告。用 `project_id`、`report_id` 查阅前 500 条步骤结果的状态、耗时和失败断言序号。用 `scene_id` 定位场景，套件报告可按 `suite_id` 和 `run_id` 归组。早期报告可能缺少关联标识。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
+| `list_reports` / `get_report` | 列出本地报告。用 `project_id`、`report_id` 查阅前 500 条步骤结果的状态、耗时和失败断言序号。用 `scene_id` 定位场景，套件报告可按 `suite_id` 和 `run_id` 归组。场景的 `duration_us` 含等待，步骤的 `elapsed_us` 为请求耗时，二者以微秒计。早期报告可能缺少微秒计时和关联标识。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
 | `create_project` | 仅在允许写入、未限定单个项目时可用。用 `name` 新建空项目。 |
 | `import_curl` | 提供 `name`、`curl` 和可选 `folder`，在默认模块中新增未发送的请求。遇到解析警告、附件或识别出的凭据时拒绝保存，需在桌面端核对。 |
