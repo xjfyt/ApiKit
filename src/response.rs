@@ -13,7 +13,7 @@ mod compare;
 mod document;
 mod events;
 mod insight;
-mod markdown;
+pub(crate) mod markdown;
 pub(crate) mod media;
 mod model;
 mod paint;

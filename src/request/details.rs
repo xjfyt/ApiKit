@@ -217,6 +217,35 @@ pub(super) fn design(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
         true,
         false,
     );
+    let top = y + 277.;
+    ui.text(r(x, top, 72., 33.), "响应结构", 13., INK, true);
+    edit_box(
+        ui,
+        r(x + 73., top, area.w - 73., 127.),
+        Field::Schema,
+        &req.schema,
+        "输入 JSON Schema，或从左侧引用数据模型",
+        true,
+        false,
+    );
+    let picker = r(x, top + 37., 66., 28.);
+    let hover = ui.hover(picker);
+    ui.fill(picker, if hover { PALE } else { ACCENT.alpha(0.07) }, 9.);
+    ui.center(
+        picker,
+        if req.schema.trim().is_empty() {
+            "引用模型"
+        } else {
+            "替换结构"
+        },
+        12.5,
+        ACCENT,
+        true,
+    );
+    ui.hit(picker, A::Resource(crate::resources::Action::SchemaMenu));
+    if hover {
+        ui.io.hint = "选择项目内的数据模型，替换当前响应结构".into();
+    }
 }
 
 // Bound the preview independently of the stored example. Use Unicode scalar

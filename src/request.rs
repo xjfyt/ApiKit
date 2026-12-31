@@ -32,6 +32,7 @@ pub enum Field {
     Folder,
     Description,
     Example,
+    Schema,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,7 +179,7 @@ pub fn draw(
             4 => details::auth_height(req),
             6 => rules::height(req.rules.len()),
             7 => 162.,
-            8 => 292.,
+            8 => 439.,
             9 => details::doc_height(req, area.w - 2. * PAD),
             _ => 0.,
         }
@@ -231,6 +232,7 @@ pub fn change(field: &Field, value: String, req: &mut Request, query: &mut Vec<R
         Field::Folder => req.folder = value,
         Field::Description => req.description = value,
         Field::Example => req.example = value,
+        Field::Schema => req.schema = value,
         Field::Path(i) | Field::Expected(i) | Field::Capture(i) => {
             if let Some(rule) = req.rules.get_mut(i) {
                 match field {

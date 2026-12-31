@@ -13,7 +13,7 @@ use folio_render::{FontKind, Frame};
 use pulldown_cmark::Alignment;
 
 #[derive(Default)]
-pub(super) struct Markdown {
+pub(crate) struct Markdown {
     source: String,
     clipped: bool,
     viewport: (f32, f32),
@@ -54,7 +54,7 @@ impl Markdown {
         }
     }
 
-    pub(super) fn draw(
+    pub(crate) fn draw(
         &mut self,
         ui: &mut Ui<'_, '_>,
         area: Rect,
