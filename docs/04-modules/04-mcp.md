@@ -5,12 +5,13 @@
 > - `crates/apikit-core/src/mcp.rs` — stdio 传输、版本协商和取消
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具注册、参数、授权和结果摘要
 > - `crates/apikit-core/src/mcp/tests.rs` — 协议和本机联调测试
-> - `crates/apikit-core/src/runner/plan.rs` — 执行条件、重复次数和等待时间预检
+> - `crates/apikit-core/src/runner/plan.rs` — 分支、循环、重复次数和等待时间预检
+> - `crates/apikit-core/src/contract.rs` — 响应结构校验
 > - `src/scheduler/batch.rs` — 本机套件运行与报告计时
 > - `skills/apikit/SKILL.md` — 外部客户端的操作说明
 >
 > **维护提示** — 协议版本、工具签名、权限、结果字段或运行限制变化时，同步核对对外接口导航和 Skill
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可以启动同一可执行文件的 `--mcp` 模式。每个进程只与启动它的客户端通过标准输入和标准输出交换 JSON，不开放 MCP 网络端口。客户端自身如何处理数据由其配置决定，请只连接可信客户端。
 
@@ -63,7 +64,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | 工具 | 参数与行为 |
 | --- | --- |
 | `list_projects` | 列出项目 ID、名称、当前已保存环境、请求数、场景数、套件数 `suites` 与 `revision`。 |
-| `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。 |
+| `list_requests` | 用 `project_id` 查看请求 ID、方法和来源。`module_id` 为空字符串表示默认模块，`quick` 为真表示快捷请求。`has_request_schema` 和 `has_response_schema` 表示是否填写了请求和响应结构，`validate_response` 表示是否启用响应校验。省略结构原文和示例。 |
 | `list_scenarios` | 用 `project_id` 取得场景、执行摘要和套件列表。每个套件包含 `id`、`name`、有序的 `scene_ids` 和 `stop_on_fail`。 |
 | `list_reports` / `get_report` | 列出本地报告。用 `scene_id` 定位场景，按 `suite_id` 和 `run_id` 归组套件报告。将 `project_id`、`report_id` 传给 `get_report` 查阅计时及前 500 条步骤结果的状态、耗时和失败断言序号。行号、步骤号、迭代号 `iteration` 与失败断言序号从 1 开始。 |
 | `preview_curl` | 用 `curl` 静态解析一条命令。只返回摘要和警告，绝不调用 shell、读附件、保存或发送。 |
@@ -73,7 +74,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | `create_scenario` | 用 `name` 和有序请求 ID 数组 `steps` 保存场景，不会运行。 |
 | `run_request` / `run_scenario` | 传 `request_id` 或 `scenario_id` 运行。仅返回本次结果，不写入历史或本地报告。 |
 
-提供正文时，`body_kind` 应为 `text`、`json` 或 `xml`。不发送正文时可选 `none`。
+提供正文时，`body_kind` 应为 `text`、`json` 或 `xml`。不发送正文时可选 `none`。在桌面端设置请求与响应结构、响应校验、场景分支和循环。`save_request` 与 `create_scenario` 不接受这些设置。
 
 所有针对现有项目的写入和运行都要带上 `project_id` 与最新 `revision`。例如刚创建项目后，用最新版本新建一个测试请求。
 
@@ -90,6 +91,8 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 从保存结果得到 `saved.id` 和新版本。若确实要发送，向 `run_request` 提交该项目 ID、新版本和请求 ID。版本不匹配时重新读取后核对编辑。桌面未保存修改不会同步到 MCP 进程。如果桌面仍显示旧版本，请在保留未保存内容后重新加载项目。
 
+`run_request` 的 `response_valid` 为 `true` 表示响应结构匹配，为 `false` 表示校验未通过，为 `null` 表示本次没有执行结构校验。结构校验排在普通断言后，计入断言总数 `checks`。例如，状态码断言通过但结构校验失败时，可能得到 `{"status":200,"response_valid":false,"checks":2,"failed_checks":[2]}`。其中 `failed_checks` 列出失败断言的序号。
+
 ## 四、执行前核对场景
 
 先调用 `list_scenarios`。场景中的 `steps` 按顺序列出请求 ID，`execution` 按相同顺序给出每一步的设置。套件列表仅供查询，`run_scenario` 每次只运行指定场景，不会连带运行套件中的其他场景。
@@ -97,13 +100,15 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 | 字段 | 如何核对 |
 | --- | --- |
 | `rows` | 关联静态数据时采用该数据集的行数。绑定缺失、重复或空表时返回 0 并禁止运行。未绑定且无内嵌数据时按 1 行执行。 |
-| `execution` | 每步返回是否停用 `disabled`、是否有条件 `conditional`、每行执行次数 `repeat` 和每次执行前的等待 `delay_ms`。单条条件和组合条件均标记为 `conditional: true`，不返回条件组内容、变量名或比较值。 |
-| `planned_steps` | 全部数据行的最大请求次数，忽略停用步骤，按条件都满足计算重复次数。 |
+| `execution` | 每步返回是否停用 `disabled`、是否有条件 `conditional`、是否为 ELSE 分支 `is_else`、单步重复次数 `repeat` 和每次执行前的等待 `delay_ms`。单条条件、组合条件和 ELSE 均标记为 `conditional: true`，省略条件组内容、变量名与比较值。 |
+| `execution[].loop_steps`、`execution[].loop_count` | 在循环起点给出连续步数（含当前步骤）和总轮数。其余步骤均返回两个 0，包括循环内的后续步骤。 |
+| `planned_positions` | 展开全部数据行与循环后的步骤位置数，包含停用步骤，单步重复只占一个位置。 |
+| `planned_steps` | 全部数据行与循环的计划请求数上限，忽略停用步骤，计入单步重复和 IF、ELSE 两个分支。 |
 | `planned_wait_ms` | 全部数据行的配置等待时间上限，包含步骤延时和请求本身的前置等待，不包含网络耗时。 |
 
-例如，两行数据中每行第一步执行两次，第二步按条件执行一次，第三步停用。最多发送 6 次请求。如果第一步每次延时 250 毫秒且没有其他等待，`planned_wait_ms` 为 1,000。实际发送次数可能因条件、失败或取消而减少。`skip` 会占一条报告记录，报告总条数不等于请求次数。
+例如，两行数据各执行两轮，每轮第一步执行三次，第二步按条件执行一次，第三步停用。共访问 2 × 2 × 3 = 12 个位置，计划发送 2 × 2 × (3 + 1) = 16 次请求。若只在第一步每次等待 250 毫秒，`planned_wait_ms` 为 3,000。实际发送次数可能因条件、失败或取消而减少。`skip` 也会占一条报告记录。
 
-两个上限中任一个为 `null` 时，请在桌面端核对数据绑定、步骤配置和接口引用。MCP 要求数据行数乘以原始步骤数不超过 100，`planned_steps` 为 1 至 100，`planned_wait_ms` 小于 120,000。所有可能执行的请求均需符合来源和文件限制，包括有条件的步骤。实际发送前仍需核对项目版本和目标来源。
+任一计划值为 `null` 时，请在桌面端核对数据绑定、步骤配置和接口引用。MCP 要求 `planned_positions` 和 `planned_steps` 各为 1 至 100，`planned_wait_ms` 小于 120,000。所有可能执行的请求均需符合来源和文件限制，包括有条件的步骤。实际发送前仍需核对项目版本和目标来源。
 
 ## 五、读取套件报告
 
@@ -111,6 +116,7 @@ ApiKit 的桌面应用不调用模型。需要自动化时，外部客户端可�
 
 | 详情字段 | 含义 |
 | --- | --- |
+| `steps[].cycle` | 与 `run_scenario` 一致，循环轮次从 1 开始，0 表示未循环。每轮的单步重复序号 `iteration` 重新从 1 开始 |
 | `steps[].elapsed_us` | 单次请求耗时，单位为微秒 |
 | `duration_us` | 本场景总耗时，含等待，单位为微秒 |
 | `suite_duration_us` | 整轮套件从开始到结束的微秒数。同一轮的每份报告都记录这个值，统计时只取一次 |

@@ -4,7 +4,8 @@
 > - `src/main.rs` — 命令行入口及桌面与 stdio 模式选择
 > - `crates/apikit-core/src/mcp.rs` — 消息协议和连接生命周期
 > - `crates/apikit-core/src/mcp/tools.rs` — 工具发现、权限与调用参数
-> - `crates/apikit-core/src/runner/plan.rs` — 场景步骤条件和执行计划
+> - `crates/apikit-core/src/runner/plan.rs` — 场景分支、循环和执行计划
+> - `crates/apikit-core/src/contract.rs`、`crates/apikit-core/src/contract/prepare.rs` — 结构校验与支持的关键字
 > - `skills/apikit/SKILL.md` — 客户端可加载的操作说明
 > - `crates/apikit-server/src/lib.rs` — 协作服务和网页入口
 > - `crates/apikit-server/src/auth.rs` — 会话和桌面配对
@@ -16,7 +17,7 @@
 > - `crates/apikit-server/src/projects/tools.rs`、`crates/apikit-server/src/execute.rs` — 在线调试与场景执行
 >
 > **维护提示** — 调整命令行、MCP、Skill 或 HTTP 路由、权限和返回值时同步更新入口和验证步骤。
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ## 一、按用途选择入口
 
@@ -47,9 +48,10 @@
 1. 使用 `apikit --version` 和 `apikit --help` 核对正在使用的可执行文件。
 2. 按 [MCP 接入说明](../04-modules/04-mcp.md) 启动 `apikit --mcp`，完成 `initialize` 后调用 `tools/list`。默认可以看到六个只读工具。
 3. 调用 `list_projects` 核对项目 ID 和版本。用 `list_requests` 返回的 `module_id` 和 `quick` 区分同名接口与快捷请求。空模块 ID 表示默认模块。工具新增请求落在默认模块，修改已有请求保留其模块。写入和联网分别授权。
-4. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和每个场景的执行规则摘要。运行场景前核对 `rows`、`planned_steps` 和 `planned_wait_ms`。总等待含每次执行前的步骤等待和请求等待。MCP 单次场景最多 100 个步骤位置（含所有数据行）和 100 次请求，计划等待须少于 120 秒。
-5. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。`get_report` 的 `suite_duration_us` 为整轮耗时（微秒），`suite_parallelism` 为并发上限。两项可为 `null`。同一轮只统计一次套件耗时。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。
-6. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
+4. 用 `list_requests` 返回的 `has_request_schema`、`has_response_schema` 核对结构是否已填写，用 `validate_response` 核对是否启用响应校验。`run_request` 的 `response_valid` 返回校验是否通过，未校验时为 `null`。
+5. `list_projects` 返回套件数量 `suites`。`list_scenarios` 列出套件的有序场景 ID 和每个场景的执行规则摘要。运行前核对数据行数 `rows` 和展开循环后的计划值。MCP 要求步骤位置数 `planned_positions` 和计划请求数 `planned_steps` 各为 1 至 100。总等待 `planned_wait_ms` 包含步骤等待和请求等待，须小于 120,000 毫秒。
+6. 用 `list_reports`、`get_report` 返回的 `scene_id`、`suite_id` 和 `run_id` 定位场景及同一次套件运行。`get_report` 的 `suite_duration_us` 为整轮耗时（微秒），`suite_parallelism` 为并发上限。两项可为 `null`。同一轮只统计一次套件耗时。MCP 报告的行、步骤和重复序号 `iteration` 从 1 开始。循环轮次 `cycle` 从 1 开始，0 表示未循环。
+7. 接口有变化时，核对工具参数、返回字段、取消语义和版本冲突处理，运行 `cargo test --locked -p apikit-core --lib mcp::`，再用客户端验证首次连接与工具发现。
 
 ## 四、协作服务接口
 
@@ -101,6 +103,12 @@
 | `requests`、`modules`、`documents`、`datasets`、`scenarios`、`suites` | `set` 数组包含新增或修改后的完整资源。若有 `order`，只保留所列 ID 并按其顺序重排 |
 | `models`、`model_modules` | `set` 对象存放新增或修改的键值，`remove` 数组列出删除的键 |
 
+#### （1）请求和响应结构
+
+请求定义中的 `request_schema` 和 `schema` 分别存放请求和响应的 JSON Schema 字符串。空字符串表示未填写。布尔值 `validate_response` 默认关闭，启用后在收到响应时按 `schema` 校验，结果追加到普通断言之后。请求结构用于设计和示例校验，不阻止发送。旧项目缺少 `request_schema` 和 `validate_response` 时使用默认值。
+
+#### （2）场景条件
+
 场景的 `options` 与 `steps` 按位置对应。单条条件使用 `variable`、`op`、`expected`。组合条件设置 `op` 为 `groups`，顶层 `variable` 和 `expected` 留空。`groups` 包含 1 至 8 组，每组 1 至 8 条条件，组内全部满足、组间任一满足即可。其他模式省略 `groups`。
 
 例如，商品编号为 `A17` 且状态为 `ready`，或者尚无 `status` 变量时执行该步骤。对应的单步设置如下。
@@ -120,7 +128,28 @@
 }
 ```
 
-可用运算符为 `eq`、`ne`、`contains`、`exists`、`missing`。变量缺失时仅 `missing` 成立。变量的值含脱敏占位符时，五种判断均不成立。每行进入步骤时判断一次，多个组同时满足也只按 `repeat` 指定的次数执行。
+可用运算符为 `eq`、`ne`、`contains`、`exists`、`missing`。变量缺失时仅 `missing` 成立。变量的值含脱敏占位符时，五种判断均不成立。每次进入步骤时判断一次，多个组同时满足也只按 `repeat` 指定的次数执行。
+
+#### （3）分支与循环
+
+将 `op` 设为 `else`，只在紧邻的上一步条件不成立时执行。上一步须为单条或组合条件。若上一步停用、判断依赖脱敏值或执行失败，不会转入 ELSE。ELSE 不另填条件，不能作为循环起点，必须和前一步在同一循环范围内。
+
+在循环首步填写 `loop_steps`（含当前步的连续步数，1 至 10,000）和 `loop_count`（总轮数，2 至 100）。两个值同时省略或同为 0 表示这里没有循环起点。各段不能重叠、嵌套或越过场景末尾。每轮重新判断条件，沿用同一数据行中已提取的变量。运行时还需满足展开后的步骤和请求数上限。
+
+例如，每行数据查询两轮商品列表。每轮若存在 `itemId` 就查详情，否则查推荐。把下列场景片段中的请求 ID 替换为项目中已保存的 ID。
+
+```json
+{
+  "steps": ["list", "detail", "recommend"],
+  "options": [
+    { "loop_steps": 3, "loop_count": 2 },
+    { "op": "exists", "variable": "itemId" },
+    { "op": "else" }
+  ]
+}
+```
+
+每行展开为 6 个位置。预检同时计入两个分支，按 6 次请求计算限额。实际每轮最多执行其中一个分支，两轮最多发送 4 次请求。
 
 ### 3、审计记录
 
@@ -135,13 +164,41 @@
 
 ### 4、调试与转换
 
-以下入口均要求执行权限，其中导入 cURL 还需要项目写权限。生成代码和执行请求时，服务端会检查已提供的 `version`，版本过期返回 `409`。这些操作不会改写项目快照。
+以下入口均要求执行权限。导入 cURL 和校验示例还需要项目写权限。校验示例、生成代码和执行请求时，服务端会检查已提供的 `version`，版本过期返回 `409`。这些操作不会改写项目快照。
 
 | 方法与路径 | 输入和结果 |
 | --- | --- |
 | `POST /api/projects/{id}/import-curl` | 提交最多 64 KiB 的命令文本 `text`，返回解析后的 `request` 和 `warnings` |
+| `POST /api/projects/{id}/validate-schema` | 必填当前项目版本整数 `version`、结构字符串 `schema` 和示例字符串 `body`，返回布尔值 `valid` 及说明字符串 `message` |
 | `POST /api/projects/{id}/codegen` | 提交 `request` 和从 0 开始的[客户端索引](../../crates/apikit-core/src/codegen.rs) `index`，返回 `code` 和 `warnings` |
-| `POST /api/projects/{id}/execute` | 使用下表中的一种方式提交，返回请求响应或场景报告。执行者不能追加覆盖字段 |
+| `POST /api/projects/{id}/execute` | 选择已保存请求、已保存场景或临时调试，返回请求响应或场景报告。执行者不能追加覆盖字段 |
+
+#### （1）校验示例
+
+例如，对照项目版本 7 中已保存的 `Product` 模型校验一份 JSON 示例。请求和响应示例均使用 `schema` 传入待检查的结构，两个 JSON 文本都要编码为字符串。
+
+```json
+{
+  "version": 7,
+  "schema": "{\"$ref\":\"#/components/schemas/Product\"}",
+  "body": "{\"sku\":\"A17\"}"
+}
+```
+
+服务端不向目标接口发请求，也不保存示例或写入执行审计。模型只从该版本的项目快照读取。HTTP 成功时仍要检查 `valid`。示例不匹配、`schema` 或 `body` 字符串中的 JSON 无效、引用无法解析或约束不受支持时，返回 `valid: false`，原因见 `message`。
+
+校验器支持 JSON Schema 的一部分。结构文本上限为 256 KiB，正文上限为 8 MiB。传给服务端的整个 JSON 请求（含转义字符）受 10 MiB 上限约束。在线调试时目标请求和响应另受[服务端限额](../03-config/02-cloud.md)约束。
+
+| 范围 | 支持的内容 |
+| --- | --- |
+| 基本规则 | 布尔结构、`type`（含类型数组）、`nullable`、`enum`、`const`、`allOf` |
+| 对象与数组 | `properties`、`required`、`additionalProperties`、`items`，以及属性数和元素数的上下限 |
+| 字符串与数值 | 长度范围、`pattern`（Rust 正则语法）、数值上下限、开区间边界和 `multipleOf` |
+| 模型引用 | 仅解析 `#/components/schemas/模型名`。模型名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。禁止循环引用 |
+
+`format` 和 `example` 等注解不参与判断。`oneOf`、`anyOf` 和 `not` 等未支持的约束会导致校验失败。过深或展开后过于复杂的结构也会被拒绝。
+
+#### （2）执行请求与场景
 
 | 执行内容 | 提交字段 | 权限与版本 |
 | --- | --- | --- |
@@ -151,7 +208,7 @@
 
 例如执行版本 7 的既有请求，提交 `{"version":7,"request_id":"item-detail"}`，把 `item-detail` 换成当前项目的请求 ID。网页运行套件时，浏览器按场景分别调用 `execute`，沿用同一项目版本。默认串行，可在网页为本次运行选择并发 2 至 4 个场景。并发上限由浏览器控制，无需向 `execute` 增加字段。
 
-HTTP 场景报告中的 `row`、`step` 和 `iteration` 从 0 开始。场景的 `duration_us` 为含等待的总微秒数。响应与报告中各步骤的 `elapsed_us` 为请求微秒数，兼容字段 `elapsed_ms` 仍向下取整。未执行或没有相应计时时，微秒字段可以缺失。计划请求数计入执行次数和所有数据行，条件步骤按可能执行计算。线上场景的步数和等待上限见[网页执行范围](../03-config/02-cloud.md)。
+HTTP 场景报告中的 `row`、`step` 和 `iteration` 从 0 开始。循环轮次 `cycle` 从 1 开始，未循环时省略。场景的 `duration_us` 为含等待的总微秒数。响应与报告中各步骤的 `elapsed_us` 为请求微秒数，兼容字段 `elapsed_ms` 仍向下取整。未执行或没有相应计时时，微秒字段可以缺失。线上场景的步数和等待上限见[网页执行范围](../03-config/02-cloud.md)。
 
 服务端仅允许访问 `APIKIT_ONLINE_ORIGINS` 列出的公网来源，留空时关闭在线执行。涉及本机接口、私密变量或本地附件的操作请在桌面完成。调试请求成功送达服务端后，还要核对目标响应的 `status`、`error` 或场景报告的 `passed` 及各步结果。
 
