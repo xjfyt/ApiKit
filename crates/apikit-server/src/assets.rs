@@ -23,6 +23,7 @@ pub(super) fn routes() -> Router<AppState> {
         "response.css",
         "library.css",
         "automation.css",
+        "automation-graph.css",
         "access.css"
     );
     web!(
@@ -38,6 +39,9 @@ pub(super) fn routes() -> Router<AppState> {
         "automation.js",
         "automation-trend.js",
         "automation-rules.js",
+        "automation-graph.js",
+        "automation-flow.js",
+        "contract-doc.js",
         "access.js"
     );
     macro_rules! clients {
