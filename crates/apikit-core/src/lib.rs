@@ -11,10 +11,10 @@ pub fn now() -> u64 {
         .as_secs()
 }
 macro_rules! record {
- ($n:ident { $($key:ident : $ty:ty),* $(,)? }) => {
+ ($n:ident { $($(#[$attr:meta])* $key:ident : $ty:ty),* $(,)? }) => {
  #[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
  #[serde(default)]
- pub struct $n {$(pub $key:$ty),*}
+ pub struct $n {$($(#[$attr])* pub $key:$ty),*}
  }}
 record!(Row {
     enabled: bool,
@@ -74,6 +74,10 @@ record!(Response{
     head_ms: u64,
     timing: http::Timing,
     llm: Option<llm::Output>,
+    #[serde(skip)]
+    stream: stream::Log,
+    #[serde(skip)]
+    insight: Option<insight::Insight>,
     size: usize,
     headers: Vec<Row>,
     body: String,
@@ -119,8 +123,10 @@ pub mod codegen;
 pub mod curl;
 pub mod http;
 pub mod import;
+pub mod insight;
 pub mod llm;
 pub mod mcp;
 pub mod network;
 pub mod runner;
 pub mod store;
+pub mod stream;

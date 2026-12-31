@@ -16,6 +16,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, runtime::Handle, sync::Semaphore, time::timeout};
 
 mod models;
+mod visual;
 pub use models::add_model_examples;
 
 type Reply = OutgoingResponse<BoxBody<Bytes, Infallible>>;
@@ -297,6 +298,9 @@ async fn handle(req: IncomingRequest<Incoming>, host: &str) -> Result<Reply, Inf
     let Ok(data) = Limited::new(body, 64 * 1024).collect().await else {
         return Ok(reply(413, json!({"error":"示例请求过大或不完整"})));
     };
+    if let Some(response) = visual::serve(parts.method.as_str(), parts.uri.path()) {
+        return Ok(response);
+    }
     let body = serde_json::from_slice(&data.to_bytes()).unwrap_or(Value::Null);
     if parts.method == hyper::Method::POST
         && let Some(protocol) = models::Protocol::for_path(parts.uri.path())
@@ -375,43 +379,46 @@ mod tests {
         let p = project(&base);
         // Replay the paced streams concurrently while respecting the server's
         // connection limit. Each task still uses its own isolated cookie jar.
-        for batch in p.requests.chunks(8) {
-            let mut jobs = tokio::task::JoinSet::new();
-            for req in batch {
-                let req = req.clone();
-                let vars = p.values();
-                jobs.spawn(async move {
-                    let result = http::execute(&req, &vars, CancellationToken::new()).await;
-                    (req, result)
-                });
+        let mut jobs = tokio::task::JoinSet::new();
+        let slots = Arc::new(Semaphore::new(8));
+        for req in &p.requests {
+            let slots = slots.clone();
+            let req = req.clone();
+            let vars = p.values();
+            jobs.spawn(async move {
+                let _slot = slots.acquire().await.unwrap();
+                let result = http::execute(&req, &vars, CancellationToken::new()).await;
+                (req, result)
+            });
+        }
+        for (req, result) in jobs.join_all().await {
+            assert!(result.error.is_empty(), "{}: {}", req.name, result.error);
+            assert!(
+                (200..300).contains(&result.status),
+                "{}: {}",
+                req.name,
+                result.body
+            );
+            assert!(
+                result.checks.iter().all(|c| c.passed),
+                "{}: {:?}",
+                req.name,
+                result.checks
+            );
+            if !req.example.is_empty() {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&req.example).unwrap(),
+                    serde_json::from_str::<Value>(&result.body).unwrap()
+                );
             }
-            for (req, result) in jobs.join_all().await {
-                assert!(result.error.is_empty(), "{}: {}", req.name, result.error);
-                assert!(
-                    (200..300).contains(&result.status),
-                    "{}: {}",
-                    req.name,
-                    result.body
-                );
-                assert!(
-                    result.checks.iter().all(|c| c.passed),
-                    "{}: {:?}",
-                    req.name,
-                    result.checks
-                );
-                if !req.example.is_empty() {
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&req.example).unwrap(),
-                        serde_json::from_str::<Value>(&result.body).unwrap()
-                    );
-                }
-                if req.url.starts_with("{{baseUrl}}/v1/") {
-                    let output = result.llm.unwrap();
-                    assert!(output.complete && output.error.is_empty(), "{}", req.name);
-                    assert_eq!(output.streaming, output.first_token_ms.is_some());
-                } else {
-                    assert!(result.llm.is_none());
-                }
+            if let Some(id) = req.id.strip_prefix(visual::ID_PREFIX) {
+                visual::verify(id, &result);
+            } else if req.id.starts_with(models::ID_PREFIX) {
+                let output = result.llm.unwrap();
+                assert!(output.complete && output.error.is_empty(), "{}", req.name);
+                assert_eq!(output.streaming, output.first_token_ms.is_some());
+            } else {
+                assert!(result.llm.is_none());
             }
         }
     }

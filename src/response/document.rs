@@ -220,7 +220,13 @@ impl Document {
     pub fn new(page: Page, response: Option<&Response>, req: &Request, reveal: bool) -> Self {
         let mut doc = Self::default();
         match page {
-            Page::Model | Page::Compare | Page::Timing => {}
+            Page::Model
+            | Page::Compare
+            | Page::Timing
+            | Page::Agent
+            | Page::Decision
+            | Page::Events
+            | Page::Media => {}
             Page::Pretty | Page::Raw => {
                 if let Some(res) = response.filter(|v| !v.bytes.is_empty() && is_binary(v)) {
                     doc.text = hex(&res.bytes);

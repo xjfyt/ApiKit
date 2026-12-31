@@ -9,7 +9,7 @@ use apikit_core::{
     Request, Vars,
     codegen::{self, CLIENTS},
 };
-use preview::Preview;
+pub(crate) use preview::Preview;
 pub(crate) use preview::colors;
 use winit::keyboard::NamedKey;
 

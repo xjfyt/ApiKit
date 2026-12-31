@@ -31,7 +31,7 @@ cargo run --locked --release
 2. 打开左栏「测试 → 报价校验」，点「运行」并核对目标。三个步骤依次查询列表、提取商品编号、读取价格和计算报价。展开报告可查看各项检查。
 3. 点击顶部项目名新建自己的项目。通过右上角的环境管理设置 `baseUrl`，请求地址可写成 `{{baseUrl}}/items/42`。切换到自己的接口前请核对请求方法和目标环境。
 
-示例服务只监听 `127.0.0.1` 的临时端口，随桌面进程退出。内含 8 个商店接口和 6 个模型响应示例，写操作只返回模拟结果。示例环境的 `baseUrl` 在启动时更新，建议把自己的服务地址放在新环境或新项目里。
+示例服务只监听 `127.0.0.1` 的临时端口，随桌面进程退出。内含 8 个商店接口、6 个模型响应示例和 8 个可视化示例，写操作只返回模拟结果。示例环境的 `baseUrl` 在启动时更新，建议把自己的服务地址放在新环境或新项目里。
 
 ![本地场景运行报告](docs/images/report.png)
 
@@ -49,11 +49,24 @@ cargo run --locked --release
 
 ### 模型输出、耗时和对比
 
-打开「示例商店 → 模型响应 → Responses · 流式」，点「发送」。本机即可体验 Markdown 逐段渲染、首 Token、输入输出用量和原始 SSE。Chat Completions、Responses、Anthropic Messages 和 Gemini generateContent 均支持自动识别。点击「耗时」查看连接、DNS、响应头、首块、读取及总耗时。重复发送可在同一标签中对比两次结果。
+打开「示例商店 → 模型响应 → Responses · 流式」，点「发送」。左侧逐段渲染 Markdown，右侧显示每条 SSE 的时间、类型和数据。拖动分隔线调整宽度，点击事件检查 JSON，点「SSE 分屏」可收起或恢复事件流。支持自动识别 Chat Completions、Responses、Anthropic Messages 和 Gemini generateContent。点击「耗时」查看连接、DNS、响应头、首块、首 Token、读取及总耗时。重复发送可在同一标签中对比两次结果。
 
 [阅读协议、计时口径和预览限制](docs/responses.md) · [响应对比](docs/images/compare.png)
 
 ![模型响应](docs/images/model.png)
+
+### Agent、决策与媒体
+
+打开「示例商店 → 可视化示例」。这组请求使用本机固定回复，不需要密钥。
+
+| 示例 | 试一试 |
+| --- | --- |
+| [Agent · 查库存](docs/images/agent.png) | 打开 Agent 标签，核对工具参数与输出，点击事件编号跳转到首次出现该步骤的 SSE |
+| [System One · 库存评估](docs/images/systemone.png) | 对照多题选择、评分和是非概率，展开候选分布 |
+| 决策 · 补货建议 | 查看建议、原因、置信度与候选分数 |
+| [图片 · 生成图标](docs/images/images.png) | 切换图片、放大预览或保存原图 |
+| 视频 · 生成进度、查看结果、获取样片 | 查看任务状态，按需打开下一条 GET 草稿，手动发送后可保存并播放本机样片 |
+| [SSE · 订单物流](docs/images/events-expanded.png) | 跟随物流更新，查看单条事件的原始数据与格式化结果 |
 
 在 Body 中选择 JSON 可使用括号配对、自动缩进、折叠和错误定位。Tab 增加缩进，Shift + Tab 减少缩进。超过 512 KiB 时保留基础编辑，暂停实时语法分析。
 

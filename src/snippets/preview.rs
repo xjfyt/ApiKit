@@ -19,7 +19,7 @@ struct Line {
 }
 
 #[derive(Default)]
-pub(super) struct Preview {
+pub(crate) struct Preview {
     pub clipped: bool,
     lines: Vec<Line>,
     tokens: Vec<(Range<usize>, Color)>,

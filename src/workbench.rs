@@ -1,7 +1,7 @@
 use crate::{
     automation::{self, Automation},
     demo, environment, request,
-    response::{self, Viewer},
+    response::{self, Received, Viewer},
     snippets, theme,
     ui::*,
 };
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
 
 pub enum Event {
-    Progress(String, String, Arc<Mutex<Option<Response>>>),
-    Response(String, String, String, Box<(Request, Vars)>, Box<Response>),
+    Progress(String, String, Arc<Mutex<Option<Received>>>),
+    Response(String, String, String, Box<(Request, Vars)>, Box<Received>),
     Report(String, Report),
 }
 pub struct Tab {
@@ -33,6 +33,8 @@ pub struct Tab {
     pub dirty: bool,
     pub running: Option<(String, CancellationToken)>,
     pub pinned: bool,
+    // Returned links can contain signed paths or opaque tokens.
+    pub media_link: bool,
 }
 impl Tab {
     pub fn new(request: Request) -> Self {
@@ -50,10 +52,21 @@ impl Tab {
             dirty: false,
             running: None,
             pinned: false,
+            media_link: false,
         }
     }
     pub(crate) fn sent_snapshot(req: &Request, vars: Vars) -> Box<snippets::State> {
         Box::new(snippets::State::snapshot(req, vars))
+    }
+    pub(crate) fn finish(&mut self, req: &Request, vars: Vars, response: Received) {
+        let mut snapshot = Self::sent_snapshot(req, vars);
+        if let Some(old) = self.draft.as_ref().or(self.sent.as_ref()) {
+            snapshot.inherit_preferences(old);
+        }
+        self.draft = None;
+        self.sent = Some(snapshot);
+        self.running = None;
+        self.response = Some(self.view.accept(response, true));
     }
     pub fn active_code(&mut self) -> Option<&mut snippets::State> {
         if self.running.is_some() {
@@ -333,7 +346,7 @@ impl Work {
             .iter()
             .map(|t| SavedTab {
                 id: t.request.id.clone(),
-                draft: t.dirty.then(|| t.request.clone()),
+                draft: (t.dirty && !t.media_link).then(|| t.request.clone()),
                 pinned: t.pinned,
             })
             .collect();
@@ -502,28 +515,50 @@ impl Work {
             .begin(tab.response.take().as_ref(), tab.draft.is_some());
         tab.running = Some((ticket.clone(), cancel.clone()));
         self.rt.spawn(async move {
-            // A stalled window must not queue an unbounded series of growing
-            // response snapshots. A single wake always consumes the newest one.
-            let slot = Arc::new(Mutex::new(None));
-            let response = http::execute_live(&req, &vars, cancel, jar, |partial| {
-                let Ok(mut pending) = slot.lock() else { return };
-                let wake = pending.replace(partial).is_none();
-                drop(pending);
-                if wake {
-                    let _ = proxy.send_event(Event::Progress(
-                        uid.clone(),
-                        ticket.clone(),
-                        slot.clone(),
-                    ));
+            // Neither slow image decoders nor a stalled window should block
+            // the socket reader. Keep only one pending preview at each stage.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let fetch = http::execute_live(&req, &vars, cancel, jar, move |partial| {
+                let _ = tx.try_send(partial);
+            });
+            let display = async {
+                let slot = Arc::new(Mutex::new(None));
+                let mut cache = response::PreviewCache::default();
+                while let Some(partial) = rx.recv().await {
+                    let Ok((frame, next)) = tokio::task::spawn_blocking(move || {
+                        (Received::prepare(partial, Some(&mut cache)), cache)
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    cache = next;
+                    let Ok(mut pending) = slot.lock() else { break };
+                    let wake = pending.replace(frame).is_none();
+                    drop(pending);
+                    if wake {
+                        let _ = proxy.send_event(Event::Progress(
+                            uid.clone(),
+                            ticket.clone(),
+                            slot.clone(),
+                        ));
+                    }
                 }
-            })
-            .await;
+            };
+            let (response, ()) = tokio::join!(fetch, display);
+            let frame = tokio::task::spawn_blocking(move || Received::prepare(response, None))
+                .await
+                .unwrap_or_else(|_| {
+                    let mut frame = Received::default();
+                    frame.res.error = "解析响应失败".into();
+                    frame
+                });
             let _ = proxy.send_event(Event::Response(
                 pid,
                 uid,
                 ticket,
                 Box::new((req, public_vars)),
-                Box::new(response),
+                Box::new(frame),
             ));
         });
         Ok(())
@@ -538,8 +573,7 @@ impl Work {
                             .is_some_and(|v| v.0 == ticket && !v.1.is_cancelled())
                 }) && let Some(partial) = slot.lock().ok().and_then(|mut frame| frame.take())
                 {
-                    t.view.receive(&partial, false);
-                    t.response = Some(partial);
+                    t.response = Some(t.view.accept(partial, false));
                 }
             }
             Event::Response(pid, uid, ticket, req, resp) => {
@@ -554,16 +588,9 @@ impl Work {
                     return Ok(());
                 };
                 let (req, public_vars) = *req;
-                let h = store::history(&req, &resp);
-                let mut snapshot = Tab::sent_snapshot(&req, public_vars);
-                if let Some(old) = t.draft.as_ref().or(t.sent.as_ref()) {
-                    snapshot.inherit_preferences(old);
-                }
-                t.draft = None;
-                t.sent = Some(snapshot);
-                t.running = None;
-                t.view.receive(&resp, true);
-                t.response = Some(*resp);
+                let h = (!t.media_link).then(|| store::history(&req, &resp.res));
+                t.finish(&req, public_vars, *resp);
+                let Some(h) = h else { return Ok(()) };
                 let history = &mut self.projects[self.project].history;
                 history.insert(0, h);
                 history.truncate(1000);
@@ -629,6 +656,8 @@ impl Work {
         }
         let private = store::save_with_feedback(&mut self.projects[self.project])?;
         self.t().dirty = false;
+        self.t().media_link = false;
+        self.reveal_tab = true;
         self.notice(if private {
             "已保存 · 私密值未写入项目"
         } else {
@@ -827,7 +856,13 @@ impl Work {
             }
         }
         match action {
-            A::Idle | A::Focus(_) | A::Window(_) | A::Drag | A::ResizeSide | A::ResizeResponse => {}
+            A::Idle
+            | A::Focus(_)
+            | A::Window(_)
+            | A::Drag
+            | A::ResizeSide
+            | A::ResizeEvents
+            | A::ResizeResponse => {}
             A::Select(items) => {
                 self.popup = Some(Popup {
                     items,
@@ -835,12 +870,16 @@ impl Work {
                     offset: 0.,
                 })
             }
-            A::Panel => self.hidden = !self.hidden,
+            A::Panel => {
+                self.hidden = !self.hidden;
+                self.reveal_tab = true;
+            }
             A::Nav(n) => {
                 if self.nav == 1 && self.scene_dirty {
                     self.save_project()?
                 }
                 self.nav = n;
+                self.reveal_tab = true;
                 self.settings_y = 0.;
                 self.filter.clear();
                 self.tree_y = 0.;
@@ -909,8 +948,20 @@ impl Work {
                 request::apply(a, &mut t.request, &mut t.query)?;
                 t.dirty = true;
             }
+            A::Resp(response::Action::OpenUrl(link)) => {
+                let url = response::media::remote(&link).ok_or("不支持此媒体地址")?;
+                let mut draft = Request::new();
+                draft.name = "媒体请求".into();
+                draft.url = url.into();
+                self.push(draft, false);
+                self.t().media_link = true;
+                self.notice("已新建临时 GET，请检查地址后手动发送");
+            }
             A::Resp(a) => {
-                let copied = a == response::Action::Copy;
+                let copied = matches!(
+                    a,
+                    response::Action::Copy | response::Action::Events(response::EventAction::Copy)
+                );
                 let t = self.t();
                 response::apply(a, &mut t.view, t.response.as_ref(), &mut t.request)?;
                 if copied {
@@ -1030,6 +1081,7 @@ impl Work {
             A::ClearHistory => self.show(Modal::Clear, "", ""),
             A::ClearFilter => {
                 self.filter.clear();
+                self.reveal_tab = true;
                 self.tree_y = 0.;
                 self.settings_y = 0.
             }

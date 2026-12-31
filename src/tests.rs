@@ -379,7 +379,7 @@ fn streaming_workspace_renders_models_timings_and_keeps_the_selected_view() {
                 .as_ref()
                 .is_some_and(|m| m.text.contains("45.80") && !m.text.contains("下单前"))
             {
-                *frames.lock().unwrap() = Some(frame);
+                *frames.lock().unwrap() = Some(response::Received::prepare(frame, None));
             }
         },
     ));
@@ -411,7 +411,27 @@ fn streaming_workspace_renders_models_timings_and_keeps_the_selected_view() {
     t.response = Some(response);
     app.act(A::Resp(Action::Tab(Page::Model)));
     snap(&mut g, &mut app, "model");
-    for page in [Page::Model, Page::Timing, Page::Actual, Page::Raw] {
+    let grip = app.io.hits.rect_of(&A::ResizeEvents).unwrap();
+    let right = grip.x + 48.;
+    app.io.cursor = (right, grip.y + 75.);
+    app.wheel(0., 35.);
+    assert_eq!(app.work.tab().view.offset, 0.);
+    app.drag = Some(A::ResizeEvents);
+    app.moved(grip.x - 60., grip.y + 90.);
+    app.drag = None;
+    snap(&mut g, &mut app, "model-resized");
+    assert!(app.io.hits.rect_of(&A::ResizeEvents).unwrap().x < grip.x - 40.);
+    app.act(A::Resp(Action::Split));
+    snap(&mut g, &mut app, "model-full");
+    assert!(app.io.hits.rect_of(&A::ResizeEvents).is_none());
+    app.act(A::Resp(Action::Split));
+    for page in [
+        Page::Model,
+        Page::Events,
+        Page::Timing,
+        Page::Actual,
+        Page::Raw,
+    ] {
         let action = A::Resp(Action::Tab(page));
         let b = app.io.hits.rect_of(&action).unwrap();
         assert_eq!(
@@ -470,4 +490,144 @@ fn completed_responses_create_one_comparison_per_tab() {
     app.act(A::New);
     snap(&mut g, &mut app, "blank");
     assert!(app.io.hits.rect_of(&action).is_none());
+}
+
+#[test]
+fn visual_response_workflow_and_media_drafts() {
+    use response::{Action, MediaAction, Page};
+    let (rt, mut app) = fixture();
+    let base = demo::start(rt.handle()).unwrap();
+    app.work.projects[0].environments[0].vars[0].value = base;
+    let mut g = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    for (id, page) in [
+        ("agent", Page::Model),
+        ("systemone", Page::Decision),
+        ("decision", Page::Decision),
+        ("images", Page::Media),
+        ("video", Page::Media),
+        ("video-status", Page::Media),
+        ("video-content", Page::Media),
+        ("events", Page::Events),
+    ] {
+        let index = app
+            .work
+            .p()
+            .requests
+            .iter()
+            .position(|v| v.id == format!("apikit-demo-visual-{id}"))
+            .unwrap();
+        app.act(A::Open(index));
+        app.act(A::Page(1));
+        let t = app.work.t();
+        t.view.begin(None, false);
+        t.running = Some(("sent".into(), CancellationToken::new()));
+        let req = t.request.clone();
+        let vars = app.work.p().values();
+        let res = rt.block_on(http::execute(&req, &vars, CancellationToken::new()));
+        assert_eq!(res.status, 200);
+        let frame = response::Received::prepare(res, None);
+        // Drive the desktop completion path without persisting demo history.
+        app.work.t().finish(&req, vars, frame);
+        assert_eq!(app.work.tab().view.page, page, "{id}");
+        if id == "agent" {
+            snap(&mut g, &mut app, "agent-stream");
+            app.act(A::Resp(Action::Tab(Page::Agent)));
+        }
+        snap(&mut g, &mut app, id);
+        assert!(app.io.hits.rect_of(&A::Open(index)).is_some(), "{id}");
+        for action in [
+            Action::Tab(page),
+            Action::Tab(Page::Raw),
+            Action::Tab(Page::Timing),
+            Action::Search,
+        ] {
+            let button = A::Resp(action);
+            let b = app.io.hits.rect_of(&button).unwrap();
+            assert_eq!(
+                app.io.hits.at(b.x + b.w * 0.5, b.y + b.h * 0.5),
+                Some(&button),
+                "{id}"
+            );
+        }
+        match id {
+            "agent" => {
+                let r = app.work.tab().response.as_ref().unwrap();
+                let seq = r.insight.as_ref().unwrap().steps[0].event_seq.unwrap();
+                let origin = r.stream.events.iter().find(|e| e.seq == seq).unwrap();
+                assert_eq!(origin.name, "response.output_item.added");
+                let jump = A::Resp(Action::Locate(seq));
+                let b = app.io.hits.rect_of(&jump).unwrap();
+                assert_eq!(
+                    app.io.hits.at(b.x + 0.5 * b.w, b.y + 0.5 * b.h),
+                    Some(&jump)
+                );
+                app.act(jump);
+                assert_eq!(app.work.tab().view.page, Page::Events);
+                snap(&mut g, &mut app, "agent-origin");
+                app.act(A::Resp(Action::Events(response::EventAction::Close)));
+                assert_eq!(app.work.tab().view.page, Page::Agent);
+                snap(&mut g, &mut app, "agent-return");
+                let action = A::Resp(Action::Insight(response::InsightAction::Toggle(0)));
+                assert!(app.io.hits.rect_of(&action).is_some());
+                app.act(action);
+                snap(&mut g, &mut app, "agent-toggle");
+            }
+            "video" | "video-status" => {
+                let res = app.work.tab().response.as_ref().unwrap();
+                let data: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+                let next = if id == "video" {
+                    format!("{}/{}", res.final_url, data["id"].as_str().unwrap())
+                } else {
+                    format!("{}/content", res.final_url)
+                };
+                let action = A::Resp(Action::OpenUrl(next.clone()));
+                assert!(app.io.hits.rect_of(&action).is_some(), "{id}");
+                let n = app.work.tabs.len();
+                app.act(action);
+                assert_eq!(app.work.tabs.len(), n + 1);
+                let t = app.work.tab();
+                assert!(t.media_link && t.running.is_none() && t.response.is_none());
+                assert_eq!(t.request.url, next);
+                assert_eq!(t.request.method, "GET");
+                assert!(t.request.headers.is_empty() && t.request.auth_value.is_empty());
+                continue;
+            }
+            "video-content" => assert!(
+                app.io
+                    .hits
+                    .rect_of(&A::Resp(Action::Media(MediaAction::Play)))
+                    .is_some()
+            ),
+            "images" => {
+                let action = A::Resp(Action::Media(MediaAction::Select(1)));
+                assert!(app.io.hits.rect_of(&action).is_some());
+                app.act(action);
+                snap(&mut g, &mut app, "images-second");
+            }
+            "events" => {
+                let e = app.work.tab().response.as_ref().unwrap().stream.events[1].clone();
+                let open = A::Resp(Action::Events(response::EventAction::Open(e)));
+                assert!(app.io.hits.rect_of(&open).is_some());
+                app.act(open);
+                snap(&mut g, &mut app, "events-expanded");
+            }
+            _ => {}
+        }
+        g.resize_offscreen(980., 660., 1.);
+        app.act(A::Theme(theme::Mode::Dark));
+        snap(&mut g, &mut app, &format!("{id}-small"));
+        app.act(A::Theme(theme::Mode::Light));
+        g.resize_offscreen(1350., 850., 1.);
+    }
+    for link in [
+        "file:///tmp/test",
+        "https://user@example.test/video",
+        "https://{{host}}/",
+    ] {
+        assert!(
+            app.work
+                .command(A::Resp(Action::OpenUrl(link.into())), Rect::default())
+                .is_err()
+        );
+    }
 }

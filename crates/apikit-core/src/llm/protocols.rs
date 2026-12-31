@@ -6,7 +6,6 @@ use super::assembly::{
     Part::*,
     Protocol::{self, *},
 };
-use super::parse;
 use serde_json::Value;
 
 fn string(v: &Value) -> &str {
@@ -125,7 +124,13 @@ impl Assembly {
         }
     }
 
-    pub(super) fn event(&mut self, name: &str, data: &[u8], elapsed_ms: u64) {
+    pub(super) fn event(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        value: Option<&Value>,
+        elapsed_ms: u64,
+    ) {
         if self.meta.complete || !self.meta.error.is_empty() {
             return;
         }
@@ -133,7 +138,7 @@ impl Assembly {
             self.meta.complete = self.protocol.is_some();
             return;
         }
-        let Some(v) = parse(data, false) else {
+        let Some(v) = value else {
             if self.protocol.is_some() && name != "ping" && data.trim_ascii().starts_with(b"{") {
                 self.invalid = true;
             }
@@ -141,14 +146,14 @@ impl Assembly {
         };
         let kind = v["type"].as_str().unwrap_or(name);
         if self.protocol.is_none() {
-            self.protocol = identify(&v, kind, true);
+            self.protocol = identify(v, kind, true);
         }
         let Some(protocol) = self.protocol else {
             return;
         };
         self.now = elapsed_ms;
         self.meta.streaming = true;
-        self.consume(protocol, kind, &v);
+        self.consume(protocol, kind, v);
     }
 
     fn consume(&mut self, protocol: Protocol, kind: &str, v: &Value) {

@@ -62,8 +62,11 @@ pub(super) fn header(
     } else {
         0.
     };
-    let buttons = sections.iter().filter(|s| s.2).count() as f32 * 49. + extra;
-    let stacked = area.w - buttons < 500.;
+    let can_split = !v.search && !res.stream.is_empty();
+    let buttons = sections.iter().filter(|s| s.2).count() as f32 * 49.
+        + extra
+        + if can_split { 84. } else { 0. };
+    let stacked = area.w - buttons < 440.;
     let right = area.right() - 14.;
     let mut x = lhs;
     let limit = if stacked { right } else { right - buttons - 8. };
@@ -165,6 +168,19 @@ pub(super) fn header(
             v.section == section,
         );
         x += 49.;
+    }
+    if can_split {
+        let split = r(x + 3., y + 7., 78., 26.);
+        button(ui, split, "SSE 分屏", Action::Split, !v.split_off);
+        if ui.hover(split) {
+            ui.io.hint = if v.split_off {
+                "并排显示模型输出与事件流"
+            } else {
+                "收起右侧事件流"
+            }
+            .into();
+        }
+        x += 84.;
     }
     if running {
         button(

@@ -45,6 +45,7 @@ pub enum A {
     Idle,
     Drag,
     ResizeSide,
+    ResizeEvents,
     ResizeResponse,
     Window(u8),
     Focus(F),
@@ -185,7 +186,12 @@ impl Ui<'_, '_> {
         if b.h <= 66.
             && !matches!(
                 a,
-                A::Focus(_) | A::Idle | A::Drag | A::ResizeSide | A::ResizeResponse
+                A::Focus(_)
+                    | A::Idle
+                    | A::Drag
+                    | A::ResizeSide
+                    | A::ResizeResponse
+                    | A::ResizeEvents
             )
         {
             let down = self

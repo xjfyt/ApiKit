@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = {version="1",features=["preserve_order"]}
 tower = "0.5"
 reqwest = { version = "0.12", default-features=false, features=["rustls-tls-native-roots","system-proxy","stream","multipart","gzip","brotli","deflate","json"] }

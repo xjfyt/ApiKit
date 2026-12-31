@@ -12,14 +12,17 @@ fn upgrades_only_the_original_loopback_workspace_and_preserves_user_changes() {
     assert!(!add_model_examples(&mut shop));
     shop.environments[0].vars[0].value = "http://127.0.0.1:12345".into();
     shop.requests[0].description = "保留用户的备注".into();
-    for field in 0..5 {
+    for field in 0..6 {
         let mut other = shop.clone();
         match field {
             0 => other.id = "other".into(),
             1 => other.active_env = "other".into(),
             2 => other.environments[0].id = "other".into(),
-            3 => other.folders.push(FOLDER.into()),
-            _ => other.requests[0].folder = FOLDER.into(),
+            3 => other.environments[0].vars[0].enabled = false,
+            4 => other.environments[0].vars[0].value = "http://127.0.0.1:0".into(),
+            _ => other.environments[0]
+                .vars
+                .push(Row::new("baseUrl", "https://example.test")),
         }
         let before = other.clone();
         assert!(!add_model_examples(&mut other));
@@ -28,10 +31,45 @@ fn upgrades_only_the_original_loopback_workspace_and_preserves_user_changes() {
     let before = shop.clone();
     assert!(add_model_examples(&mut shop));
     assert!(shop.requests.starts_with(&before.requests));
-    assert_eq!(shop.requests.len(), before.requests.len() + 6);
-    assert_eq!(shop.folders.last().unwrap(), FOLDER);
+    assert_eq!(
+        shop.requests.len(),
+        before.requests.len() + 6 + visual::samples().count()
+    );
+    assert_eq!(&shop.folders[3..], &[FOLDER, visual::FOLDER]);
     assert!(!add_model_examples(&mut shop));
-    // A moved request keeps its identity even if the demo folder was removed.
+}
+
+#[test]
+fn upgrades_model_only_shops_without_overwriting_moved_or_deleted_samples() {
+    let mut shop = project("http://127.0.0.1:12345");
+    shop.folders.retain(|f| f != visual::FOLDER);
+    shop.requests.retain(|r| r.folder != visual::FOLDER);
+    // Previous version, with one renamed model request and the rest removed.
+    shop.folders.pop();
+    shop.requests
+        .retain(|r| r.folder != FOLDER || r.name == "Responses · 流式");
+    let moved = shop.requests.last_mut().unwrap();
+    moved.folder = "自定义".into();
+    moved.description = "个人备注".into();
+    for conflict in [true, false] {
+        let mut other = shop.clone();
+        if conflict {
+            other.folders.push(visual::FOLDER.into());
+        } else {
+            other.requests[0].folder = visual::FOLDER.into();
+        }
+        let before = other.clone();
+        assert!(!add_model_examples(&mut other));
+        assert_eq!(other, before);
+    }
+    let before = shop.clone();
+    assert!(add_model_examples(&mut shop));
+    assert!(shop.requests.starts_with(&before.requests));
+    assert_eq!(
+        shop.requests.len(),
+        before.requests.len() + visual::samples().count()
+    );
+    // Likewise, preserve user changes to the newly introduced group.
     shop.folders.pop();
     shop.requests.truncate(before.requests.len() + 1);
     shop.requests.last_mut().unwrap().folder = "自定义".into();

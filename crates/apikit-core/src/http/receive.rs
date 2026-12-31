@@ -43,6 +43,9 @@ impl<'a> Receiver<'a> {
             .split(';')
             .next()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        if events {
+            self.decoder.expect_events();
+        }
         let mut next_frame = Instant::now();
         let mut pending = false;
         loop {
@@ -73,13 +76,17 @@ impl<'a> Receiver<'a> {
             let bytes = &chunk[..chunk.len().min(remaining)];
             self.out.bytes.extend_from_slice(bytes);
             self.out.size = self.out.bytes.len();
+            let had_events = self.decoder.has_events();
             self.decoder.push(bytes, elapsed);
             if chunk.len() > remaining {
                 self.out.truncated = true;
                 break;
             }
-            if self.progress.is_some() && (events || self.decoder.recognized()) {
-                pending = Instant::now() < next_frame;
+            let has_events = self.decoder.has_events();
+            if self.progress.is_some() && (events || has_events) {
+                // A preceding partial packet should never throttle the
+                // first complete event, even for a non-model SSE stream.
+                pending = had_events == has_events && Instant::now() < next_frame;
                 if !pending {
                     next_frame = self.preview();
                 }
@@ -113,6 +120,7 @@ impl<'a> Receiver<'a> {
             body: String::from_utf8_lossy(raw).into_owned(),
             truncated: out.size > LIVE_BYTES,
             llm: self.decoder.snapshot(),
+            stream: self.decoder.stream(),
             timing,
             ..Default::default()
         });
@@ -141,6 +149,7 @@ impl<'a> Receiver<'a> {
                 self.decoder.finish(out.elapsed_ms);
             }
             out.llm = self.decoder.snapshot();
+            out.stream = self.decoder.stream();
             decode(out, &self.content_type);
         }
         self.out
@@ -150,6 +159,81 @@ impl<'a> Receiver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn ordinary_sse_publishes_complete_events_before_eof_with_packet_times() {
+        for (mime, prefix) in [
+            ("text/event-stream; charset=utf-8", "extension: trace\n"),
+            ("text/plain", ""),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let server_ready = ready.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let first = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n{prefix}id: 1\nevent: progress\ndata: started\n\n"
+                );
+                socket.write_all(first.as_bytes()).await.unwrap();
+                server_ready.notified().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                socket
+                    .write_all(b"id: 2\ndata: finished\n\n")
+                    .await
+                    .unwrap();
+            });
+            let preview = std::sync::Mutex::new(None);
+            let progress = |response: Response| {
+                if response.stream.total == 1 {
+                    *preview.lock().unwrap() = Some(response);
+                    ready.notify_one();
+                }
+            };
+            let mut receiver = Receiver::new(Some(&progress));
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            receiver.start = Some(Instant::now());
+            let response = client.get(url).send().await.unwrap();
+            receiver.out.status = response.status().as_u16();
+            receiver.read(response).await.unwrap();
+            let done = receiver.finish(None);
+            server.await.unwrap();
+            let live = preview.into_inner().unwrap().unwrap();
+            assert!(live.llm.is_none() && done.llm.is_none());
+            assert_eq!(done.stream.total, 2);
+            let first = &done.stream.events[0];
+            let second = &done.stream.events[1];
+            assert!(Arc::ptr_eq(first, &live.stream.events[0]));
+            assert_eq!(first.name, "progress");
+            assert_eq!(second.data, "finished");
+            assert!(second.delta_ms > 0);
+            assert_eq!(second.elapsed_ms - first.elapsed_ms, second.delta_ms);
+            assert!(done.elapsed_ms >= second.elapsed_ms);
+        }
+    }
+
+    #[test]
+    fn cancellation_keeps_completed_events_but_never_commits_torn_data() {
+        let mut receiver = Receiver::new(None);
+        receiver.out.status = 200;
+        receiver.decoder.push(b"data: one\n\ndata: incomplete", 1);
+        let output = receiver.finish(Some("cancelled".into()));
+        assert!(output.truncated);
+        assert_eq!(output.stream.total, 1);
+        assert_eq!(output.stream.events[0].data, "one");
+    }
 
     #[test]
     fn live_cap_does_not_cut_a_codepoint_or_change_the_completed_body() {

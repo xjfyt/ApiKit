@@ -1,6 +1,6 @@
 //! Fixed examples for inspecting model responses offline. Only the protocol
 //! route and the stream switch affect the reply. Nothing is sent upstream.
-use super::{DEMO_ENV_ID, DEMO_ID, Reply, reply, request, rule};
+use super::{DEMO_ENV_ID, DEMO_ID, Reply, reply, request, rule, visual};
 use apikit_core::{Project, Request, Row};
 use http_body_util::BodyExt;
 use hyper::{
@@ -19,7 +19,7 @@ use std::{
 use tokio::time::{Sleep, sleep};
 
 const FOLDER: &str = "模型响应";
-const ID_PREFIX: &str = "apikit-demo-model-";
+pub(super) const ID_PREFIX: &str = "apikit-demo-model-";
 const MODEL: &str = "apikit-local-demo";
 const PROMPT: &str = "预算 50 元，帮我挑一套笔记本和笔袋，列出单价和余款。";
 // Synthetic usage counts travel in the provider payload. The UI measures
@@ -68,14 +68,7 @@ const PROTOCOLS: [Protocol; 3] = [Protocol::Responses, Protocol::Chat, Protocol:
 /// Upgrade only the built-in loopback project. Never rewrite a request or
 /// recreate individual examples a user has removed, moved or renamed.
 pub fn add_model_examples(project: &mut Project) -> bool {
-    if project.id != DEMO_ID
-        || project.active_env != DEMO_ENV_ID
-        || project.folders.iter().any(|f| f == FOLDER)
-        || project
-            .requests
-            .iter()
-            .any(|r| r.folder == FOLDER || r.id.starts_with(ID_PREFIX))
-    {
+    if project.id != DEMO_ID || project.active_env != DEMO_ENV_ID {
         return false;
     }
     let Some(env) = project.environments.iter().find(|e| e.id == DEMO_ENV_ID) else {
@@ -90,10 +83,37 @@ pub fn add_model_examples(project: &mut Project) -> bool {
         return false;
     }
 
-    project.folders.push(FOLDER.into());
-    for stream in [true, false] {
-        project.requests.extend(PROTOCOLS.map(|p| p.sample(stream)));
+    let models = [true, false]
+        .into_iter()
+        .flat_map(|stream| PROTOCOLS.map(|p| p.sample(stream)));
+    let added_models = add_group(project, FOLDER, ID_PREFIX, models);
+    let added_visuals = add_group(
+        project,
+        visual::FOLDER,
+        visual::ID_PREFIX,
+        visual::samples(),
+    );
+    added_models || added_visuals
+}
+
+// Upgrade each group independently. An older shop can already have the
+// model samples, including locally renamed or moved requests.
+fn add_group(
+    project: &mut Project,
+    folder: &str,
+    prefix: &str,
+    requests: impl Iterator<Item = Request>,
+) -> bool {
+    if project.folders.iter().any(|f| f == folder)
+        || project
+            .requests
+            .iter()
+            .any(|r| r.folder == folder || r.id.starts_with(prefix))
+    {
+        return false;
     }
+    project.folders.push(folder.into());
+    project.requests.extend(requests);
     true
 }
 
@@ -185,18 +205,17 @@ impl Protocol {
         if !stream {
             return reply(200, self.payload());
         }
-        Response::builder()
-            .header("Content-Type", "text/event-stream; charset=utf-8")
-            .header("Cache-Control", "no-store")
-            .header("X-ApiKit-Demo", "shop")
-            .body(self.events().boxed())
-            .expect("static response headers")
+        self.events().reply()
     }
 
     fn events(self) -> Replay {
         let mut replay = Replay::default();
         match self {
-            Self::Responses => replay.responses(self.payload()),
+            Self::Responses => {
+                let completed = self.payload();
+                replay.response_start(&completed);
+                replay.response_message(completed, 0, PIECES);
+            }
             Self::Chat => replay.chat(self.payload()),
             Self::Messages => replay.messages(self.payload()),
         }
@@ -207,13 +226,22 @@ impl Protocol {
 // The stream is driven by HTTP body polling. Cancellation or disconnect
 // drops the pending sleep and all remaining frames, with no producer task.
 #[derive(Default)]
-struct Replay {
+pub(super) struct Replay {
     frames: VecDeque<(u64, Bytes)>,
     timer: Option<Pin<Box<Sleep>>>,
 }
 
 impl Replay {
-    fn event(&mut self, delay_ms: u64, mut payload: Value) {
+    pub(super) fn reply(self) -> Reply {
+        Response::builder()
+            .header("Content-Type", "text/event-stream; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .header("X-ApiKit-Demo", "shop")
+            .body(self.boxed())
+            .expect("static response headers")
+    }
+
+    pub(super) fn event(&mut self, delay_ms: u64, mut payload: Value) {
         let mut frame = String::new();
         if let Some(kind) = payload["type"].as_str() {
             frame = format!("event: {kind}\n");
@@ -222,11 +250,15 @@ impl Replay {
             }
         }
         frame.push_str(&format!("data: {payload}\n\n"));
+        self.frame(delay_ms, frame);
+    }
+
+    pub(super) fn frame(&mut self, delay_ms: u64, frame: String) {
         self.frames.push_back((delay_ms, Bytes::from(frame)));
     }
 
-    fn text(&mut self, delta: impl Fn(&str) -> Value) {
-        for (i, piece) in PIECES.iter().enumerate() {
+    fn text(&mut self, pieces: &[&str], delta: impl Fn(&str) -> Value) {
+        for (i, piece) in pieces.iter().enumerate() {
             self.event(if i == 0 { 240 } else { 95 }, delta(piece));
         }
     }
@@ -239,7 +271,7 @@ impl Replay {
             })
         };
         self.event(0, chunk(json!({"role":"assistant","content":""}), None));
-        self.text(|part| chunk(json!({"content":part}), None));
+        self.text(PIECES, |part| chunk(json!({"content":part}), None));
         self.event(60, chunk(json!({}), Some("stop")));
         self.event(0, json!({
             "id":completed["id"],"object":"chat.completion.chunk","created":completed["created"],
@@ -249,35 +281,38 @@ impl Replay {
             .push_back((0, Bytes::from_static(b"data: [DONE]\n\n")));
     }
 
-    fn responses(&mut self, completed: Value) {
-        let item = &completed["output"][0];
-        let part = &item["content"][0];
+    pub(super) fn response_start(&mut self, completed: &Value) {
         let mut start = completed.clone();
         start["output"] = json!([]);
         start["status"] = json!("in_progress");
         start["usage"] = Value::Null;
         self.event(0, json!({"type":"response.created","response":start}));
-        self.event(0, json!({"type":"response.output_item.added","output_index":0,
+    }
+
+    pub(super) fn response_message(&mut self, completed: Value, index: usize, pieces: &[&str]) {
+        let item = &completed["output"][index];
+        let part = &item["content"][0];
+        self.event(0, json!({"type":"response.output_item.added","output_index":index,
             "item":{"id":item["id"],"type":"message","role":"assistant","status":"in_progress","content":[]}}));
-        self.event(0, json!({"type":"response.content_part.added","output_index":0,
+        self.event(0, json!({"type":"response.content_part.added","output_index":index,
             "item_id":item["id"],"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}));
-        self.text(|piece| {
-            json!({"type":"response.output_text.delta","output_index":0,
+        self.text(pieces, |piece| {
+            json!({"type":"response.output_text.delta","output_index":index,
             "item_id":item["id"],"content_index":0,"delta":piece,"logprobs":[]})
         });
         self.event(
             60,
-            json!({"type":"response.output_text.done","output_index":0,
+            json!({"type":"response.output_text.done","output_index":index,
             "item_id":item["id"],"content_index":0,"text":part["text"],"logprobs":[]}),
         );
         self.event(
             0,
-            json!({"type":"response.content_part.done","output_index":0,
+            json!({"type":"response.content_part.done","output_index":index,
             "item_id":item["id"],"content_index":0,"part":part}),
         );
         self.event(
             0,
-            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
         );
         self.event(0, json!({"type":"response.completed","response":completed}));
     }
@@ -288,7 +323,7 @@ impl Replay {
         start["usage"]["output_tokens"] = json!(0);
         self.event(0, json!({"type":"message_start","message":start}));
         self.event(0, json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}));
-        self.text(|piece| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":piece}}));
+        self.text(PIECES, |piece| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":piece}}));
         self.event(60, json!({"type":"content_block_stop","index":0}));
         self.event(
             0,

@@ -3,7 +3,10 @@
 mod bar;
 mod compare;
 mod document;
+mod events;
+mod insight;
 mod markdown;
+pub(crate) mod media;
 mod model;
 mod paint;
 mod timing;
@@ -11,6 +14,40 @@ mod timing;
 use crate::ui::*;
 use apikit_core::{Request, Response};
 use document::Document;
+pub use events::Action as EventAction;
+pub use insight::Action as InsightAction;
+pub use media::Action as MediaAction;
+use std::sync::Arc;
+
+/// Prepared off the window and socket threads. Neither the decoded image nor
+/// the trace belongs to the session, exported request, history or MCP payload.
+#[derive(Default)]
+pub(crate) struct Received {
+    pub res: Response,
+    media: Option<Arc<media::Media>>,
+}
+
+impl Received {
+    pub fn prepare(mut res: Response, previous: Option<&mut PreviewCache>) -> Self {
+        res.insight = apikit_core::insight::inspect(&res);
+        let media = if let Some(cache) = previous {
+            if media::changed(&res, cache.total) {
+                cache.media = media::prepare(&res).map(Arc::new);
+            }
+            cache.total = res.stream.total;
+            cache.media.clone()
+        } else {
+            media::prepare(&res).map(Arc::new)
+        };
+        Self { res, media }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewCache {
+    total: usize,
+    media: Option<Arc<media::Media>>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -22,6 +59,10 @@ pub enum Page {
     Actual,
     Checks,
     Model,
+    Events,
+    Agent,
+    Decision,
+    Media,
     Timing,
     Compare,
 }
@@ -45,6 +86,13 @@ pub struct Viewer {
     section: Section,
     detached: bool,
     manual_page: bool,
+    events: events::Events,
+    insights: insight::Panel,
+    media_view: media::Panel,
+    media: Option<Arc<media::Media>>,
+    split_off: bool,
+    split_ratio: Option<f32>,
+    agent_scroll: Option<f32>,
     prefer_code: bool,
     started: Option<std::time::Instant>,
 }
@@ -62,6 +110,12 @@ pub enum Section {
 pub enum Action {
     Tab(Page),
     Section(Section),
+    Split,
+    Locate(usize),
+    Events(EventAction),
+    Insight(InsightAction),
+    Media(MediaAction),
+    OpenUrl(String),
     Follow,
     Top,
     Details,
@@ -81,25 +135,56 @@ impl Viewer {
             .or_else(|| self.baseline.take());
         *self = Self {
             baseline,
+            split_off: self.split_off,
+            split_ratio: self.split_ratio,
             prefer_code: draft || self.page == Page::Actual,
             started: Some(std::time::Instant::now()),
             ..Self::default()
         };
     }
 
+    pub fn accept(&mut self, received: Received, finished: bool) -> Response {
+        self.media = received.media;
+        self.receive(&received.res, finished);
+        received.res
+    }
+
     pub fn receive(&mut self, res: &Response, finished: bool) {
         if finished {
             self.started = None;
         }
-        let auto = if res.llm.is_some() {
+        let info = res.insight.as_ref();
+        let agent = info.is_some_and(|i| !i.steps.is_empty());
+        let decision = info.is_some_and(|i| i.decision.is_some());
+        let auto = if self.media.is_some() {
+            Page::Media
+        } else if decision {
+            Page::Decision
+        } else if agent && res.llm.as_ref().is_none_or(|m| m.text.is_empty()) {
+            Page::Agent
+        } else if res.llm.is_some() {
             Page::Model
+        } else if !res.stream.is_empty() {
+            Page::Events
         } else if finished && self.prefer_code {
             Page::Actual
         } else {
             Page::Pretty
         };
-        if !self.manual_page && self.page != auto || self.page == Page::Model && res.llm.is_none() {
+        let unavailable = match self.page {
+            Page::Model => res.llm.is_none(),
+            Page::Agent => !agent,
+            Page::Decision => !decision,
+            Page::Media => self.media.is_none(),
+            Page::Events => res.stream.is_empty(),
+            Page::Pretty => !res.stream.is_empty(),
+            _ => false,
+        };
+        if self.page != auto && (!self.manual_page || unavailable) {
+            self.manual_page = false;
             self.page = auto;
+            self.search = false;
+            self.find.clear();
             self.invalidate();
         }
         // Preserve the scroll position and tab chosen during streaming.
@@ -117,6 +202,16 @@ impl Viewer {
                 self.section = Section::Reasoning;
             }
         }
+    }
+
+    pub fn resize_events(&mut self, area: Rect, x: f32) {
+        self.split_ratio = Some(((x - area.x) / area.w.max(1.)).clamp(0., 1.));
+    }
+
+    pub fn events_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        !self.search
+            && (self.page == Page::Events || self.page == Page::Model && !self.split_off)
+            && self.events.wheel(x, y, dx, dy)
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
@@ -193,6 +288,18 @@ pub fn apply(
     req: &mut Request,
 ) -> Result<(), String> {
     match action {
+        Action::Locate(seq) => {
+            let event = resp
+                .and_then(|r| r.stream.events.iter().find(|e| e.seq == seq))
+                .ok_or("该事件已超出保留范围")?;
+            viewer.manual_page = true;
+            viewer.agent_scroll = Some(viewer.offset);
+            viewer.page = Page::Events;
+            viewer.search = false;
+            viewer.find.clear();
+            viewer.invalidate();
+            viewer.events.apply(EventAction::Open(event.clone()));
+        }
         Action::Tab(page) => {
             viewer.manual_page = true;
             if viewer.page != page {
@@ -201,15 +308,39 @@ pub fn apply(
                 viewer.find.clear();
                 viewer.revealed = false;
                 viewer.invalidate();
+                if let Some(offset) = viewer.agent_scroll.take()
+                    && page == Page::Agent
+                {
+                    viewer.offset = offset;
+                    viewer.events.apply(EventAction::Close);
+                }
             }
         }
         Action::Section(section) => {
+            viewer.manual_page = true;
             viewer.section = section;
             viewer.search = false;
             viewer.find.clear();
             viewer.detached = false;
             viewer.invalidate();
         }
+        Action::Split => {
+            viewer.manual_page = true;
+            viewer.split_off = !viewer.split_off;
+        }
+        Action::Insight(a) => {
+            viewer.manual_page = true;
+            viewer.insights.apply(a);
+        }
+        Action::Media(a) => {
+            viewer.manual_page = true;
+            viewer.media_view.apply(
+                a,
+                resp.ok_or("未收到响应")?,
+                viewer.media.as_deref().ok_or("暂无可预览的媒体")?,
+            )?;
+        }
+        Action::OpenUrl(_) => return Err("请在工作区打开链接".into()),
         Action::Follow => {
             viewer.detached = !viewer.detached;
         }
@@ -249,9 +380,17 @@ pub fn apply(
                 Some(n)
             }
         }
-        Action::Copy => {
+        Action::Copy | Action::Events(EventAction::Copy) => {
             let summary;
             let text = match (viewer.page, resp) {
+                (_, Some(res)) if action == Action::Events(EventAction::Copy) => {
+                    summary = viewer.events.text(res);
+                    &summary
+                }
+                (Page::Events | Page::Agent | Page::Decision | Page::Media, Some(res)) => {
+                    summary = viewer.summary(res);
+                    &summary
+                }
                 (Page::Model, Some(res)) => model::source(res, viewer.section),
                 (Page::Timing, Some(res)) => {
                     summary = timing::text(res);
@@ -267,9 +406,37 @@ pub fn apply(
                 .and_then(|mut cb| cb.set_text(text))
                 .map_err(|_| "暂时无法写入剪贴板")?;
         }
+        Action::Events(a) => {
+            viewer.manual_page = true;
+            if matches!(a, EventAction::Close)
+                && let Some(offset) = viewer.agent_scroll.take()
+                && resp
+                    .and_then(|r| r.insight.as_ref())
+                    .is_some_and(|v| !v.steps.is_empty())
+            {
+                viewer.page = Page::Agent;
+                viewer.invalidate();
+                viewer.offset = offset;
+            }
+            viewer.events.apply(a);
+        }
         Action::Save => save(resp, req)?,
     }
     Ok(())
+}
+
+impl Viewer {
+    fn summary(&self, res: &Response) -> String {
+        match self.page {
+            Page::Events => self.events.text(res),
+            Page::Agent | Page::Decision => self.insights.text(res, self.page == Page::Decision),
+            Page::Media => self
+                .media
+                .as_ref()
+                .map_or_else(String::new, |m| self.media_view.text(m)),
+            _ => String::new(),
+        }
+    }
 }
 
 fn bytes(size: usize) -> String {
@@ -378,6 +545,7 @@ pub fn draw(
     sent: Option<&mut crate::snippets::State>,
 ) {
     let clip = ui.clip;
+    viewer.events.hide();
     ui.clip = clip.intersect(area);
     let mut y = bar::draw(ui, area, viewer, resp, req, running);
     if resp.is_none() && (running || req.example.is_empty()) {
@@ -399,10 +567,66 @@ pub fn draw(
             (area.bottom() - top - 4.).max(0.),
         )
     };
+    let mut area = area;
     if let Some(res) = resp {
         match viewer.page {
+            Page::Events if !viewer.search => {
+                viewer.events.draw(ui, below(y), res, running, false);
+                ui.clip = clip;
+                return;
+            }
+            Page::Decision | Page::Agent if !viewer.search => {
+                viewer.insights.draw(
+                    ui,
+                    below(y),
+                    res,
+                    &mut viewer.offset,
+                    viewer.page == Page::Decision,
+                );
+                ui.clip = clip;
+                return;
+            }
+            Page::Media
+                if !viewer.search
+                    && let Some(media) = &viewer.media =>
+            {
+                viewer
+                    .media_view
+                    .draw(ui, below(y), res, media, &mut viewer.offset);
+                ui.clip = clip;
+                return;
+            }
             Page::Model if res.llm.is_some() => {
                 y = model::header(ui, below(y), viewer, res, running);
+                if !viewer.search && !viewer.split_off && !res.stream.is_empty() {
+                    let pad = area.w.min(600.) * 0.46;
+                    let min_right = (area.w * 0.5).min(312.);
+                    let left = (area.w * viewer.split_ratio.unwrap_or(0.59))
+                        .clamp(pad, area.w - min_right)
+                        .round();
+                    let x = area.x + left;
+                    let h = (area.bottom() - y - 4.).max(0.);
+                    let side = r(x + 4., y, (area.right() - x - 10.).max(0.), h);
+                    viewer.events.draw(ui, side, res, running, true);
+                    let grip = r(x - 4., y, 8., h);
+                    let hot = ui.hover(grip) || ui.io.pressed == Some(A::ResizeEvents);
+                    ui.fill(
+                        r(x, y, 1., h),
+                        if hot { ACCENT.alpha(0.55) } else { LINE },
+                        0.,
+                    );
+                    ui.fill(
+                        r(x - 1., y + (h - 28.) * 0.5, 3., 28.),
+                        if hot { ACCENT } else { SOFT.alpha(0.5) },
+                        1.5,
+                    );
+                    ui.hit(grip, A::ResizeEvents);
+                    if hot {
+                        ui.io.hint = "拖动调整正文与 SSE 的宽度".into();
+                    }
+                    area.w = left;
+                    ui.clip = ui.clip.intersect(area);
+                }
                 if !viewer.search && matches!(viewer.section, Section::Answer | Section::Reasoning)
                 {
                     let body = r(
@@ -436,6 +660,9 @@ pub fn draw(
     }
     if viewer.document.is_none() {
         viewer.document = Some(match (viewer.page, resp) {
+            (Page::Events | Page::Decision | Page::Agent | Page::Media, Some(res)) => {
+                Document::plain(&viewer.summary(res))
+            }
             (Page::Model, Some(res)) => Document::plain(model::source(res, viewer.section)),
             (Page::Timing, Some(res)) => Document::plain(&timing::text(res)),
             (Page::Compare, _) => Document::plain(viewer.comparison.text()),

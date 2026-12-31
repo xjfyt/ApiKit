@@ -44,13 +44,32 @@ pub(super) fn draw(
         },
     );
     let mut tabs = Vec::new();
+    let stream = res.is_some_and(|r| !r.stream.is_empty());
+    let insight = res.and_then(|r| r.insight.as_ref());
+    let media = if v.media.as_ref().is_some_and(|m| m.is_video()) {
+        "视频"
+    } else {
+        "图片"
+    };
     for (page, label, visible) in [
         (
             Page::Model,
             "模型输出",
             res.is_some_and(|r| r.llm.is_some()),
         ),
-        (Page::Pretty, "格式化", true),
+        (Page::Events, "SSE 事件", stream),
+        (
+            Page::Agent,
+            "Agent",
+            insight.is_some_and(|i| !i.steps.is_empty()),
+        ),
+        (
+            Page::Decision,
+            "决策",
+            insight.is_some_and(|i| i.decision.is_some()),
+        ),
+        (Page::Media, media, v.media.is_some()),
+        (Page::Pretty, "格式化", !stream),
         (Page::Raw, "原文", true),
         (Page::Headers, "Headers", true),
         (Page::Cookies, "Cookies", true),
@@ -77,6 +96,7 @@ pub(super) fn draw(
         for t in &mut tabs {
             let short = match t.page {
                 Page::Model => "模型",
+                Page::Events => "SSE",
                 Page::Headers => "头部",
                 Page::Actual => "请求",
                 Page::Checks => "断言",
@@ -104,6 +124,8 @@ pub(super) fn draw(
             match v.page {
                 Page::Actual => "复制实际请求摘要",
                 Page::Model => "复制当前分区的 Markdown 或文本",
+                Page::Media => "复制媒体信息",
+                Page::Events => "复制事件数据",
                 _ => "复制当前视图",
             },
         );
@@ -113,6 +135,7 @@ pub(super) fn draw(
             match v.page {
                 Page::Actual => "在请求摘要中查找",
                 Page::Model => "在 Markdown 源码中查找",
+                Page::Media => "在媒体信息中查找",
                 _ => "在当前视图中查找",
             },
         );

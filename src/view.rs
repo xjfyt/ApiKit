@@ -511,8 +511,52 @@ fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
             y += 10.;
         }
     } else {
-        let p = w.p();
-        for (group, items) in request_groups(p, &q) {
+        let p = &w.projects[w.project];
+        let groups = request_groups(p, &q);
+        // Resolve the selection before painting. A tab change reveals its
+        // request once, without pulling a user's manual scroll back on hover.
+        let mut height = 0.;
+        let mut target = None;
+        for (&name, indices) in &groups {
+            if !q.is_empty() && indices.is_empty() {
+                continue;
+            }
+            height += 34.;
+            let label = if name.is_empty() {
+                "默认目录"
+            } else {
+                name
+            };
+            if q.is_empty() && w.folded.contains(label) {
+                continue;
+            }
+            if w.reveal_tab
+                && let Some(i) = indices
+                    .iter()
+                    .position(|i| p.requests[*i].id == w.tab().request.id)
+            {
+                target = Some(height + i as f32 * 34.);
+            }
+            height += indices.len() as f32 * 34. + 8.;
+        }
+        if !p.models.is_empty() {
+            height += 34.;
+            if !q.is_empty() || !w.folded.contains("数据模型") {
+                height += 32.
+                    * p.models
+                        .keys()
+                        .filter(|name| q.is_empty() || name.to_lowercase().contains(&q))
+                        .count() as f32;
+            }
+        }
+        if let Some(top) = target
+            && (top < w.tree_y || top + 33. > w.tree_y + area.h)
+        {
+            w.tree_y = top - area.h * 0.42;
+        }
+        w.tree_y = w.tree_y.clamp(0., (height - area.h).max(0.));
+        y = area.y - w.tree_y;
+        for (group, items) in groups {
             if !q.is_empty() && items.is_empty() {
                 continue;
             }
@@ -931,9 +975,15 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             230.
         } else if matches!(
             t.view.page,
-            response::Page::Model | response::Page::Timing | response::Page::Compare
+            response::Page::Model
+                | response::Page::Timing
+                | response::Page::Compare
+                | response::Page::Events
+                | response::Page::Agent
+                | response::Page::Decision
+                | response::Page::Media
         ) {
-            244.
+            278.
         } else if t.view.page == response::Page::Actual && t.sent.is_some() {
             if t.view.search || t.view.details {
                 342.

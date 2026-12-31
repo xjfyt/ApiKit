@@ -93,6 +93,8 @@ repository.workspace=true
 description="Local-first native API workbench"
 
 [dependencies]
+image={version="0.25",default-features=false,features=["png","jpeg","webp"]}
+base64="0.22"
 indexmap = "2"
 pulldown-cmark={version="0.13",default-features=false}
 hyper={version="1",features=["server","http1"]}
@@ -103,7 +105,7 @@ folio-render={workspace=true,features=["window"]}
 folio-cpui.workspace=true
 winit.workspace=true
 serde.workspace=true
-serde_json.workspace=true
+serde_json={workspace=true,features=["raw_value"]}
 unicode-segmentation.workspace=true
 png.workspace=true
 tokio={version="1",features=["rt-multi-thread","time","sync","macros"]}
@@ -120,4 +122,4 @@ objc2-foundation = { version="0.3", default-features=false, features=["std","NSS
 objc2-app-kit = { version="0.3", default-features=false, features=["std","NSApplication","NSEvent","NSMenu","NSMenuItem","NSToolbar","NSView","NSWindow","NSVisualEffectView","NSWorkspace","NSResponder","NSGraphics","NSImage","objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace=true, features=["Win32_Foundation","Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace=true, features=["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_UI_Shell"] }

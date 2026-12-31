@@ -160,11 +160,21 @@ impl App {
             A::Page(_)
             | A::Tab(_)
             | A::Open(_)
+            | A::Resp(response::Action::OpenUrl(_))
             | A::Req(request::Action::BodyKind(_) | request::Action::AuthKind(_)) => {
                 self.io.motion.start(Part::Request)
             }
             A::Resp(
-                response::Action::Tab(_) | response::Action::Details | response::Action::Section(_),
+                response::Action::Tab(_)
+                | response::Action::Details
+                | response::Action::Section(_)
+                | response::Action::Insight(_)
+                | response::Action::Locate(_)
+                | response::Action::Split
+                | response::Action::Media(_)
+                | response::Action::Events(
+                    response::EventAction::Open(_) | response::EventAction::Close,
+                ),
             )
             | A::CodeDraft
             | A::CloseDraft
@@ -462,7 +472,10 @@ impl App {
         } else {
             let Some(a) = self.drag.take() else { return };
             self.io.pressed = None;
-            if matches!(a, A::Focus(_) | A::ResizeResponse | A::ResizeSide) {
+            if matches!(
+                a,
+                A::Focus(_) | A::ResizeResponse | A::ResizeSide | A::ResizeEvents
+            ) {
                 return;
             }
             if self.io.hits.at(x, y).cloned().unwrap_or(A::Idle) == a {
@@ -484,7 +497,7 @@ impl App {
                 edge.into()
             } else {
                 match target {
-                    Some(A::ResizeSide) => CursorIcon::ColResize,
+                    Some(A::ResizeSide | A::ResizeEvents) => CursorIcon::ColResize,
                     Some(A::ResizeResponse) => CursorIcon::RowResize,
                     Some(A::Focus(_)) => CursorIcon::Text,
                     None | Some(A::Idle | A::Drag) => CursorIcon::Default,
@@ -500,6 +513,10 @@ impl App {
                 }
             }
             Some(A::ResizeSide) => self.work.sidebar = (x - 73.).clamp(205., 400.),
+            Some(A::ResizeEvents) => {
+                let area = self.work.resp_area;
+                self.work.t().view.resize_events(area, x);
+            }
             Some(A::ResizeResponse) => {
                 let w = &mut self.work;
                 let start = w.req_area.y;
@@ -547,6 +564,9 @@ impl App {
                 {
                     return;
                 }
+                if t.draft.is_none() && t.view.events_wheel(x, y, dx, dy) {
+                    return;
+                }
                 t.view.scroll(dx, dy)
             }
             None if w.nav == 1 => w.auto.offset += dy,
@@ -581,7 +601,7 @@ impl ApplicationHandler<Event> for App {
                     .map_err(|e| e.to_string())?,
             );
             native::setup(&window);
-            native::icon(include_bytes!("../assets/toolbar.png"));
+            native::icon(include_bytes!("../assets/icon-384.png"));
             let mut renderer = Renderer::new(
                 window.clone(),
                 WHITE.alpha(if cfg!(target_os = "macos") { 0. } else { 1. }),
