@@ -1,0 +1,982 @@
+use crate::{
+    automation::{self, Automation},
+    demo, environment, request,
+    response::{self, Viewer},
+    ui::*,
+};
+use apikit_core::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+use winit::event_loop::EventLoopProxy;
+
+pub enum Event {
+    Response(String, String, String, Box<Request>, Box<Response>),
+    Report(String, Report),
+}
+pub struct Tab {
+    pub uid: String,
+    pub request: Request,
+    pub query: Vec<Row>,
+    pub page: usize,
+    pub response: Option<Response>,
+    pub view: Viewer,
+    pub scroll: f32,
+    pub dirty: bool,
+    pub running: Option<(String, CancellationToken)>,
+    pub pinned: bool,
+}
+impl Tab {
+    pub fn new(request: Request) -> Self {
+        let query = http::request_query(&request);
+        Self {
+            uid: id(),
+            request,
+            query,
+            page: 0,
+            response: None,
+            view: Viewer::default(),
+            scroll: 0.,
+            dirty: false,
+            running: None,
+            pinned: false,
+        }
+    }
+    pub fn name(&self) -> &str {
+        if self.request.name.is_empty() {
+            "快捷请求"
+        } else {
+            &self.request.name
+        }
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Session {
+    project: String,
+    side: f32,
+    split: f32,
+    glass: bool,
+    hidden: bool,
+    tabs: HashMap<String, (usize, Vec<SavedTab>)>,
+}
+#[derive(Serialize, Deserialize)]
+struct SavedTab {
+    id: String,
+    #[serde(serialize_with = "private_copy")]
+    draft: Option<Request>,
+    pinned: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Modal {
+    Save,
+    NewFolder,
+    Project,
+    Rename,
+    Curl,
+    Env,
+    Scene,
+    Close(usize),
+    Delete,
+    Import,
+    Clear,
+    ClearReports,
+    Model,
+    Bulk(request::Table),
+    Reload,
+    Run,
+}
+pub struct Popup {
+    pub items: Vec<(String, A)>,
+    pub anchor: Rect,
+    pub offset: f32,
+}
+pub struct Work {
+    pub projects: Vec<Project>,
+    pub project: usize,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub nav: usize,
+    pub auto: Automation,
+    pub folded: HashSet<String>,
+    pub filter: String,
+    pub tree_y: f32,
+    pub tab_x: f32,
+    pub sidebar: f32,
+    pub hidden: bool,
+    pub split: f32,
+    pub expanded: bool,
+    pub glass: bool,
+    pub popup: Option<Popup>,
+    pub modal: Option<Modal>,
+    pub entry: String,
+    pub extra: String,
+    pub import: Option<Project>,
+    pub env: environment::State,
+    pub temp: Project,
+    pub toast: Option<(String, Instant)>,
+    pub banner: String,
+    pub jars: HashMap<(String, String), Arc<http::Jar>>,
+    pub running: Option<CancellationToken>,
+    pub rt: tokio::runtime::Handle,
+    pub proxy: Option<EventLoopProxy<Event>>,
+    pub base: String,
+    session: Session,
+    pub scene_dirty: bool,
+    pub tree_area: Rect,
+    pub req_area: Rect,
+    pub resp_area: Rect,
+    pub tab_area: Rect,
+    pub content: Rect,
+    pub reveal_tab: bool,
+    pub settings_y: f32,
+}
+impl Work {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        proxy: Option<EventLoopProxy<Event>>,
+        preview: bool,
+    ) -> Result<Self, String> {
+        let base = if preview {
+            "http://127.0.0.1:8080".to_owned()
+        } else {
+            demo::start(&rt)?
+        };
+        let mut projects = if preview {
+            vec![demo::project(&base)]
+        } else {
+            store::load()?
+        };
+        if projects.is_empty() {
+            let mut p = demo::project(&base);
+            store::save(&mut p)?;
+            projects.push(p);
+        }
+        let session = if preview {
+            Session::default()
+        } else {
+            serde_json::from_str(&store::load_session()?).unwrap_or_default()
+        };
+        let project = projects
+            .iter()
+            .position(|p| p.id == session.project)
+            .unwrap_or(0);
+        let mut w = Self {
+            projects,
+            project,
+            tabs: vec![],
+            active: 0,
+            nav: 0,
+            auto: Automation::default(),
+            folded: HashSet::new(),
+            filter: String::new(),
+            tree_y: 0.,
+            tab_x: 0.,
+            sidebar: if session.side > 0. {
+                session.side.clamp(205., 400.)
+            } else {
+                254.
+            },
+            hidden: session.hidden,
+            split: if session.split > 0. {
+                session.split.clamp(0.23, 0.82)
+            } else {
+                0.455
+            },
+            expanded: false,
+            glass: session.side == 0. || session.glass,
+            popup: None,
+            modal: None,
+            entry: String::new(),
+            extra: String::new(),
+            import: None,
+            env: Default::default(),
+            temp: Default::default(),
+            toast: None,
+            banner: String::new(),
+            jars: HashMap::new(),
+            running: None,
+            rt,
+            proxy,
+            base,
+            session,
+            scene_dirty: false,
+            tree_area: Rect::default(),
+            req_area: Rect::default(),
+            resp_area: Rect::default(),
+            tab_area: Rect::default(),
+            content: Rect::default(),
+            reveal_tab: true,
+            settings_y: 0.,
+        };
+        w.rebind();
+        if !preview
+            && let Some(p) = w.projects.iter_mut().find(|p| p.id == demo::DEMO_ID)
+            && p.environments.iter().any(|e| {
+                e.id == demo::DEMO_ENV_ID
+                    && e.vars
+                        .iter()
+                        .any(|r| r.key == "baseUrl" && r.value == w.base)
+            })
+        {
+            // Keep the loopback port discoverable to a separate MCP process.
+            store::save(p)?;
+        }
+        w.restore();
+        Ok(w)
+    }
+    fn rebind(&mut self) {
+        for p in &mut self.projects {
+            if p.id == demo::DEMO_ID
+                && let Some(env) = p
+                    .environments
+                    .iter_mut()
+                    .find(|e| e.id == demo::DEMO_ENV_ID)
+                && let Some(v) = env.vars.iter_mut().find(|v| v.key == "baseUrl")
+            {
+                v.value = self.base.clone();
+            }
+        }
+    }
+    fn restore(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        let pid = self.p().id.clone();
+        if let Some((idx, items)) = self.session.tabs.remove(&pid) {
+            for s in items {
+                let dirty = s.draft.is_some();
+                if let Some(req) = s
+                    .draft
+                    .or_else(|| self.p().requests.iter().find(|q| q.id == s.id).cloned())
+                {
+                    let mut t = Tab::new(req);
+                    t.pinned = s.pinned;
+                    t.dirty = dirty;
+                    self.tabs.push(t)
+                }
+            }
+            self.active = idx.min(self.tabs.len().saturating_sub(1))
+        }
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(
+                self.p()
+                    .requests
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(Request::new),
+            ))
+        }
+        self.reveal_tab = true;
+    }
+    pub fn persist(&mut self) -> Result<(), String> {
+        let pid = self.p().id.clone();
+        self.session.project = pid.clone();
+        self.session.split = self.split;
+        self.session.side = self.sidebar;
+        self.session.hidden = self.hidden;
+        self.session.glass = self.glass;
+        let items = self
+            .tabs
+            .iter()
+            .map(|t| SavedTab {
+                id: t.request.id.clone(),
+                draft: t.dirty.then(|| t.request.clone()),
+                pinned: t.pinned,
+            })
+            .collect();
+        self.session.tabs.insert(pid, (self.active, items));
+        store::save_session(&serde_json::to_string(&self.session).map_err(|e| e.to_string())?)
+    }
+    pub fn p(&self) -> &Project {
+        &self.projects[self.project]
+    }
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    pub fn t(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    pub fn notice(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()))
+    }
+    pub fn tell(&mut self, msg: String) {
+        if self.modal.is_some() {
+            self.banner = msg
+        } else {
+            self.notice(msg)
+        }
+    }
+    pub fn show(&mut self, m: Modal, entry: impl Into<String>, extra: impl Into<String>) {
+        self.settings_y = 0.;
+        self.modal = Some(m);
+        self.entry = entry.into();
+        self.extra = extra.into();
+        self.banner.clear();
+        self.popup = None;
+    }
+    pub fn save_project(&mut self) -> Result<(), String> {
+        if self.scene_dirty {
+            automation::validate_save(&self.auto, self.p())?;
+        }
+        store::save(&mut self.projects[self.project])?;
+        self.scene_dirty = false;
+        Ok(())
+    }
+    fn select_tab(&mut self, i: usize) {
+        self.active = i;
+        self.nav = 0;
+        self.expanded = false;
+        self.reveal_tab = true
+    }
+    fn push(&mut self, req: Request, dirty: bool) {
+        if let Some(i) = self.tabs.iter().position(|t| t.request.id == req.id) {
+            self.select_tab(i);
+            return;
+        }
+        let mut t = Tab::new(req);
+        t.dirty = dirty;
+        self.tabs.push(t);
+        self.select_tab(self.tabs.len() - 1);
+    }
+    fn close(&mut self, i: usize) {
+        let t = self.tabs.remove(i);
+        if let Some((_, token)) = t.running {
+            token.cancel()
+        }
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(Request::new()))
+        }
+        self.select_tab(if self.active > i {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len() - 1)
+        });
+    }
+    fn switch(&mut self, i: usize) -> Result<(), String> {
+        if self.running.is_some() || self.tabs.iter().any(|t| t.running.is_some()) {
+            return Err("请先停止运行中的请求或测试".into());
+        }
+        if self.scene_dirty {
+            self.save_project()?
+        }
+        self.persist()?;
+        self.project = i;
+        self.filter.clear();
+        self.folded.clear();
+        self.tree_y = 0.;
+        self.tab_x = 0.;
+        self.nav = 0;
+        self.auto = Default::default();
+        self.expanded = false;
+        self.restore();
+        Ok(())
+    }
+    pub fn jar_key(&self) -> (String, String) {
+        (self.p().id.clone(), self.p().active_env.clone())
+    }
+    pub fn change(&mut self, field: &F, s: String) {
+        match field {
+            F::Url => {
+                let t = self.t();
+                t.query = http::edit_url(&mut t.request, s);
+                t.dirty = true;
+            }
+            F::Filter => {
+                self.filter = s;
+                self.tree_y = 0.;
+                self.settings_y = 0.
+            }
+            F::Find => self.t().view.find = s,
+            F::Dialog => {
+                self.entry = s;
+                self.banner.clear()
+            }
+            F::Extra => self.extra = s,
+            F::Req(k) => {
+                let t = self.t();
+                request::change(k, s, &mut t.request, &mut t.query);
+                t.dirty = true;
+                if t.page == 8 {
+                    t.view = Default::default()
+                }
+            }
+            F::Env(k) => environment::change(k, s, &mut self.env, &mut self.temp),
+            F::Auto(k) => {
+                automation::change(k, s, &mut self.auto, &mut self.projects[self.project]);
+                self.scene_dirty = true;
+            }
+        }
+    }
+    pub fn send(&mut self) -> Result<(), String> {
+        if let Some((_, cancel)) = self.t().running.take() {
+            cancel.cancel();
+            self.notice("已取消请求");
+            return Ok(());
+        }
+        let req = self.tab().request.clone();
+        if req.url.trim().is_empty() {
+            return Err("请先输入请求地址".into());
+        }
+        let vars = self.p().values();
+        let jar = self.jars.entry(self.jar_key()).or_default().clone();
+        let pid = self.p().id.clone();
+        let uid = self.tab().uid.clone();
+        let ticket = id();
+        let cancel = CancellationToken::new();
+        let Some(proxy) = self.proxy.clone() else {
+            return Err("当前未连接桌面窗口".into());
+        };
+        self.t().running = Some((ticket.clone(), cancel.clone()));
+        self.rt.spawn(async move {
+            let response = http::execute_step(&req, &vars, cancel, jar).await;
+            let _ = proxy.send_event(Event::Response(
+                pid,
+                uid,
+                ticket,
+                Box::new(req),
+                Box::new(response),
+            ));
+        });
+        Ok(())
+    }
+    pub fn event(&mut self, event: Event) -> Result<(), String> {
+        match event {
+            Event::Response(pid, uid, ticket, req, resp) => {
+                if pid != self.p().id {
+                    return Ok(());
+                }
+                let Some(t) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.uid == uid && t.running.as_ref().is_some_and(|v| v.0 == ticket))
+                else {
+                    return Ok(());
+                };
+                let h = store::history(&req, &resp);
+                t.running = None;
+                t.response = Some(*resp);
+                t.view = Default::default();
+                let history = &mut self.projects[self.project].history;
+                history.insert(0, h);
+                history.truncate(1000);
+                self.save_project()?;
+            }
+            Event::Report(pid, report) => {
+                self.running = None;
+                if pid != self.p().id {
+                    return Ok(());
+                }
+                let reports = &mut self.projects[self.project].reports;
+                reports.insert(0, report);
+                reports.truncate(100);
+                self.auto.page = 2;
+                self.auto.report = 0;
+                self.auto.offset = 0.;
+                self.notice("已生成本地测试报告");
+                self.save_project()?;
+            }
+        }
+        Ok(())
+    }
+    fn start_run(&mut self) -> Result<(), String> {
+        let Some(proxy) = self.proxy.clone() else {
+            return Err("当前未连接桌面窗口".into());
+        };
+        // The runner does not need to clone the user's potentially large history.
+        let current = self.p();
+        let project = Project {
+            id: current.id.clone(),
+            active_env: current.active_env.clone(),
+            environments: current.environments.clone(),
+            requests: current.requests.clone(),
+            scenarios: current.scenarios.clone(),
+            ..Project::default()
+        };
+        let scene = project
+            .scenarios
+            .get(self.auto.scene)
+            .ok_or("请先创建场景")?
+            .clone();
+        if scene.steps.is_empty() {
+            return Err("请先添加测试步骤".into());
+        }
+        let cancel = CancellationToken::new();
+        self.running = Some(cancel.clone());
+        self.rt.spawn(async move {
+            let report = runner::run(&project, &scene, &Vars::new(), cancel).await;
+            let _ = proxy.send_event(Event::Report(project.id, report));
+        });
+        Ok(())
+    }
+    fn save_request(&mut self) -> Result<(), String> {
+        let req = self.tab().request.clone();
+        let project = &mut self.projects[self.project];
+        if !req.folder.is_empty() && !project.folders.contains(&req.folder) {
+            project.folders.push(req.folder.clone())
+        }
+        if let Some(prev) = project.requests.iter_mut().find(|v| v.id == req.id) {
+            *prev = req
+        } else {
+            project.requests.push(req)
+        }
+        let private = store::save_with_feedback(&mut self.projects[self.project])?;
+        self.t().dirty = false;
+        self.notice(if private {
+            "已保存 · 私密值仅本次会话可用"
+        } else {
+            "已保存到本地"
+        });
+        Ok(())
+    }
+    fn new_project(&mut self, mut project: Project) -> Result<(), String> {
+        store::save(&mut project)?;
+        self.projects.push(project);
+        self.switch(self.projects.len() - 1)
+    }
+
+    fn confirm(&mut self) -> Result<(), String> {
+        let Some(m) = self.modal else { return Ok(()) };
+        let name = self.entry.trim().to_owned();
+        if matches!(
+            m,
+            Modal::Save
+                | Modal::NewFolder
+                | Modal::Project
+                | Modal::Rename
+                | Modal::Scene
+                | Modal::Import
+        ) && name.is_empty()
+        {
+            return Err("请填写名称".into());
+        }
+        match m {
+            Modal::Save => {
+                let folder = self.extra.trim().to_owned();
+                let t = self.t();
+                t.request.name = name;
+                t.request.folder = folder;
+                t.dirty = true;
+                self.save_request()?
+            }
+            Modal::NewFolder => {
+                if self.p().folders.contains(&name) {
+                    return Err("目录已存在".into());
+                }
+                self.projects[self.project].folders.push(name);
+                self.save_project()?;
+            }
+            Modal::Project => {
+                let e = Environment {
+                    id: id(),
+                    name: "本地环境".into(),
+                    vars: vec![Row::new("baseUrl", "")],
+                };
+                self.new_project(Project {
+                    id: id(),
+                    name,
+                    active_env: e.id.clone(),
+                    environments: vec![e],
+                    ..Default::default()
+                })?
+            }
+            Modal::Rename => {
+                self.projects[self.project].name = name;
+                self.save_project()?
+            }
+            Modal::Scene => {
+                let p = &mut self.projects[self.project];
+                p.scenarios.push(Scenario {
+                    id: id(),
+                    name,
+                    ..Default::default()
+                });
+                self.auto = Default::default();
+                self.auto.scene = p.scenarios.len() - 1;
+                self.nav = 1;
+                self.save_project()?
+            }
+            Modal::Curl => {
+                let (mut q, warnings) = curl::parse_with_warnings(&self.entry)?;
+                q.id = id();
+                self.push(q, true);
+                if self.tab().request.body_kind != "none" {
+                    self.t().page = 1
+                }
+                self.notice(
+                    warnings
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "已导入到新标签 · 尚未发送".into()),
+                );
+            }
+            Modal::Env => {
+                environment::validate(&self.temp)?;
+                let p = &mut self.projects[self.project];
+                p.environments = self.temp.environments.clone();
+                p.active_env = self.temp.active_env.clone();
+                self.save_project()?;
+                self.notice("已更新环境 · 私密值仅本次会话可用");
+            }
+            Modal::Close(i) => self.close(i),
+            Modal::Delete => {
+                let key = self.tab().request.id.clone();
+                if self.p().scenarios.iter().any(|s| s.steps.contains(&key)) {
+                    return Err("有测试场景引用此接口，请先移除对应步骤".into());
+                }
+                self.projects[self.project].requests.retain(|q| q.id != key);
+                self.save_project()?;
+                self.close(self.active);
+            }
+            Modal::Import => {
+                let mut p = self.import.clone().ok_or("数据为空")?;
+                p.name = name;
+                self.new_project(p)?;
+                self.notice("项目已导入");
+            }
+            Modal::Clear => {
+                self.projects[self.project].history.clear();
+                self.save_project()?
+            }
+            Modal::ClearReports => {
+                self.projects[self.project].reports.clear();
+                self.auto.page = 0;
+                self.auto.report = 0;
+                self.save_project()?
+            }
+            Modal::Model => {}
+            Modal::Bulk(kind) => {
+                let text = self.entry.clone();
+                let t = self.t();
+                request::apply_bulk(kind, &text, &mut t.request, &mut t.query)?;
+                t.dirty = true
+            }
+            Modal::Reload => {
+                if self.running.is_some() || self.tabs.iter().any(|t| t.running.is_some()) {
+                    return Err("请先停止正在运行的任务".into());
+                }
+                let projects = store::load()?;
+                if projects.is_empty() {
+                    return Err("项目库为空，当前修改已保留".into());
+                }
+                let i = projects
+                    .iter()
+                    .position(|p| p.id == self.p().id)
+                    .unwrap_or(0);
+                self.project = i;
+                self.projects = projects;
+                self.rebind();
+                self.auto = Default::default();
+                self.scene_dirty = false;
+                self.nav = 0;
+                self.restore();
+                self.jars.clear();
+                self.notice("已从本机重新载入项目")
+            }
+            Modal::Run => self.start_run()?,
+        }
+        self.dismiss();
+        Ok(())
+    }
+    pub fn dismiss(&mut self) {
+        self.popup = None;
+        self.modal = None;
+        self.entry.clear();
+        self.extra.clear();
+        self.import = None;
+        self.temp = Default::default();
+        self.banner.clear();
+    }
+    fn save_as(&mut self) {
+        let q = &self.tab().request;
+        self.show(
+            Modal::Save,
+            if q.name.is_empty() {
+                "".to_string()
+            } else {
+                q.name.clone()
+            },
+            q.folder.clone(),
+        )
+    }
+    fn select_page(&mut self, i: usize) {
+        let t = self.t();
+        t.page = i;
+        t.scroll = 0.;
+        self.expanded = false;
+    }
+    pub fn command(&mut self, action: A, anchor: Rect) -> Result<(), String> {
+        self.popup = None;
+        match action {
+            A::Idle | A::Focus(_) | A::Window(_) | A::Drag | A::ResizeSide | A::ResizeResponse => {}
+            A::Select(items) => {
+                self.popup = Some(Popup {
+                    items,
+                    anchor,
+                    offset: 0.,
+                })
+            }
+            A::Panel => self.hidden = !self.hidden,
+            A::Nav(n) => {
+                if self.nav == 1 && self.scene_dirty {
+                    self.save_project()?
+                }
+                self.nav = n;
+                self.settings_y = 0.;
+                self.filter.clear();
+                self.tree_y = 0.;
+                self.expanded = false;
+            }
+            A::Tab(i) => self.select_tab(i),
+            A::Open(i) => {
+                if self.scene_dirty {
+                    self.save_project()?
+                }
+                let req = self.p().requests.get(i).ok_or("接口不存在")?.clone();
+                self.push(req, false)
+            }
+            A::New => self.push(Request::new(), false),
+            A::TogglePin(i) => self.tabs[i].pinned = !self.tabs[i].pinned,
+            A::Close(i) => {
+                if self.tabs[i].dirty {
+                    self.show(Modal::Close(i), self.tabs[i].name().to_owned(), "")
+                } else {
+                    self.close(i)
+                }
+            }
+            A::SaveAs => self.save_as(),
+            A::Save => {
+                if self.nav == 1 {
+                    self.save_project()?;
+                    self.notice("场景已保存")
+                } else if self.tab().request.name.is_empty()
+                    || !self
+                        .p()
+                        .requests
+                        .iter()
+                        .any(|v| v.id == self.tab().request.id)
+                {
+                    self.save_as()
+                } else {
+                    self.save_request()?
+                }
+            }
+            A::Send => self.send()?,
+            A::Method(s) => {
+                let t = self.t();
+                t.request.method = s;
+                t.dirty = true
+            }
+            A::Page(i) => self.select_page(i),
+            A::AddRule(rule) => {
+                let t = self.t();
+                t.request.rules.push(rule);
+                t.dirty = true;
+                self.select_page(6);
+                self.notice("已添加后置操作，可编辑并保存")
+            }
+            A::Expand => self.expanded = !self.expanded,
+            A::Req(request::Action::Bulk(kind)) => {
+                let t = self.tab();
+                let text = request::bulk(kind, &t.request, &t.query);
+                self.show(Modal::Bulk(kind), text, "")
+            }
+            A::Req(a) => {
+                let t = self.t();
+                request::apply(a, &mut t.request, &mut t.query)?;
+                t.dirty = true;
+            }
+            A::Resp(a) => {
+                let copied = a == response::Action::Copy;
+                let t = self.t();
+                response::apply(a, &mut t.view, t.response.as_ref(), &mut t.request)?;
+                if copied {
+                    self.notice("已复制")
+                }
+            }
+            A::Auto(a) => {
+                let modified = automation::modifies(&a);
+                automation::apply(a, &mut self.auto, &mut self.projects[self.project])?;
+                self.scene_dirty |= modified;
+            }
+            A::Env(a) => environment::apply(a, &mut self.env, &mut self.temp)?,
+            A::Run => {
+                if let Some(token) = &self.running {
+                    token.cancel();
+                    self.notice("已请求停止");
+                    return Ok(());
+                }
+                automation::validate(&self.auto, self.p())?;
+                if self.scene_dirty {
+                    self.save_project()?
+                }
+                let p = self.p();
+                let scene = p.scenarios.get(self.auto.scene).ok_or("请先新建场景")?;
+                if scene.steps.is_empty() {
+                    return Err("请先添加步骤".into());
+                }
+                let vars = p.values();
+                let mut hosts = std::collections::BTreeSet::new();
+                for step in &scene.steps {
+                    if let Some(req) = p.requests.iter().find(|q| &q.id == step) {
+                        let url = http::resolve(&req.url, &vars).unwrap_or_else(|_| {
+                            req.url.replace(
+                                "{{baseUrl}}",
+                                vars.get("baseUrl").map(String::as_str).unwrap_or(""),
+                            )
+                        });
+                        hosts.insert(
+                            url::Url::parse(&url)
+                                .ok()
+                                .filter(|u| u.has_host())
+                                .map(|u| u.origin().ascii_serialization())
+                                .unwrap_or_else(|| "动态地址".into()),
+                        );
+                    }
+                }
+                let label = format!(
+                    "{}   ·   {} 个步骤 × {} 行数据",
+                    scene.name,
+                    scene.steps.len(),
+                    scene.data.len().max(1)
+                );
+                self.show(
+                    Modal::Run,
+                    label,
+                    hosts.into_iter().collect::<Vec<_>>().join("，"),
+                )
+            }
+            A::Scene(i) => {
+                if self.scene_dirty {
+                    self.save_project()?
+                }
+                self.auto = Default::default();
+                self.auto.scene = i;
+            }
+            A::Report(i) => {
+                self.auto.page = 2;
+                self.auto.report = i;
+                self.auto.offset = 0.;
+            }
+            A::NewScene => self.show(Modal::Scene, "", ""),
+            A::ClearReports => self.show(Modal::ClearReports, "", ""),
+            A::Folder(s) => {
+                if !self.folded.remove(&s) {
+                    self.folded.insert(s);
+                }
+            }
+            A::NewFolder => self.show(Modal::NewFolder, "", ""),
+            A::NewProject => self.show(Modal::Project, "", ""),
+            A::RenameProject => self.show(Modal::Rename, self.p().name.clone(), ""),
+            A::Reload => self.show(Modal::Reload, "", ""),
+            A::ChooseProject(i) => {
+                if i != self.project {
+                    self.switch(i)?
+                }
+            }
+            A::PickEnv(id) => {
+                self.projects[self.project].active_env = id;
+                self.save_project()?
+            }
+            A::Environments => {
+                self.env = Default::default();
+                self.temp = Project {
+                    active_env: self.p().active_env.clone(),
+                    environments: self.p().environments.clone(),
+                    ..Default::default()
+                };
+                self.show(Modal::Env, "", "")
+            }
+            A::Curl => self.show(Modal::Curl, "", ""),
+            A::DeleteRequest => self.show(Modal::Delete, self.tab().name().to_owned(), ""),
+            A::Duplicate => {
+                let mut q = self.tab().request.clone();
+                q.id = id();
+                q.name = format!("{} 副本", self.tab().name());
+                self.push(q, true)
+            }
+            A::ClearJar => {
+                self.jars.remove(&self.jar_key());
+                self.notice("当前环境的 Cookie 已清空")
+            }
+            A::ClearHistory => self.show(Modal::Clear, "", ""),
+            A::ClearFilter => {
+                self.filter.clear();
+                self.tree_y = 0.;
+                self.settings_y = 0.
+            }
+            A::History(i) => {
+                let mut q = self
+                    .p()
+                    .history
+                    .get(i)
+                    .ok_or("未找到历史记录")?
+                    .request
+                    .clone();
+                q.id = id();
+                self.push(q, true);
+            }
+            A::Model(k) => {
+                let schema = self.p().models.get(&k).ok_or("未找到模型")?;
+                let s = serde_json::to_string_pretty(schema).map_err(|e| e.to_string())?;
+                self.show(Modal::Model, k, s);
+            }
+            A::Import => {
+                if let Some(f) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    if f.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+                        return Err("导入文件超过 16 MiB".into());
+                    }
+                    let data = std::fs::read_to_string(f).map_err(|e| e.to_string())?;
+                    let (p, warnings) = import::parse(&data)?;
+                    self.show(Modal::Import, p.name.clone(), warnings.join("\n"));
+                    self.import = Some(p);
+                }
+            }
+            A::Export => {
+                let data = import::export(self.p())?;
+                if let Some(f) = rfd::FileDialog::new()
+                    .set_file_name("project.apikit.json")
+                    .save_file()
+                {
+                    std::fs::write(f, data).map_err(|e| e.to_string())?;
+                    self.notice("已导出本地项目，未包含历史和私密值")
+                }
+            }
+            A::Copy(s) => {
+                arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(s))
+                    .map_err(|_| "无法写入剪贴板")?;
+                self.notice("已复制")
+            }
+            A::CopyCurl => {
+                let data = curl::export(&self.tab().request);
+                if data.starts_with('#') {
+                    return Err(data);
+                }
+                self.command(A::Copy(data), anchor)?;
+                self.notice("已复制 cURL · 私密字段已隐藏")
+            }
+            A::Confirm => self.confirm()?,
+            A::Dismiss => self.dismiss(),
+            A::ToggleGlass => self.glass = !self.glass,
+            A::ResetLayout => {
+                self.sidebar = 254.;
+                self.hidden = false;
+                self.split = 0.455;
+                self.expanded = false;
+                self.glass = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn private_copy<S: serde::Serializer>(value: &Option<Request>, s: S) -> Result<S::Ok, S::Error> {
+    value.as_ref().map(store::redact).serialize(s)
+}

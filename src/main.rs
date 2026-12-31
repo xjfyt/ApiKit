@@ -1,0 +1,661 @@
+//! ApiKit native workbench. The GUI and stdio server are separate invocation modes.
+mod automation;
+mod demo;
+mod dialogs;
+mod editor;
+mod environment;
+mod icons;
+mod native;
+mod request;
+mod response;
+mod sidepages;
+mod ui;
+mod view;
+mod workbench;
+
+use folio_render::{FontSet, Renderer};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use ui::*;
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalPosition, LogicalSize},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, Icon, Window, WindowId},
+};
+use workbench::{Event, Modal, Work};
+
+fn main() -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    match std::env::args().nth(1).as_deref() {
+        Some("--mcp") => return rt.block_on(apikit_core::mcp::serve()),
+        Some("--version") => {
+            println!("ApiKit {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "ApiKit\n  apikit          Native workbench\n  apikit --mcp    MCP server on stdio\n  apikit --version"
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let events = EventLoop::<Event>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let work = Work::new(rt.handle().clone(), Some(events.create_proxy()), false)?;
+    let mut app = App::new(work);
+    events.run_app(&mut app).map_err(|e| e.to_string())?;
+    rt.shutdown_timeout(Duration::from_millis(300));
+    if let Some(msg) = app.failure {
+        return Err(msg);
+    }
+    Ok(())
+}
+struct App {
+    window: Option<Arc<Window>>,
+    graphics: Option<Renderer>,
+    work: Work,
+    io: Interact,
+    modifiers: ModifiersState,
+    typed: Instant,
+    hovered: Instant,
+    drag: Option<A>,
+    failure: Option<String>,
+    due: Option<Instant>,
+    click: Option<(Instant, F)>,
+}
+impl App {
+    fn new(work: Work) -> Self {
+        Self {
+            work,
+            window: None,
+            graphics: None,
+            io: Interact {
+                cursor: (-1., -1.),
+                active: true,
+                ..Default::default()
+            },
+            modifiers: Default::default(),
+            typed: Instant::now(),
+            hovered: Instant::now(),
+            drag: None,
+            failure: None,
+            due: None,
+            click: None,
+        }
+    }
+    fn redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw()
+        }
+    }
+    fn schedule(&mut self) {
+        self.due = Some(Instant::now() + Duration::from_millis(680))
+    }
+    fn sync(&mut self) {
+        self.typed = Instant::now();
+        if let Some(v) = &self.io.focus {
+            self.work.change(&v.field, v.editor.text().to_owned());
+            if matches!(v.field, F::Url | F::Req(_) | F::Auto(_)) {
+                self.schedule()
+            }
+        }
+    }
+    fn dispatch(&mut self, a: A, anchor: Rect) {
+        if a == A::Dismiss && self.work.popup.is_some() {
+            self.work.popup = None;
+            return;
+        }
+        if let A::Focus(field) = a {
+            if self.io.focus.as_ref().is_some_and(|f| f.field == field) {
+                let v = self.io.focus.as_mut().unwrap();
+                if self
+                    .click
+                    .as_ref()
+                    .is_some_and(|(t, k)| k == &field && t.elapsed() < Duration::from_millis(370))
+                {
+                    v.editor.select_all();
+                    self.click = None;
+                } else {
+                    v.editor.click(
+                        self.io.cursor.0,
+                        self.io.cursor.1,
+                        self.modifiers.shift_key(),
+                    );
+                    self.click = Some((Instant::now(), field))
+                }
+            } else {
+                self.click = Some((Instant::now(), field.clone()));
+                self.io.pending = Some((field, Some(self.io.cursor)))
+            }
+            self.typed = Instant::now();
+            return;
+        }
+        self.io.pending = None;
+        self.io.focus = None;
+        let initial = self.work.modal;
+        let focus = match &a {
+            A::New => Some(F::Url),
+            A::Resp(response::Action::Search) if !self.work.tab().view.search => Some(F::Find),
+            _ => None,
+        };
+        if let Err(e) = self.work.command(a, anchor) {
+            self.work.tell(e)
+        }
+        if initial != self.work.modal
+            && matches!(
+                self.work.modal,
+                Some(
+                    Modal::Save
+                        | Modal::Curl
+                        | Modal::NewFolder
+                        | Modal::Project
+                        | Modal::Rename
+                        | Modal::Scene
+                        | Modal::Bulk(_)
+                )
+            )
+        {
+            self.io.pending = Some((F::Dialog, None))
+        } else if let Some(field) = focus {
+            self.io.pending = Some((field, None))
+        }
+        if self.work.modal.is_none() {
+            self.schedule()
+        }
+        self.typed = Instant::now();
+    }
+    fn act(&mut self, a: A) {
+        self.dispatch(a, Rect::default());
+    }
+    fn paste(&mut self) {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            self.work.tell("无法访问剪贴板".into());
+            return;
+        };
+        let Ok(mut text) = clipboard.get_text() else {
+            return;
+        };
+        if self.work.modal.is_none()
+            && self.io.focus.as_ref().is_none_or(|f| f.field == F::Url)
+            && text
+                .trim_start()
+                .strip_prefix("curl")
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            self.act(A::Curl);
+            self.work.entry = text;
+            return;
+        }
+        if let Some(f) = &mut self.io.focus {
+            if !f.multi {
+                text = text.replace(['\n', '\r'], " ")
+            }
+            f.editor.insert(&text);
+            self.sync()
+        }
+    }
+    fn key(&mut self, key: Key, text: Option<&str>, repeat: bool) {
+        let cmd = if cfg!(target_os = "macos") {
+            self.modifiers.super_key()
+        } else {
+            self.modifiers.control_key()
+        };
+        let shift = self.modifiers.shift_key();
+        let modal = self.work.modal.is_some();
+        if self
+            .io
+            .focus
+            .as_ref()
+            .is_some_and(|f| !f.editor.preedit.is_empty())
+        {
+            return;
+        }
+        if key == Key::Named(NamedKey::Escape) {
+            if modal || self.work.popup.is_some() {
+                self.act(A::Dismiss)
+            } else if self.work.nav == 1 && self.work.running.is_some() {
+                self.act(A::Run)
+            } else if self.work.nav == 0 && self.work.tab().running.is_some() {
+                self.act(A::Send)
+            } else if self.work.expanded {
+                self.act(A::Expand)
+            } else {
+                self.io.focus = None
+            }
+            return;
+        }
+        if self.work.popup.is_some() {
+            return;
+        }
+        if key == Key::Named(NamedKey::Tab) {
+            let fields = &self.io.fields;
+            if !fields.is_empty() {
+                let selected = self
+                    .io
+                    .focus
+                    .as_ref()
+                    .and_then(|f| fields.iter().position(|k| *k == f.field));
+                let i = selected.map_or(0, |i| {
+                    if shift {
+                        (i + fields.len() - 1) % fields.len()
+                    } else {
+                        (i + 1) % fields.len()
+                    }
+                });
+                self.io.pending = Some((fields[i].clone(), None));
+            }
+            return;
+        }
+        let named = match &key {
+            Key::Named(n) => Some(*n),
+            _ => None,
+        };
+        if named == Some(NamedKey::Enter) && !repeat {
+            if modal && (cmd || self.io.focus.as_ref().is_some_and(|v| !v.multi)) {
+                self.act(A::Confirm);
+                return;
+            }
+            if !modal && cmd {
+                match self.work.nav {
+                    0 => self.act(A::Send),
+                    1 => self.act(A::Run),
+                    _ => {}
+                }
+                return;
+            }
+            if self.io.focus.as_ref().is_some_and(|f| f.field == F::Find) {
+                self.work
+                    .command(A::Resp(response::Action::Move(!shift)), Rect::default())
+                    .ok();
+                return;
+            }
+        }
+        if cmd && let Key::Character(c) = &key {
+            match c.to_ascii_lowercase().as_str() {
+                "a" => {
+                    if let Some(f) = &mut self.io.focus {
+                        f.editor.select_all()
+                    }
+                }
+                "v" => self.paste(),
+                "z" | "y" => {
+                    if let Some(f) = &mut self.io.focus {
+                        if shift || c.as_str() == "y" {
+                            f.editor.redo()
+                        } else {
+                            f.editor.undo()
+                        };
+                        self.sync()
+                    }
+                }
+                "c" | "x" => {
+                    if let Some(f) = &mut self.io.focus
+                        && !f.secret
+                        && !f.editor.selected().is_empty()
+                    {
+                        let ok = arboard::Clipboard::new()
+                            .and_then(|mut cb| cb.set_text(f.editor.selected()))
+                            .is_ok();
+                        if c.as_str() == "x" && ok {
+                            f.editor.insert("");
+                            self.sync()
+                        }
+                    }
+                }
+                _ if modal || repeat => {}
+                "i" => self.act(A::Curl),
+                "o" => self.act(A::Import),
+                "s" => self.act(A::Save),
+                "t" | "n" => self.act(A::New),
+                "b" => self.act(A::Panel),
+                "w" if self.work.nav == 0 => self.act(A::Close(self.work.active)),
+                "l" if self.work.nav == 0 => {
+                    self.work.expanded = false;
+                    self.io.pending = Some((F::Url, None))
+                }
+                "f" if self.work.nav == 0 => {
+                    self.work.t().view.search = true;
+                    self.io.pending = Some((F::Find, None))
+                }
+                "," => self.act(A::Nav(3)),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(f) = &mut self.io.focus {
+            self.typed = Instant::now();
+            if let Some(n) = named
+                && n != NamedKey::Space
+            {
+                f.editor.key(&n, shift, cmd, f.multi);
+                if matches!(n, NamedKey::Backspace | NamedKey::Delete)
+                    || n == NamedKey::Enter && f.multi
+                {
+                    self.sync()
+                }
+            } else if !cmd && let Some(t) = text.filter(|s| !s.chars().any(char::is_control)) {
+                f.editor.insert(t);
+                self.sync()
+            }
+        }
+    }
+    fn mouse(&mut self, state: ElementState, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let (x, y) = self.io.cursor;
+        if state == ElementState::Pressed {
+            if let Some(dir) = native::resize_edge(&window, x, y) {
+                let _ = window.drag_resize_window(dir);
+                return;
+            }
+            let h = self.io.hits.at(x, y).cloned().unwrap_or(A::Idle);
+            self.io.pressed = Some(h.clone());
+            self.drag = Some(h.clone());
+            match h {
+                A::Drag => {
+                    self.drag = None;
+                    self.io.pressed = None;
+                    let _ = window.drag_window();
+                }
+                A::Focus(_) => self.dispatch(h, Rect::default()),
+                _ => {}
+            }
+        } else {
+            let Some(a) = self.drag.take() else { return };
+            self.io.pressed = None;
+            if matches!(a, A::Focus(_) | A::ResizeResponse | A::ResizeSide) {
+                return;
+            }
+            if self.io.hits.at(x, y).cloned().unwrap_or(A::Idle) == a {
+                match a {
+                    A::Window(0) => window.set_minimized(true),
+                    A::Window(1) => window.set_maximized(!window.is_maximized()),
+                    A::Window(_) => self.close(event_loop),
+                    _ => self.dispatch(a, self.io.hits.hit_rect_at(x, y).unwrap_or_default()),
+                }
+            }
+        }
+    }
+    fn moved(&mut self, x: f32, y: f32) -> bool {
+        let old = self.io.cursor;
+        self.io.cursor = (x, y);
+        let target = self.io.hits.at(x, y);
+        if let Some(window) = &self.window {
+            let icon = if let Some(edge) = native::resize_edge(window, x, y) {
+                edge.into()
+            } else {
+                match target {
+                    Some(A::ResizeSide) => CursorIcon::ColResize,
+                    Some(A::ResizeResponse) => CursorIcon::RowResize,
+                    Some(A::Focus(_)) => CursorIcon::Text,
+                    None | Some(A::Idle | A::Drag) => CursorIcon::Default,
+                    _ => CursorIcon::Pointer,
+                }
+            };
+            window.set_cursor(icon);
+        }
+        match self.drag.as_ref() {
+            Some(A::Focus(_)) => {
+                if let Some(f) = &mut self.io.focus {
+                    f.editor.click(x, y, true)
+                }
+            }
+            Some(A::ResizeSide) => self.work.sidebar = (x - 73.).clamp(205., 400.),
+            Some(A::ResizeResponse) => {
+                let w = &mut self.work;
+                let start = w.req_area.y;
+                w.split =
+                    ((y - start) / (w.content.bottom() - 34. - start).max(1.)).clamp(0.2, 0.81);
+            }
+            _ => {
+                let changed = self.io.hits.hover_changed(Some(old), Some((x, y)));
+                if changed {
+                    self.hovered = Instant::now()
+                }
+                return changed;
+            }
+        }
+        true
+    }
+    fn wheel(&mut self, dx: f32, dy: f32) {
+        let (x, y) = self.io.cursor;
+        let w = &mut self.work;
+        if let Some(p) = &mut w.popup {
+            p.offset += dy;
+            return;
+        }
+        if let Some(ed) = &mut self.io.focus
+            && ed.multi
+            && self.io.hits.at(x, y) == Some(&A::Focus(ed.field.clone()))
+        {
+            ed.editor.wheel(dy);
+            ed.editor.wheel_x(dx);
+            return;
+        }
+        match w.modal {
+            Some(Modal::Env) => w.env.offset += dy,
+            Some(_) => w.settings_y += dy,
+            None if w.tree_area.contains(x, y) => w.tree_y += dy,
+            None if w.tab_area.contains(x, y) => {
+                w.tab_x += if dx.abs() > dy.abs() { dx } else { dy }
+            }
+            None if w.req_area.contains(x, y) => w.t().scroll += dy,
+            None if w.resp_area.contains(x, y) => {
+                let v = &mut w.t().view;
+                v.offset += dy;
+                v.horizontal += dx
+            }
+            None if w.nav == 1 => w.auto.offset += dy,
+            None => w.settings_y += dy,
+        }
+    }
+    fn close(&mut self, el: &ActiveEventLoop) {
+        if self.work.scene_dirty
+            && let Err(e) = self.work.save_project()
+        {
+            self.work.tell(e);
+            return;
+        }
+        if let Err(e) = self.work.persist() {
+            self.work.tell(e);
+            return;
+        }
+        el.exit()
+    }
+}
+
+impl ApplicationHandler<Event> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let init = || -> Result<(Arc<Window>, Renderer), String> {
+            let (data, width, height) = view::logo();
+            let icon = Icon::from_rgba(data.clone(), *width, *height).ok();
+            let window = Arc::new(
+                el.create_window(native::attributes().with_window_icon(icon))
+                    .map_err(|e| e.to_string())?,
+            );
+            native::setup(&window);
+            native::icon(include_bytes!("../assets/toolbar.png"));
+            let mut renderer = Renderer::new(
+                window.clone(),
+                WHITE.alpha(if cfg!(target_os = "macos") { 0. } else { 1. }),
+                FontSet::default(),
+                400,
+            )?;
+            if renderer.supports_window_alpha() {
+                renderer.set_window_opaque(false)
+            }
+            Ok((window, renderer))
+        };
+        match init() {
+            Ok((w, g)) => {
+                self.window = Some(w);
+                self.graphics = Some(g);
+                self.redraw()
+            }
+            Err(e) => {
+                self.failure = Some(e);
+                el.exit()
+            }
+        }
+    }
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        if let Err(msg) = self.work.event(event) {
+            self.work.tell(msg)
+        }
+        self.redraw()
+    }
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(w) = self.window.clone() else { return };
+        let s = w.scale_factor();
+        match event {
+            WindowEvent::CloseRequested => self.close(el),
+            WindowEvent::Occluded(v) => {
+                if let Some(g) = &mut self.graphics {
+                    g.set_occluded(v)
+                }
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(g) = &mut self.graphics {
+                    g.resize();
+                    g.invalidate()
+                }
+            }
+            WindowEvent::Focused(active) => {
+                self.io.active = active;
+                if !active {
+                    self.drag = None;
+                    self.io.pressed = None;
+                    self.modifiers = ModifiersState::empty()
+                }
+                if let Some(g) = &mut self.graphics {
+                    g.set_foreground(active)
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = position.to_logical(s);
+                if !self.moved(p.x, p.y) {
+                    return;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.io.cursor = (-1., -1.),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.mouse(state, el),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 34., -y * 34.),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let p = p.to_logical::<f32>(s);
+                        (-p.x, -p.y)
+                    }
+                };
+                self.wheel(dx, dy)
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                return;
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => {
+                self.key(event.logical_key, event.text.as_deref(), event.repeat)
+            }
+            WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                if let Some(f) = &mut self.io.focus {
+                    f.editor.preedit = s
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(s)) => {
+                if let Some(f) = &mut self.io.focus {
+                    f.editor.preedit.clear();
+                    f.editor.insert(&s);
+                    self.sync()
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let g = self.graphics.as_mut().unwrap();
+                self.io.timer = self.hovered.elapsed().as_secs_f32();
+                let shown = g.draw(|f| view::paint(f, &mut self.io, &mut self.work));
+                if !shown {
+                    w.request_redraw();
+                    return;
+                }
+                let focused = self.io.focus.as_ref();
+                w.set_ime_allowed(focused.is_some());
+                if let Some(f) = focused {
+                    w.set_ime_cursor_area(
+                        LogicalPosition::new(f.caret.0, f.caret.1),
+                        LogicalSize::new(2., 19.),
+                    )
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.redraw()
+    }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut next = Vec::new();
+        if let Some(due) = self.due {
+            if now >= due {
+                self.due = None;
+                if let Err(e) = self.work.persist() {
+                    self.work.tell(e);
+                    self.redraw()
+                }
+            } else {
+                next.push(due)
+            }
+        }
+        if let Some((_, at)) = &self.work.toast {
+            let at = *at + Duration::from_millis(2650);
+            if now >= at {
+                self.work.toast = None;
+                self.redraw()
+            } else {
+                next.push(at)
+            }
+        }
+        if !self.io.hint.is_empty() && self.io.timer < 0.45 {
+            let at = self.hovered + Duration::from_millis(455);
+            if now >= at {
+                self.redraw()
+            } else {
+                next.push(at)
+            }
+        }
+        if let Some(at) = next.into_iter().min() {
+            el.set_control_flow(ControlFlow::WaitUntil(at))
+        } else {
+            el.set_control_flow(ControlFlow::Wait)
+        }
+    }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if self.work.scene_dirty {
+            let _ = self.work.save_project();
+        }
+        let _ = self.work.persist();
+    }
+}
+#[cfg(test)]
+mod tests;

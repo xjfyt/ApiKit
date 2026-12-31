@@ -1,0 +1,516 @@
+//! Credential policy shared by local saves, portable exports and request history.
+//! Field names are a convenience heuristic; custom credentials should be marked
+//! explicitly, or supplied via a variable in a private environment row.
+
+use super::{MAX_AGE, MAX_HISTORY, MAX_REPORTS};
+use crate::{Project, Request, Row, now};
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use serde_json::Value;
+use std::{cmp::Reverse, collections::BTreeSet, sync::LazyLock};
+
+/// An intentionally unbound variable, so re-opening a private input requires
+/// supplying a fresh value instead of sending an empty header by accident.
+pub const PRIVATE: &str = "{{__APIKIT_PRIVATE__}}";
+
+/// Recognize common credential keys, including header names and path components.
+pub fn sensitive(key: &str) -> bool {
+    key.split(['.', '[', ']', '/', ' ', ':', '"', '\''])
+        .any(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            let name = part.replace(['-', '_'], "").to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "auth"
+                    | "authorization"
+                    | "cookie"
+                    | "setcookie"
+                    | "passwd"
+                    | "pass"
+                    | "pwd"
+                    | "passphrase"
+                    | "credential"
+                    | "credentials"
+                    | "session"
+                    | "sid"
+                    | "jwt"
+                    | "bearer"
+                    | "csrf"
+                    | "xsrf"
+                    | "password"
+                    | "密码"
+                    | "密钥"
+                    | "令牌"
+            ) || [
+                "apikey",
+                "privatekey",
+                "accesskey",
+                "secretkey",
+                "authkey",
+                "password",
+                "token",
+                "secret",
+                "sessionid",
+                "authorization",
+                "signature",
+                "securitykey",
+                "subscriptionkey",
+                "cookie",
+                "sessionkey",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        })
+}
+
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:basic|bearer|token)\s+)?\{\{[^{}\r\n]+\}\}$").unwrap()
+});
+static ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)([\w.-]+)["']?\s*[:=]\s*["']?([^\r\n&<,;"']+)"#).unwrap());
+static XML_OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([\w.:-]+)(?:\s+[^>]*)?>\s*[^<\s]").unwrap());
+
+fn needs_mask(s: &str) -> bool {
+    !s.is_empty() && !VARIABLE.is_match(s.trim())
+}
+
+/// Mask only literal input, retaining references to separately supplied secrets.
+#[derive(Default)]
+struct Filter {
+    known: BTreeSet<String>,
+    private: bool,
+}
+
+impl Filter {
+    fn mask(&mut self, value: &mut String) {
+        if !needs_mask(value) {
+            return;
+        }
+        self.private = true;
+        if value.len() <= 8192 {
+            self.known.insert(value.clone());
+            if let Some((prefix, token)) = value.split_once(' ')
+                && matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token"
+                )
+            {
+                self.known.insert(token.to_owned());
+            }
+        }
+        *value = PRIVATE.into();
+    }
+
+    fn rows(&mut self, rows: &mut [Row], all: bool, portable: bool) {
+        for row in rows {
+            if row.file && portable {
+                row.value.clear();
+            } else if all || row.secret || sensitive(&row.key) {
+                if needs_mask(&row.value) || row.value == PRIVATE {
+                    row.secret = true;
+                }
+                self.mask(&mut row.value);
+            } else if row.value.contains("://") || row.key.eq_ignore_ascii_case("referer") {
+                self.url(&mut row.value);
+            }
+        }
+    }
+
+    // Do not round-trip URLs through a parser. Drafts can contain variables,
+    // repeated parameters, unescaped text, bare keys and incomplete schemes.
+    fn url(&mut self, url: &mut String) {
+        if !url.contains(['?', '#', '@']) {
+            return;
+        }
+        let base = url.find(['?', '#']).unwrap_or(url.len());
+        let (head, tail) = url.split_at(base);
+        let start = head.find("://").map_or(0, |i| i + 3);
+        let stop = head[start..].find('/').map_or(head.len(), |i| i + start);
+        let mut out = String::with_capacity(url.len());
+        if let Some(at) = head[start..stop].rfind('@') {
+            let mut credentials = head[start..start + at].to_owned();
+            self.mask(&mut credentials);
+            out.push_str(&head[..start]);
+            out.push_str(&credentials);
+            out.push_str(&head[start + at..]);
+        } else {
+            out.push_str(head);
+        }
+        // Only the first question mark starts a query. Later ones may be a
+        // literal part of a credential. Don't accidentally retain its suffix.
+        if !tail.is_empty() {
+            out.push_str(&tail[..1]);
+        }
+        self.parameters(tail.get(1..).unwrap_or_default(), &mut out);
+        *url = out;
+    }
+
+    fn parameters(&mut self, text: &str, out: &mut String) {
+        for segment in text.split_inclusive(['&', ';', '#']) {
+            let n = segment.trim_end_matches(['&', ';', '#']).len();
+            let (item, sep) = segment.split_at(n);
+            if let Some((key, value)) = item.split_once('=')
+                && {
+                    let decoded = percent_decode_str(key).decode_utf8_lossy();
+                    sensitive(&decoded) || decoded.eq_ignore_ascii_case("key")
+                }
+            {
+                out.push_str(key);
+                out.push('=');
+                let mut v = value.to_owned();
+                self.mask(&mut v);
+                out.push_str(&v);
+            } else {
+                out.push_str(item);
+            }
+            out.push_str(sep);
+        }
+    }
+
+    fn json(&mut self, value: &mut Value, schema: bool, private: bool) -> bool {
+        if private && !schema && !value.is_null() {
+            match value {
+                Value::String(s) => {
+                    if !needs_mask(s) {
+                        return false;
+                    }
+                    self.mask(s);
+                }
+                v => {
+                    *v = Value::String(PRIVATE.into());
+                    self.private = true;
+                }
+            }
+            return true;
+        }
+        let mut changed = false;
+        match value {
+            Value::Object(map) => {
+                for (key, v) in map {
+                    // A schema property named "password" carries metadata. Keep
+                    // its type and constraints; only its literal samples are private.
+                    if schema
+                        && matches!(
+                            key.as_str(),
+                            "example" | "examples" | "const" | "enum" | "default"
+                        )
+                    {
+                        changed |= self.json(v, false, private);
+                    } else {
+                        changed |= self.json(v, schema, private || sensitive(key));
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    changed |= self.json(v, schema, private);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn text(&mut self, s: &mut String, schema: bool) {
+        if s.is_empty() || s == PRIVATE || !s.contains([':', '=', '<']) {
+            return;
+        }
+        if s.trim_start().starts_with(['{', '['])
+            && let Ok(mut doc) = serde_json::from_str::<Value>(s)
+        {
+            if self.json(&mut doc, schema, false) {
+                *s = doc.to_string();
+            }
+            return;
+        }
+        // If it isn't parseable structured data, avoid attempting a possibly
+        // partial redaction within malformed JSON, XML or an arbitrary string.
+        if ASSIGNMENT
+            .captures_iter(s)
+            .any(|c| sensitive(&c[1]) && needs_mask(&c[2]))
+            || XML_OPEN.captures_iter(s).any(|c| sensitive(&c[1]))
+        {
+            self.mask(s);
+        }
+    }
+
+    fn request(&mut self, req: &mut Request, portable: bool) {
+        self.mask(&mut req.auth_value);
+        if req.auth_kind == "basic" {
+            self.mask(&mut req.auth_key);
+        }
+        self.rows(&mut req.headers, false, portable);
+        self.rows(&mut req.cookies, true, portable);
+        self.rows(&mut req.form, false, portable);
+        self.rows(&mut req.pre, false, portable);
+        self.url(&mut req.url);
+        for (_, row) in &mut req.query_state.disabled {
+            row.enabled = false;
+            if row.file {
+                row.file = false;
+                row.value.clear();
+            }
+            // Apply the same extra "key" rule used for URL parameters.
+            let key = row.key.eq_ignore_ascii_case("key");
+            self.rows(std::slice::from_mut(row), key, portable);
+        }
+        for text in req
+            .query_state
+            .notes
+            .values_mut()
+            .flat_map(|v| v.values_mut())
+            .chain(
+                req.query_state
+                    .disabled
+                    .iter_mut()
+                    .map(|(_, r)| &mut r.description),
+            )
+        {
+            self.checked("", text);
+        }
+        if req.name.contains('?') || req.name.contains("://") {
+            self.url(&mut req.name);
+        }
+        if req.body_kind == "binary" {
+            if portable {
+                req.body.clear();
+            }
+        } else if req.body.contains('=')
+            && req.headers.iter().any(|h| {
+                h.key.eq_ignore_ascii_case("Content-Type")
+                    && h.value.split(';').next().is_some_and(|kind| {
+                        kind.trim()
+                            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                    })
+            })
+            && !req.body.trim_start().starts_with(['{', '[', '<'])
+        {
+            let mut out = String::with_capacity(req.body.len());
+            self.parameters(&req.body, &mut out);
+            req.body = out;
+        } else {
+            self.text(&mut req.body, false);
+        }
+        self.text(&mut req.example, false);
+        self.text(&mut req.schema, true);
+        for rule in &mut req.rules {
+            // The expected field can hold the *name* of a capture variable.
+            if matches!(rule.op.as_str(), "capture" | "exists" | "type") {
+                continue;
+            }
+            if sensitive(&rule.path) || sensitive(&rule.capture) {
+                self.mask(&mut rule.expected);
+            } else {
+                self.text(&mut rule.expected, false);
+            }
+        }
+    }
+
+    fn project(&mut self, p: &Project, portable: bool) -> Project {
+        // Explicit allowlist so new private fields don't enter a portable archive.
+        let mut out = Project {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            active_env: p.active_env.clone(),
+            revision: p.revision,
+            requests: p.requests.clone(),
+            folders: p.folders.clone(),
+            environments: p.environments.clone(),
+            scenarios: p.scenarios.clone(),
+            models: p.models.clone(),
+            ..Default::default()
+        };
+        for env in &mut out.environments {
+            self.rows(&mut env.vars, false, portable);
+        }
+        for req in &mut out.requests {
+            self.request(req, portable);
+        }
+        for scene in &mut out.scenarios {
+            for row in &mut scene.data {
+                for (key, v) in row {
+                    if sensitive(key) {
+                        self.mask(v);
+                    } else if v.contains("://") {
+                        self.url(v);
+                    }
+                }
+            }
+        }
+        for model in out.models.values_mut() {
+            self.json(model, true, false);
+        }
+        out
+    }
+
+    fn checked(&mut self, label: &str, value: &mut String) {
+        if value.is_empty() {
+            return;
+        }
+        if sensitive(label)
+            || self.known.contains(value)
+            || self.known.iter().any(|s| s.len() >= 6 && value.contains(s))
+        {
+            *value = "••••••".into();
+        } else {
+            self.text(value, false);
+        }
+    }
+}
+
+/// Redacted copy suitable for export. Local file bindings aren't portable.
+pub fn redact(req: &Request) -> Request {
+    let mut out = req.clone();
+    Filter::default().request(&mut out, true);
+    out
+}
+
+/// Return a portable project with no run results, history or file bindings.
+pub fn sanitized(p: &Project) -> Project {
+    Filter::default().project(p, true)
+}
+
+/// True when the project has literal, session-only inputs. Show this at save time.
+pub fn has_private(p: &Project) -> bool {
+    let mut filter = Filter::default();
+    filter.project(p, false);
+    filter.private
+}
+
+// An archive of 1,000 requests should not silently multiply a 10 MiB body
+// by 1,000. Never truncate a replayable payload; use the same missing-input
+// marker as credentials, requiring deliberate re-entry before transmission.
+pub(super) fn history_request(req: &Request) -> Request {
+    const BODY_BUDGET: usize = 32 * 1024;
+    let mut out = Request {
+        id: req.id.clone(),
+        name: req.name.clone(),
+        folder: req.folder.clone(),
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: req.headers.clone(),
+        cookies: req.cookies.clone(),
+        body_kind: req.body_kind.clone(),
+        body: if req.body.len() > BODY_BUDGET {
+            PRIVATE.into()
+        } else {
+            req.body.clone()
+        },
+        form: req.form.clone(),
+        auth_kind: req.auth_kind.clone(),
+        auth_key: req.auth_key.clone(),
+        auth_value: req.auth_value.clone(),
+        timeout_ms: req.timeout_ms,
+        follow: req.follow,
+        rules: req.rules.clone(),
+        pre: req.pre.clone(),
+        wait_ms: req.wait_ms,
+        ..Default::default()
+    };
+    let mut remaining = BODY_BUDGET.saturating_sub(out.body.len());
+    for row in out
+        .form
+        .iter_mut()
+        .chain(&mut out.headers)
+        .chain(&mut out.pre)
+        .chain(&mut out.cookies)
+    {
+        if row.value.len() > remaining {
+            row.value = PRIVATE.into();
+        } else {
+            remaining -= row.value.len();
+        }
+    }
+    Filter::default().request(&mut out, true);
+    out
+}
+
+/// Network error messages may include an expanded URL or a private response.
+/// Keep a broad diagnosis; the detailed message remains in the live UI only.
+pub(super) fn summary(error: &str) -> String {
+    if error.is_empty() {
+        return String::new();
+    }
+    for label in [
+        "取消",
+        "超时",
+        "证书",
+        "连接",
+        "变量",
+        "文件",
+        "重定向",
+        "断言",
+    ] {
+        if error.contains(label) {
+            return format!("请求未完成（{label}）");
+        }
+    }
+    "请求未完成".into()
+}
+
+pub(super) fn local_copy(p: &Project) -> (Project, bool) {
+    let mut filter = Filter::default();
+    let mut out = filter.project(p, false);
+    let private = filter.private;
+    let cutoff = now().saturating_sub(MAX_AGE);
+    let mut history: Vec<_> = p.history.iter().filter(|h| h.created >= cutoff).collect();
+    history.sort_by_key(|h| Reverse(h.created));
+    out.history = history
+        .into_iter()
+        .take(MAX_HISTORY)
+        .map(|h| crate::History {
+            created: h.created,
+            status: h.status,
+            size: h.size,
+            elapsed_ms: h.elapsed_ms,
+            request: history_request(&h.request),
+            error: summary(&h.error),
+        })
+        .collect();
+    let mut reports: Vec<_> = p.reports.iter().collect();
+    reports.sort_by_key(|r| Reverse(r.created));
+    out.reports = reports.into_iter().take(MAX_REPORTS).cloned().collect();
+    for report in &mut out.reports {
+        for step in &mut report.steps {
+            step.error = summary(&step.error);
+            for check in &mut step.checks {
+                filter.checked(&check.label, &mut check.actual);
+                filter.checked(&check.label, &mut check.expected);
+            }
+        }
+    }
+    (out, private)
+}
+
+/// Sessions are for UI state, not raw credentials. Reject accidentally
+/// unsanitized draft requests and environment rows rather than saving a lossy
+/// copy of an unknown UI format.
+pub(super) fn session_is_safe(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().all(session_is_safe),
+        Value::Object(map) => {
+            let private_row = v["secret"] == true || v["key"].as_str().is_some_and(sensitive);
+            if private_row && v["value"].as_str().is_some_and(needs_mask) {
+                return false;
+            }
+            if map.contains_key("method") && map.contains_key("url") {
+                let Ok(mut req) = serde_json::from_value::<Request>(v.clone()) else {
+                    return false;
+                };
+                let mut filter = Filter::default();
+                filter.request(&mut req, false);
+                if filter.private {
+                    return false;
+                }
+            }
+            map.iter().all(|(key, value)| {
+                !((key == "auth_value" || sensitive(key)) && value.as_str().is_some_and(needs_mask))
+                    && session_is_safe(value)
+            })
+        }
+        _ => true,
+    }
+}

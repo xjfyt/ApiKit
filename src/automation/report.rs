@@ -1,0 +1,403 @@
+//! Drill-down view for a completed run. A report is immutable: opening an
+//! interface follows its current ID but never replays the previous request.
+use super::*;
+use apikit_core::{Report, StepResult};
+use serde_json::json;
+use std::io::Write;
+
+const ROW: f32 = 42.;
+const CHECK: f32 = 32.;
+
+fn failed(step: &StepResult) -> bool {
+    matches!(step.state.as_str(), "fail" | "error")
+}
+
+fn status(state: &str) -> (&'static str, Color) {
+    match state {
+        "pass" => ("通过", GREEN),
+        "fail" => ("失败", RED),
+        "error" => ("错误", RED),
+        "skip" => ("跳过", SOFT),
+        "cancelled" => ("已取消", MUTED),
+        _ => ("未知", MUTED),
+    }
+}
+
+// Keep diagnostic values in the app. Export only stable identifiers, ordinal
+// positions, status and timings. Free-form errors and assertion values can
+// contain headers, fragments of the body or interpolated variables.
+fn summary(report: &Report) -> serde_json::Value {
+    let entries: Vec<_> = report
+        .steps
+        .iter()
+        .map(|step| {
+            json!({
+                "row":step.row,
+                "step":step.step,
+                "state":step.state,
+                "status":step.status,
+                "elapsed_ms":step.elapsed_ms,
+                "checks":step.checks.iter().map(|check|check.passed).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    json!({"format":"apikit-report-v1","id":report.id,"created":report.created,"passed":report.passed,"steps":entries})
+}
+
+pub(super) fn export(report: &Report) -> Result<(), String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("导出脱敏测试摘要")
+        .set_file_name(format!("ApiKit-report-{}.json", report.created))
+        .add_filter("JSON", &["json"])
+        .save_file()
+    else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec_pretty(&summary(report)).map_err(|_| "报告编码失败")?;
+    let mut file = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "文件已存在，请使用新文件名",
+        _ => "无法创建报告文件",
+    })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "报告未完整写入，请检查磁盘空间".to_string())
+}
+
+fn badge(ui: &mut Ui<'_, '_>, b: Rect, label: &str, c: Color) {
+    ui.fill(b, c.alpha(0.085), 8.);
+    ui.center(b, label, 12., c, true);
+}
+
+fn heading(ui: &mut Ui<'_, '_>, area: Rect, auto: &Automation, report: &Report) {
+    let x = area.x;
+    let y = area.y;
+    let w = area.w;
+    let count = report.steps.len();
+    let passed = report
+        .steps
+        .iter()
+        .filter(|step| step.state == "pass")
+        .count();
+    let (state, color) = if report.passed {
+        ("已通过", GREEN)
+    } else if report.steps.iter().any(|s| s.state == "cancelled") {
+        ("已取消", MUTED)
+    } else {
+        ("未通过", RED)
+    };
+    let date = i64::try_from(report.created)
+        .ok()
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d  %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let elapsed: u64 = report
+        .steps
+        .iter()
+        .map(|s| s.elapsed_ms)
+        .fold(0, u64::saturating_add);
+    badge(ui, r(x, y + 17., 59., 25.), state, color);
+    ui.text(
+        r(x + 71., y + 12., w - 185., 34.),
+        &report.name,
+        16.,
+        INK,
+        true,
+    );
+    let header =
+        format!("{date}      ·      {passed} / {count} 步通过      ·      合计 {elapsed} ms");
+    ui.text(r(x, y + 48., w - 4., 22.), &header, 12.5, MUTED, false);
+    let filter = r(area.right() - 105., y + 15., 105., 29.);
+    let c = if auto.only_failed || ui.hover(filter) {
+        ACCENT
+    } else {
+        MUTED
+    };
+    if auto.only_failed || ui.hover(filter) {
+        ui.fill(filter, PALE, 10.);
+    }
+    ui.icon(r(filter.x + 11., filter.y + 7., 15., 15.), "filter", c);
+    ui.text(
+        r(filter.x + 31., filter.y, 70., filter.h),
+        "只看失败",
+        13.,
+        c,
+        auto.only_failed,
+    );
+    ui.hit(filter, view(Action::OnlyFailed));
+    let head = r(x, y + 81., w - 5., 32.);
+    ui.fill(head, BACK, 8.);
+    for (frac, title) in [
+        (0.016, "数据行"),
+        (0.16, "步骤"),
+        (0.49, "结果"),
+        (0.63, "状态码"),
+        (0.75, "断言"),
+        (0.87, "耗时"),
+    ] {
+        ui.text(
+            r(x + w * frac, head.y, w * 0.13, head.h),
+            title,
+            12.5,
+            MUTED,
+            true,
+        );
+    }
+}
+
+fn row(ui: &mut Ui<'_, '_>, area: Rect, step: &StepResult, index: usize, active: bool) {
+    let x = area.x;
+    let y = area.y;
+    let w = area.w;
+    let b = r(x, y, w - 5., ROW);
+    let (label, c) = status(&step.state);
+    let highlight = if failed(step) { RED } else { ACCENT };
+    if active || ui.hover(b) {
+        ui.fill(b, highlight.alpha(if active { 0.07 } else { 0.035 }), 6.)
+    }
+    let cell = |frac, width| r(x + w * frac, y, w * width, ROW);
+    ui.text(
+        cell(0.016, 0.11),
+        &(step.row + 1).to_string(),
+        13.,
+        MUTED,
+        false,
+    );
+    ui.icon(
+        r(x + w * 0.16, y + 14., 14., 14.),
+        if active { "down" } else { "right" },
+        if active { ACCENT } else { SOFT },
+    );
+    ui.text(
+        r(x + w * 0.16 + 19., y, w * 0.315 - 19., ROW),
+        &format!("{:02}    {}", step.step + 1, step.name),
+        13.,
+        INK,
+        true,
+    );
+    badge(
+        ui,
+        r(x + w * 0.49 - 3., y + 10., (w * 0.129).min(58.), 22.),
+        label,
+        c,
+    );
+    let code = if step.status == 0 {
+        "—".into()
+    } else {
+        step.status.to_string()
+    };
+    ui.text(cell(0.63, 0.11), &code, 13., INK, false);
+    let n = step.checks.len();
+    let pass = step.checks.iter().filter(|v| v.passed).count();
+    let stats = if n == 0 {
+        "—".into()
+    } else {
+        format!("{pass} / {n}")
+    };
+    ui.text(
+        cell(0.75, 0.11),
+        &stats,
+        13.,
+        if pass < n { RED } else { MUTED },
+        false,
+    );
+    ui.text(
+        cell(0.87, 0.114),
+        &format!("{} ms", step.elapsed_ms),
+        12.5,
+        MUTED,
+        false,
+    );
+    ui.line(x, y + ROW - 1., w - 5.);
+    ui.hit(b, view(Action::Inspect(index)));
+}
+
+fn detail_height(step: &StepResult) -> f32 {
+    if step.checks.is_empty() {
+        86.
+    } else {
+        84. + CHECK * step.checks.len() as f32
+    }
+}
+
+fn detail(ui: &mut Ui<'_, '_>, b: Rect, step: &StepResult, project: &Project) {
+    let x = b.x + 13.;
+    let w = b.w - 26.;
+    let y = b.y;
+    ui.text(r(x, y + 8., w - 125., 32.), "断言详情", 13.5, INK, true);
+    if let Some(i) = project
+        .requests
+        .iter()
+        .position(|req| req.id == step.request_id)
+    {
+        ui.button(
+            r(b.right() - 112., y + 6., 103., 30.),
+            "打开接口",
+            "right",
+            false,
+            A::Open(i),
+        );
+    }
+    if step.checks.is_empty() {
+        let msg = if !step.error.is_empty() {
+            &step.error
+        } else if step.state == "cancelled" {
+            "此次运行已取消"
+        } else {
+            "未执行断言"
+        };
+        ui.text(
+            r(x, y + 44., w, 26.),
+            msg,
+            13.,
+            if failed(step) { RED } else { MUTED },
+            false,
+        );
+    } else {
+        for (frac, title) in [(0., "断言"), (0.47, "期望值"), (0.73, "实际值")] {
+            ui.text(
+                r(x + w * frac, y + 43., w * 0.25, 24.),
+                title,
+                12.,
+                SOFT,
+                true,
+            );
+        }
+        let clip = ui.clip;
+        let start = ((clip.y - y - 68.) / CHECK).max(0.) as usize;
+        let end = (start + (clip.h / CHECK).ceil() as usize + 2).min(step.checks.len());
+        for i in start..end {
+            let check = &step.checks[i];
+            let top = y + 68. + CHECK * i as f32;
+            let (icon, color) = if check.passed {
+                ("check_circle", GREEN)
+            } else {
+                ("alert", RED)
+            };
+            ui.icon(r(x, top + 8., 16., 16.), icon, color);
+            ui.text(
+                r(x + 23., top, w * 0.465 - 25., CHECK),
+                &check.label,
+                12.6,
+                INK,
+                false,
+            );
+            ui.mono(
+                r(x + w * 0.47, top, w * 0.25, CHECK),
+                if check.expected.is_empty() {
+                    "—"
+                } else {
+                    &check.expected
+                },
+                12.,
+                MUTED,
+                false,
+            );
+            ui.mono(
+                r(x + w * 0.73, top, w * 0.262, CHECK),
+                &check.actual,
+                12.,
+                color,
+                true,
+            );
+        }
+    }
+    ui.line(x, y + b.h - 1., w);
+}
+
+pub(super) fn draw(
+    ui: &mut Ui<'_, '_>,
+    area: Rect,
+    auto: &mut Automation,
+    report: &Report,
+    project: &Project,
+) {
+    if auto.report_id != report.id {
+        auto.report_id = report.id.clone();
+        auto.selected = report
+            .steps
+            .iter()
+            .position(failed)
+            .or_else(|| (!report.steps.is_empty()).then_some(0));
+        auto.only_failed = false;
+        auto.offset = 0.;
+    }
+    heading(ui, area, auto, report);
+    let body = r(area.x, area.y + 114., area.w, (area.h - 118.).max(0.));
+    let count = if auto.only_failed {
+        report.steps.iter().filter(|step| failed(step)).count()
+    } else {
+        report.steps.len()
+    };
+    if count == 0 {
+        empty(
+            ui,
+            body,
+            "check_circle",
+            if auto.only_failed {
+                "没有失败步骤"
+            } else {
+                "没有步骤记录"
+            },
+            "",
+            None,
+        );
+        return;
+    }
+    let extra = auto
+        .selected
+        .and_then(|i| report.steps.get(i))
+        .map_or(0., detail_height);
+    let total = count as f32 * ROW + extra + 10.;
+    auto.offset = auto.offset.clamp(0., (total - body.h).max(0.));
+    let prev = ui.clip;
+    ui.clip = prev.intersect(body);
+    let mut y = body.y - auto.offset;
+    for (i, step) in report.steps.iter().enumerate() {
+        if y >= body.bottom() {
+            break;
+        }
+        if auto.only_failed && !failed(step) {
+            continue;
+        }
+        let selected = auto.selected == Some(i);
+        if y + ROW > body.y {
+            row(ui, r(body.x, y, body.w, ROW), step, i, selected);
+        }
+        y += ROW;
+        if selected {
+            if y + extra > body.y && y < body.bottom() {
+                detail(ui, r(body.x, y, body.w - 5., extra), step, project);
+            }
+            y += extra;
+        }
+    }
+    ui.clip = prev;
+    ui.scrollbar(r(body.x, body.y, body.w + 6., body.h), total, auto.offset);
+}
+
+#[test]
+fn exported_summary_drops_arbitrary_values() {
+    let secret = "SENSITIVE-MARKER";
+    let report = Report {
+        name: secret.into(),
+        steps: vec![StepResult {
+            name: secret.into(),
+            error: secret.into(),
+            checks: vec![apikit_core::Check {
+                label: secret.into(),
+                actual: secret.into(),
+                expected: secret.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let value = summary(&report);
+    assert!(!value.to_string().contains(secret));
+    assert_eq!(value["steps"][0]["checks"][0], false);
+}

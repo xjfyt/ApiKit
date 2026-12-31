@@ -1,0 +1,275 @@
+//! Shared async HTTP transport for the UI, test runner and command line.
+//! Reuse connections, never credentials: session data lives outside the client.
+mod jar;
+mod query;
+mod request;
+mod template;
+#[cfg(test)]
+mod tests;
+
+pub use jar::Jar;
+pub use query::{edit_url, query_rows, request_query, set_query, set_request_query};
+pub use template::resolve;
+pub(crate) use template::{prepare, url as resolve_url};
+
+use crate::{Request, Response, Row, Vars, runner, store};
+use reqwest::{
+    Client, Method, Url,
+    header::{CONTENT_TYPE, LOCATION},
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
+
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TEXT: usize = 8 * 1024 * 1024;
+static CLIENT: OnceCell<Client> = OnceCell::const_new();
+
+async fn client() -> Result<&'static Client, String> {
+    CLIENT
+        .get_or_try_init(|| async {
+            // Opening native certificate stores can block, especially on Windows.
+            tokio::task::spawn_blocking(|| {
+                Client::builder()
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .pool_idle_timeout(Duration::from_secs(60))
+                    .pool_max_idle_per_host(4)
+                    .build()
+            })
+            .await
+            .map_err(|_| "网络服务启动失败")?
+            .map_err(|_| "网络服务初始化失败，请检查系统证书".to_owned())
+        })
+        .await
+}
+
+/// Send a single isolated request without carrying cookies between invocations.
+pub async fn execute(req: &Request, vars: &Vars, cancel: CancellationToken) -> Response {
+    execute_step(req, vars, cancel, Arc::new(Jar::default())).await
+}
+
+/// Send with a cookie jar scoped to one project/environment or a single scenario row.
+pub async fn execute_step(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+) -> Response {
+    if cancel.is_cancelled() {
+        return Response {
+            error: "请求已取消".into(),
+            ..Default::default()
+        };
+    }
+    let scope;
+    let vars = if req.pre.is_empty() {
+        vars
+    } else {
+        scope = match prepare(req, vars) {
+            Ok(vars) => vars,
+            Err(error) => {
+                return Response {
+                    error,
+                    ..Default::default()
+                };
+            }
+        };
+        &scope
+    };
+    for rule in &req.rules {
+        if !matches!(rule.op.as_str(), "exists" | "capture")
+            && let Err(error) = resolve(&rule.expected, vars)
+        {
+            return Response {
+                error,
+                ..Default::default()
+            };
+        }
+    }
+    let mut out = execute_prepared(req, vars, cancel, jar).await;
+    if out.error.is_empty() && !req.rules.is_empty() {
+        out.checks = runner::evaluate(&out, &req.rules, vars).0;
+    }
+    out
+}
+
+// Scenario steps already own a resolved scope and handle capture/validation
+// themselves. Do not clone a potentially large request body or evaluate twice.
+pub(crate) async fn execute_prepared(
+    req: &Request,
+    vars: &Vars,
+    cancel: CancellationToken,
+    jar: Arc<Jar>,
+) -> Response {
+    let start = Instant::now();
+    let mut out = Response::default();
+    let timeout = Duration::from_millis(if req.timeout_ms == 0 {
+        30000
+    } else {
+        req.timeout_ms.min(86400000)
+    });
+    let run = async {
+        if req.wait_ms != 0 {
+            if req.wait_ms > 86400000 {
+                return Err("等待时间不能超过一天".into());
+            }
+            tokio::time::sleep(Duration::from_millis(req.wait_ms)).await;
+        }
+        tokio::time::timeout(timeout, send(req, vars, &jar, &mut out))
+            .await
+            .map_err(|_| format!("请求超时（{} ms）", timeout.as_millis()))??;
+        Ok::<(), String>(())
+    };
+    let result = tokio::select! {
+        biased;
+        ()=cancel.cancelled()=>Err("请求已取消".to_owned()),
+        result=run=>result,
+    };
+    if let Err(message) = result {
+        out.error = message;
+        out.elapsed_ms = millis(start);
+        out.truncated = out.truncated || out.status != 0;
+    }
+    out
+}
+
+fn millis(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+fn network_error(err: reqwest::Error) -> String {
+    // Do not persist or display raw library errors, which can contain URLs.
+    if err.is_timeout() {
+        return "请求超时".into();
+    }
+    if err.is_connect() {
+        use std::error::Error;
+        let mut cause = err.source();
+        while let Some(e) = cause {
+            let diagnostic = e.to_string().to_ascii_lowercase();
+            if diagnostic.contains("certificate") || diagnostic.contains("tls") {
+                return "TLS 连接失败，请检查服务器证书与域名".into();
+            }
+            if diagnostic.contains("dns") {
+                return "DNS 解析失败，请检查主机名与网络".into();
+            }
+            cause = e.source();
+        }
+        return "连接失败，请检查服务器地址、端口或网络".into();
+    }
+    if err.is_decode() {
+        return "响应解码失败，已停止接收".into();
+    }
+    if err.is_body() {
+        return "传输中断，请检查网络或上传文件".into();
+    }
+    "请求传输失败，请检查地址和请求内容".into()
+}
+
+fn next_url(
+    url: &Url,
+    status: u16,
+    location: Option<&reqwest::header::HeaderValue>,
+) -> Result<Option<Url>, String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = location else {
+        return Ok(None);
+    };
+    let mut next = location
+        .to_str()
+        .ok()
+        .and_then(|s| url.join(s).ok())
+        .ok_or("重定向地址无效")?;
+    if url.origin() != next.origin() || !next.username().is_empty() || next.password().is_some() {
+        return Err("已阻止跨源或包含凭据的重定向，请检查 Location 后单独请求".into());
+    }
+    next.set_fragment(None);
+    Ok(Some(next))
+}
+
+async fn send(req: &Request, vars: &Vars, jar: &Jar, out: &mut Response) -> Result<(), String> {
+    let mut url = resolve_url(&req.url, vars)?;
+    let mut method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|_| "请求方法无效")?;
+    let pool = client().await?;
+    let mut with_body = true;
+    let start = Instant::now();
+    for hop in 0..=5 {
+        let msg = request::build(pool, req, vars, jar, &method, &url, with_body).await?;
+        out.final_url = request::visible_url(&url, req);
+        let summary = request::summary(&msg, req, with_body, &out.final_url);
+        if hop > 0 {
+            out.actual.push_str("\n\n");
+        }
+        out.actual.push_str(&summary);
+        let mut resp = pool.execute(msg).await.map_err(network_error)?;
+        jar.update(&url, resp.headers());
+        let status = resp.status().as_u16();
+        if req.follow
+            && let Some(next) = next_url(&url, status, resp.headers().get(LOCATION))?
+        {
+            if hop == 5 {
+                return Err("超过 5 次重定向，已停止".into());
+            }
+            if (status == 303 && method != Method::HEAD)
+                || (matches!(status, 301 | 302) && method == Method::POST)
+            {
+                method = Method::GET;
+                with_body = false;
+            } else if with_body && matches!(req.body_kind.as_str(), "binary" | "multipart") {
+                return Err("重定向需要重新上传附件，已停止，请手动检查目标地址".into());
+            }
+            url = next;
+            continue;
+        }
+        out.status = status;
+        out.head_ms = millis(start);
+        out.headers = resp
+            .headers()
+            .iter()
+            .map(|(name, val)| {
+                let mut row = Row::new(name.as_str(), String::from_utf8_lossy(val.as_bytes()));
+                row.secret = store::sensitive(name.as_str());
+                row
+            })
+            .collect();
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        while let Some(chunk) = resp.chunk().await.map_err(network_error)? {
+            let remaining = MAX_BYTES - out.bytes.len();
+            out.bytes
+                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            out.size = out.bytes.len();
+            if chunk.len() > remaining {
+                out.truncated = true;
+                break;
+            }
+        }
+        out.elapsed_ms = millis(start);
+        decode(out, &ct);
+        return Ok(());
+    }
+    Err("重定向循环".into())
+}
+
+fn decode(out: &mut Response, ct: &str) {
+    let charset = ct
+        .split(';')
+        .skip(1)
+        .filter_map(|s| s.trim().split_once('='))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("charset"))
+        .and_then(|(_, v)| encoding_rs::Encoding::for_label(v.trim().trim_matches('"').as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    out.truncated |= out.bytes.len() > MAX_TEXT;
+    let sample = &out.bytes[..out.bytes.len().min(MAX_TEXT)];
+    out.body = charset.decode(sample).0.into_owned();
+}

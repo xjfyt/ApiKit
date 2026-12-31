@@ -1,0 +1,4 @@
+interface:
+  display_name: "ApiKit"
+  short_description: "在 ApiKit 中管理本地 API 请求、运行测试并查看报告"
+  default_prompt: "使用 $apikit 列出本机项目，查看当前项目最近的测试报告。"

@@ -1,0 +1,387 @@
+use super::*;
+use crate::{Project, Report, Request, Row, StepResult, Vars};
+use std::time::Duration;
+
+fn packet(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+async fn exchange(frames: Vec<Value>, access: Access) -> Vec<Value> {
+    let body = frames
+        .into_iter()
+        .map(|v| v.to_string() + "\n")
+        .collect::<String>();
+    let mut wire = Vec::new();
+    drive(BufReader::new(body.as_bytes()), &mut wire, access)
+        .await
+        .unwrap();
+    String::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn read_only_protocol_and_notification_silence() {
+    let frames = vec![
+        packet(0, "tools/list", json!({})),
+        packet(1, "initialize", json!({"protocolVersion":"2025-06-18"})),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        packet(2, "tools/list", json!({})),
+        packet(3, "tools/call", json!({"name":"save_request"})),
+        json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"create_project","arguments":{"name":"ignored"}}}),
+        packet(4, "ping", json!({})),
+    ];
+    let messages = exchange(frames, Access::default()).await;
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["error"]["code"], -32002);
+    assert_eq!(messages[1]["result"]["protocolVersion"], "2025-06-18");
+    let tools = messages[2]["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
+    );
+    assert_eq!(messages[3]["error"]["code"], -32602);
+    assert_eq!(messages[4]["result"], json!({}));
+}
+
+#[tokio::test]
+async fn curl_preview_is_private_and_preserves_structured_content() {
+    let frames = vec![
+        packet(1, "initialize", json!({"protocolVersion":"unknown"})),
+        packet(
+            2,
+            "tools/call",
+            json!({"name":"preview_curl","arguments":{"curl":"curl https://example.test/private-path?token=hidden-marker -H 'Cookie: sid=hidden-marker' --data-raw hidden-marker"}}),
+        ),
+    ];
+    let messages = exchange(frames, Access::default()).await;
+    assert_eq!(messages[0]["result"]["protocolVersion"], VERSIONS[0]);
+    let result = &messages[1]["result"];
+    assert_eq!(result["isError"], false);
+    let data = &result["structuredContent"];
+    assert_eq!(data["preview"]["method"], "POST");
+    assert_eq!(data["has_private_inputs"], true);
+    assert_eq!(data.to_string(), result["content"][0]["text"]);
+    assert!(!result.to_string().contains("hidden-marker"));
+    assert!(!result.to_string().contains("private-path"));
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_frames_are_bounded() {
+    let mut body = b"not JSON\n".to_vec();
+    body.resize(MAX_LINE + 100, b' ');
+    let mut wire = Vec::new();
+    drive(
+        BufReader::new(body.as_slice()),
+        &mut wire,
+        Access::default(),
+    )
+    .await
+    .unwrap();
+    let result = String::from_utf8(wire).unwrap();
+    assert!(result.contains("-32700"));
+    assert!(result.contains("1 MiB"));
+}
+
+#[test]
+fn scoped_tools_and_strict_updates() {
+    let access = Access {
+        project: Some("A".into()),
+        write: true,
+        origins: vec![],
+    };
+    let schemas = tools::schema(&access);
+    assert!(
+        schemas
+            .iter()
+            .all(|t| t["name"] != "create_project" && t["name"] != "run_request")
+    );
+    let save = &schemas
+        .iter()
+        .find(|v| v["name"] == "save_request")
+        .unwrap()["inputSchema"];
+    let args = json!({"revision":2,"project_id":"A","name":"Example","url":"https://example.test","expected_status":204});
+    assert!(tools::valid(save, &args));
+    for bad in [
+        json!({"revision":2,"project_id":"A","file":"/dev/null"}),
+        json!({"revision":2,"project_id":"A","body_kind":"binary"}),
+        json!({"revision":-1,"project_id":"A"}),
+        json!({"revision":2,"project_id":"A","headers":{"test":7}}),
+    ] {
+        assert!(!tools::valid(save, &bad));
+    }
+    let mut p = Project {
+        id: "A".into(),
+        revision: 2,
+        ..Default::default()
+    };
+    assert!(tools::selected(&access, vec![p.clone()], &args).is_ok());
+    assert!(
+        tools::selected(
+            &access,
+            vec![Project {
+                id: "B".into(),
+                ..Default::default()
+            }],
+            &json!({"project_id":"B"})
+        )
+        .is_err()
+    );
+    assert!(tools::check_revision(&p, &json!({"revision":1})).is_err());
+    let saved = tools::modify(&mut p, "save_request", &args).unwrap();
+    assert_eq!(p.requests[0].rules[0].expected, "204");
+    tools::modify(
+        &mut p,
+        "save_request",
+        &json!({"request_id":saved["id"],"name":"Patched"}),
+    )
+    .unwrap();
+    assert_eq!(p.requests.len(), 1);
+    assert_eq!(p.requests[0].name, "Patched");
+    assert_eq!(p.requests[0].url, "https://example.test");
+    assert!(
+        tools::modify(
+            &mut p,
+            "import_curl",
+            &json!({"name":"Bad","curl":"curl -F file=@missing https://example.test"})
+        )
+        .is_err()
+    );
+    assert!(
+        tools::modify(
+            &mut p,
+            "save_request",
+            &json!({"request_id":saved["id"],"headers":{"Authorization":"Bearer private-marker"}})
+        )
+        .is_err()
+    );
+    assert!(p.requests[0].headers.is_empty());
+}
+
+#[test]
+fn guard_pins_origins_blocks_files_and_disables_redirects() {
+    let access = Access {
+        origins: vec!["https://example.test".into()],
+        ..Default::default()
+    };
+    let vars = Vars::from([("baseUrl".into(), "https://example.test/api/".into())]);
+    for bad in [
+        "*",
+        "https://*.test",
+        "https://example.test/path",
+        "https://user:pw@example.test",
+        "file:///tmp/",
+        "https://example.test?query=bad",
+    ] {
+        assert!(tools::origin_setting(bad).is_err())
+    }
+    let mut req = Request {
+        url: "{{baseUrl}}/items/{{id}}".into(),
+        follow: true,
+        ..Request::new()
+    };
+    let checked = tools::guarded(&req, &vars, &access).unwrap();
+    assert_eq!(checked.url, "https://example.test/api/items/{{id}}");
+    assert!(!checked.follow);
+    for bad in [
+        "http://example.test",
+        "https://example.test:444",
+        "https://example.test.other",
+        "https://{{host}}/x",
+        "{{baseUrl}}.other/x",
+        "//other.test",
+        "https://user@example.test",
+        "file:///tmp/input",
+    ] {
+        req.url = bad.into();
+        assert!(tools::guarded(&req, &vars, &access).is_err(), "{bad}");
+    }
+    req.url = "/items".into();
+    req.body_kind = "binary".into();
+    assert!(tools::guarded(&req, &vars, &access).is_err());
+    req.body_kind = "multipart".into();
+    req.form.push(Row {
+        file: true,
+        ..Default::default()
+    });
+    assert!(tools::guarded(&req, &vars, &access).is_err());
+}
+
+#[test]
+fn report_never_includes_values_or_error_text() {
+    let run = Report {
+        steps: vec![StepResult {
+            checks: vec![crate::Check {
+                actual: "hidden".into(),
+                expected: "hidden".into(),
+                label: "hidden".into(),
+                passed: false,
+            }],
+            error: "hidden".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let result = tools::report(&run);
+    assert!(!result.to_string().contains("hidden"));
+    assert_eq!(result["steps"][0]["failed_checks"], json!([1]));
+}
+
+// Test in a child process with an isolated database, without changing any
+// shared environment variables in the parallel Rust test harness.
+#[test]
+fn isolated_saved_request_and_scenario() {
+    if std::env::var_os("APIKIT_TEST_MCP_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::tests::isolated_saved_request_and_scenario",
+                "--nocapture",
+            ])
+            .env("APIKIT_HOME", dir.path())
+            .env("APIKIT_TEST_MCP_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.path().join("apikit.sqlite3").is_file());
+        return;
+    }
+    assert!(std::env::var_os("APIKIT_HOME").is_some());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), roundtrip())
+            .await
+            .unwrap();
+    });
+}
+
+async fn roundtrip() {
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", host.local_addr().unwrap());
+    let acc = Access {
+        origins: vec![origin.clone()],
+        write: true,
+        project: None,
+    };
+    let invoke = async |name: &str, args: Value| {
+        let catalog = tools::schema(&acc);
+        let spec = &catalog.iter().find(|r| r["name"] == name).unwrap()["inputSchema"];
+        assert!(tools::valid(spec, &args));
+        tools::call(&acc, name, &args, CancellationToken::new()).await
+    };
+    let p = invoke("create_project", json!({"name":"Sandbox"}))
+        .await
+        .unwrap();
+    let saved = invoke(
+        "import_curl",
+        json!({
+            "project_id":p["id"],"revision":p["revision"],"name":"sample",
+            "curl":format!("curl {origin}/sample")
+        }),
+    )
+    .await
+    .unwrap();
+    let id = &saved["saved"]["id"];
+    let scene = invoke(
+        "create_scenario",
+        json!({"project_id":p["id"],"revision":saved["revision"],"name":"Smoke","steps":[id]}),
+    )
+    .await
+    .unwrap();
+    let mut req = json!({"project_id":p["id"],"request_id":id,"revision":saved["revision"]});
+    assert!(invoke("run_request", req.clone()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), host.accept())
+            .await
+            .is_err()
+    );
+    let service = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut conn, _) = host.accept().await.unwrap();
+            let mut data = [0; 2048];
+            let n = conn.read(&mut data).await.unwrap();
+            assert!(data[..n].starts_with(b"GET /sample "));
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhidden",
+            )
+            .await
+            .unwrap();
+        }
+        host
+    });
+    req["revision"] = scene["revision"].clone();
+    let single = invoke("run_request", req.clone()).await.unwrap();
+    assert_eq!(single["status"], 200);
+    assert!(!single.to_string().contains("hidden"));
+    let run = invoke(
+        "run_scenario",
+        json!({
+            "project_id":p["id"],"revision":scene["revision"],"scenario_id":scene["saved"]["id"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run["passed"], true);
+    assert!(!run.to_string().contains("hidden"));
+    let host = service.await.unwrap();
+    // Leave the next request open, cancel it through stdio and check that
+    // ping stays responsive. A cancelled request must not produce a result.
+    let (mut client, server) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(server);
+    let server = tokio::spawn(drive(BufReader::new(reader), writer, acc));
+    write(
+        &mut client,
+        packet(1, "initialize", json!({"protocolVersion":VERSIONS[0]})),
+    )
+    .await
+    .unwrap();
+    write(
+        &mut client,
+        packet(
+            2,
+            "tools/call",
+            json!({"name":"run_request","arguments":req}),
+        ),
+    )
+    .await
+    .unwrap();
+    let (mut connection, _) = host.accept().await.unwrap();
+    let mut bytes = [0; 2048];
+    assert!(connection.read(&mut bytes).await.unwrap() > 0);
+    write(
+        &mut client,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await
+    .unwrap();
+    write(&mut client, packet(3, "ping", json!({})))
+        .await
+        .unwrap();
+    // The client shuts the HTTP socket before stdin closes.
+    let _ = connection.read_to_end(&mut Vec::new()).await;
+    client.shutdown().await.unwrap();
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await.unwrap();
+    let ids = wire
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [1, 3]);
+    server.await.unwrap().unwrap();
+}

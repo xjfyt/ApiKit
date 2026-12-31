@@ -1,0 +1,442 @@
+use super::*;
+use crate::{Check, Environment, Report, Row, Rule, Scenario, StepResult, id};
+use serde_json::json;
+
+fn project() -> Project {
+    Project {
+        id: id(),
+        name: "端到端示例".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn stale_writes_conflict_without_advancing_the_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Database::open(dir.path()).unwrap();
+    let mut b = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    let mut stale = p.clone();
+    a.save(&mut p).unwrap();
+    assert!(b.save(&mut stale).is_err());
+    assert_eq!(stale.revision, 0);
+    let mut stale = b.projects().unwrap().remove(0);
+    stale.name = "另一窗口".into();
+    p.name = "新版本".into();
+    a.save(&mut p).unwrap();
+    assert!(b.save(&mut stale).unwrap_err().contains("冲突"));
+    assert_eq!(stale.revision, 1);
+    assert_eq!(p.revision, 2);
+    assert_eq!(b.projects().unwrap(), [p]);
+}
+
+#[test]
+fn ui_session_survives_restart_and_rejects_invalid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    assert_eq!(db.session().unwrap(), "{}");
+    let state = r#"{"active":"中文","split":0.48}"#;
+    db.save_session(state).unwrap();
+    drop(db);
+    let db = Database::open(dir.path()).unwrap();
+    assert!(db.save_session("unfinished").is_err());
+    assert_eq!(db.session().unwrap(), state);
+}
+
+#[test]
+fn unrecognized_version_never_recreates_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    db.save(&mut p).unwrap();
+    db.0.execute_batch("PRAGMA user_version=99").unwrap();
+    drop(db);
+    assert!(Database::open(dir.path()).is_err());
+    let raw = Connection::open(dir.path().join("apikit.sqlite3")).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 99);
+    assert_eq!(Database(raw).projects().unwrap(), [p]);
+}
+
+#[test]
+fn corrupt_document_fails_instead_of_resetting_project_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    db.save(&mut p).unwrap();
+    db.0.execute_batch("UPDATE projects SET document='broken'")
+        .unwrap();
+    assert!(db.projects().is_err());
+    let data: String =
+        db.0.query_row("SELECT document FROM projects", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(data, "broken");
+}
+
+#[test]
+fn aborted_write_preserves_snapshot_and_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    db.save(&mut p).unwrap();
+    let original = p.clone();
+    db.0.execute_batch(
+        "CREATE TRIGGER fail BEFORE UPDATE ON projects BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .unwrap();
+    p.name = "未保存的更改".into();
+    assert!(db.save(&mut p).is_err());
+    assert_eq!(p.revision, original.revision);
+    assert_eq!(p.name, "未保存的更改");
+    assert_eq!(db.projects().unwrap(), [original]);
+}
+
+#[test]
+fn preserves_templates_and_query_bytes_masks_userinfo_and_encoded_keys() {
+    let mut req = Request::new();
+    req.url="https://person:literal@example.test/路径?a&a=&a=one+two&b=%2F&access%5Ftoken=literal&empty#api-key=literal".into();
+    req.headers = vec![
+        Row::new("Authorization", "Bearer {{token}}"),
+        Row::new("x-api-key", "literal"),
+    ];
+    req.auth_value = "{{secret}}".into();
+    req.body = r#"{"a":"ordinary", "password": "{{pwd}}"}"#.into();
+    let safe = redact(&req);
+    assert_eq!(
+        safe.url,
+        format!(
+            "https://{PRIVATE}@example.test/路径?a&a=&a=one+two&b=%2F&access%5Ftoken={PRIVATE}&empty#api-key={PRIVATE}"
+        )
+    );
+    assert_eq!(safe.headers[0], req.headers[0]);
+    assert_eq!(safe.headers[1].value, PRIVATE);
+    assert_eq!(safe.auth_value, req.auth_value);
+    assert_eq!(safe.body, req.body);
+    assert_eq!(redact(&safe), safe);
+}
+
+#[test]
+fn session_literals_never_written_even_inside_reports_or_snapshots() {
+    const SECRET: &str = "private-sentinel-4378";
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    let mut req = Request::new();
+    req.auth_kind = "basic".into();
+    req.auth_key = SECRET.into();
+    req.auth_value = SECRET.into();
+    req.cookies.push(Row::new("myCookie", SECRET));
+    req.pre.push(Row::new("PASSWORD", SECRET));
+    req.form.push(Row::new("access_token", SECRET));
+    req.headers.push(Row::new("X-Api-Key", SECRET));
+    req.url = format!("https://example.test/?a=x&apiKey={SECRET}");
+    req.body = json!({"rows":[{"session_id":SECRET,"count":3}]}).to_string();
+    req.rules.push(Rule {
+        path: "$.user.password".into(),
+        expected: SECRET.into(),
+        ..Default::default()
+    });
+    req.example = json!({"result":{"client_secret":SECRET}}).to_string();
+    p.models.insert(
+        "User".into(),
+        json!({"type":"object","properties":{"password":{"type":"string","example":SECRET}}}),
+    );
+    p.requests.push(req.clone());
+    p.environments.push(Environment {
+        vars: vec![Row {
+            secret: true,
+            ..Row::new("custom", SECRET)
+        }],
+        ..Default::default()
+    });
+    p.scenarios.push(Scenario {
+        data: vec![[("API_KEY".to_owned(), SECRET.to_owned())].into()],
+        ..Default::default()
+    });
+    let resp = Response {
+        status: 200,
+        size: 50,
+        elapsed_ms: 12,
+        error: format!("连接失败 {SECRET}"),
+        body: SECRET.into(),
+        ..Default::default()
+    };
+    let item = history(&req, &resp);
+    assert_eq!(item.status, 200);
+    assert_eq!(item.elapsed_ms, 12);
+    assert!(!serde_json::to_string(&item).unwrap().contains(SECRET));
+    p.history.push(History {
+        request: req,
+        error: SECRET.into(),
+        ..item
+    });
+    p.reports.push(Report {
+        steps: vec![StepResult {
+            error: SECRET.into(),
+            checks: vec![
+                Check {
+                    expected: SECRET.into(),
+                    actual: format!("Bearer {SECRET}"),
+                    ..Default::default()
+                },
+                Check {
+                    label: "user.token".into(),
+                    actual: "unknown-secret".into(),
+                    ..Default::default()
+                },
+                Check {
+                    label: "$.price".into(),
+                    actual: "43".into(),
+                    expected: "42".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut before = p.clone();
+    assert!(has_private(&p));
+    assert!(db.save(&mut p).unwrap());
+    before.revision = 1;
+    assert_eq!(p, before);
+    let saved = db.projects().unwrap().remove(0);
+    assert!(!has_private(&saved));
+    assert_eq!(saved.requests[0].auth_value, PRIVATE);
+    assert_eq!(
+        saved.models["User"]["properties"]["password"]["type"],
+        "string"
+    );
+    assert_eq!(
+        saved.models["User"]["properties"]["password"]["example"],
+        PRIVATE
+    );
+    assert_eq!(saved.reports[0].steps[0].checks[2].actual, "43");
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("unknown-secret")
+    );
+    let exported = sanitized(&p);
+    assert!(exported.history.is_empty() && exported.reports.is_empty());
+    assert!(!serde_json::to_string(&exported).unwrap().contains(SECRET));
+    drop(db);
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    }
+}
+
+#[test]
+fn preserve_local_file_bindings_but_strip_from_portable_copies() {
+    let mut p = project();
+    let mut req = Request::new();
+    req.body_kind = "binary".into();
+    req.body = "/example/file.bin".into();
+    req.form.push(Row {
+        file: true,
+        ..Row::new("upload", "/example/other.bin")
+    });
+    p.requests.push(req.clone());
+    assert_eq!(privacy::local_copy(&p).0.requests[0], req);
+    let safe = sanitized(&p);
+    assert!(safe.requests[0].body.is_empty());
+    assert!(safe.requests[0].form[0].value.is_empty());
+}
+
+#[test]
+fn retention_is_bounded_even_with_out_of_order_events() {
+    let mut p = project();
+    let base = now();
+    p.history = (0..MAX_HISTORY + 2)
+        .map(|n| History {
+            created: base - n as u64,
+            ..Default::default()
+        })
+        .rev()
+        .collect();
+    p.reports = (0..MAX_REPORTS + 2)
+        .map(|n| Report {
+            created: base - n as u64,
+            ..Default::default()
+        })
+        .rev()
+        .collect();
+    let (safe, _) = privacy::local_copy(&p);
+    assert_eq!(safe.history.len(), MAX_HISTORY);
+    assert_eq!(safe.history[0].created, base);
+    assert_eq!(safe.reports.len(), MAX_REPORTS);
+    assert_eq!(safe.reports[0].created, base);
+    p.history = vec![History {
+        created: base - MAX_AGE - 1,
+        ..Default::default()
+    }];
+    assert!(privacy::local_copy(&p).0.history.is_empty());
+}
+
+#[test]
+fn masks_unstructured_sensitive_payloads_without_discarding_ordinary_data() {
+    let mut req = Request::new();
+    for s in [
+        "password=literal&name=alice",
+        "<xml><secret>literal</secret></xml>",
+        r#"{"token":"literal","#,
+    ] {
+        req.body = s.into();
+        assert_eq!(redact(&req).body, PRIVATE);
+    }
+    for s in [
+        "text as typed",
+        r#"{ "code": 20, "items": [] }"#,
+        "<xml>ordinary</xml>",
+    ] {
+        req.body = s.into();
+        assert_eq!(redact(&req).body, s);
+    }
+}
+
+#[test]
+fn credentials_in_urls_do_not_reappear_in_labels_or_environment_bases() {
+    let mut p = project();
+    let url = "https://public.test/path?token=secret?stillsecret";
+    p.environments.push(Environment {
+        vars: vec![Row::new("baseUrl", url)],
+        ..Default::default()
+    });
+    let mut req = Request::new();
+    req.url = url.into();
+    req.name = url.into();
+    req.rules.push(Rule {
+        source: "json".into(),
+        path: "$.token".into(),
+        op: "capture".into(),
+        expected: "renewal".into(),
+        ..Default::default()
+    });
+    p.requests.push(req);
+    let safe = sanitized(&p);
+    let saved = &safe.requests[0];
+    assert!(!saved.url.contains("secret"));
+    assert_eq!(saved.name, saved.url);
+    assert_eq!(safe.environments[0].vars[0].value, saved.url);
+    assert_eq!(saved.rules[0].expected, "renewal");
+}
+
+#[test]
+fn large_inputs_need_explicit_replacement_when_reopened_from_history() {
+    let mut req = Request::new();
+    req.body_kind = "json".into();
+    req.body = "x".repeat(100_000);
+    let item = history(&req, &Response::default());
+    assert_eq!(item.request.body, PRIVATE);
+    assert_eq!(req.body.len(), 100_000);
+}
+
+#[test]
+fn browser_copy_redacts_referer_and_percent_encoded_form_keys() {
+    let mut req = Request::new();
+    req.headers.push(Row::new(
+        "REFERER",
+        "{{baseUrl}}/index?api_key=literal&tag=a+b",
+    ));
+    req.headers.push(Row::new(
+        "Content-Type",
+        "application/x-www-form-urlencoded; charset=utf-8",
+    ));
+    req.body_kind = "text".into();
+    req.body = "p=2&access%5ftoken=literal&tag=a%2Bb&tag=2".into();
+    let safe = redact(&req);
+    assert_eq!(
+        safe.headers[0].value,
+        format!("{{{{baseUrl}}}}/index?api_key={PRIVATE}&tag=a+b")
+    );
+    assert_eq!(
+        safe.body,
+        format!("p=2&access%5ftoken={PRIVATE}&tag=a%2Bb&tag=2")
+    );
+}
+
+#[test]
+fn unsanitized_drafts_cannot_bypass_credential_policy_through_ui_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let mut draft = Request::new();
+    draft.url = "https://example.test/?api-key=literal".into();
+    let valid = json!({"tabs":[redact(&draft)]}).to_string();
+    db.save_session(&valid).unwrap();
+    let unsafe_json = json!({"tabs":[draft]}).to_string();
+    assert!(db.save_session(&unsafe_json).is_err());
+    assert!(
+        db.save_session(r#"{"vars":[{"key":"x","value":"literal","secret":true}]}"#)
+            .is_err()
+    );
+    assert_eq!(db.session().unwrap(), valid);
+}
+
+#[test]
+fn query_state_survives_save_url_edits_and_portable_roundtrip() {
+    use crate::http::{edit_url, request_query, set_request_query};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut p = project();
+    let mut req = Request::new();
+    req.url = "https://example.test/items?flag&q=a+b&q=gone&q=%2B#docs".into();
+    let mut rows = request_query(&req);
+    rows[1].description = "第一条".into();
+    rows[2].description = "停用参数".into();
+    rows[2].enabled = false;
+    rows[3].description = "第二条".into();
+    set_request_query(&mut req, &rows);
+    assert_eq!(req.url, "https://example.test/items?flag&q=a+b&q=%2B#docs");
+    p.requests.push(req);
+    db.save(&mut p).unwrap();
+    let saved = db.projects().unwrap().remove(0);
+    assert_eq!(request_query(&saved.requests[0]), rows);
+    let package = crate::import::export(&saved).unwrap();
+    let (mut imported, _) = crate::import::parse(&package).unwrap();
+    let req = &mut imported.requests[0];
+    assert_eq!(request_query(req), rows);
+    let url = "https://example.test/items?flag&q=c%20d&q=%2B#docs";
+    rows[1].value = "c d".into();
+    assert_eq!(edit_url(req, url.into()), rows);
+    set_request_query(req, &rows);
+    assert_eq!(req.url, url);
+    rows[2].enabled = true;
+    set_request_query(req, &rows);
+    assert_eq!(
+        req.url,
+        "https://example.test/items?flag&q=c%20d&q=gone&q=%2B#docs"
+    );
+}
+
+#[test]
+fn query_private_values_are_excluded_from_disk_exports_and_history() {
+    use crate::http::{request_query, set_request_query};
+    let mut p = project();
+    let mut req = Request::new();
+    req.url="https://example.test/?key=private-key-value&access%5Ftoken=private-token-value&key=private-hidden-value".into();
+    let mut rows = request_query(&req);
+    rows[1].enabled = false;
+    rows[1].description = "令牌".into();
+    rows[2].enabled = false;
+    rows[0].description = "private-token-value".into();
+    set_request_query(&mut req, &rows);
+    let history = history(&req, &Response::default());
+    assert!(history.request.query_state.disabled.is_empty());
+    assert!(history.request.query_state.notes.is_empty());
+    p.requests.push(req);
+    p.history.push(history);
+    let (local, private) = privacy::local_copy(&p);
+    assert!(private);
+    let restored = request_query(&local.requests[0]);
+    assert_eq!(restored[1].description, "令牌");
+    assert!(restored.iter().all(|r| r.value == PRIVATE));
+    for output in [
+        serde_json::to_string(&local).unwrap(),
+        crate::import::export(&p).unwrap(),
+    ] {
+        assert!(!output.contains("private-"));
+    }
+}

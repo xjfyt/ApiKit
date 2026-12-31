@@ -1,0 +1,282 @@
+use super::*;
+use crate::{History, Report, Scenario};
+use serde_json::json;
+
+#[test]
+fn package_roundtrip_rekeys_every_owner_and_preserves_step_order() {
+    let r1 = Request {
+        url: "{{baseUrl}}/items".into(),
+        ..Request::new()
+    };
+    let r2 = Request {
+        url: "{{baseUrl}}/item/{{id}}".into(),
+        ..Request::new()
+    };
+    let scene = Scenario {
+        id: "flow".into(),
+        steps: vec![r1.id.clone(), r2.id.clone(), r2.id.clone()],
+        data: vec![BTreeMap::from([("sku".into(), "A17".into())])],
+        ..Default::default()
+    };
+    let src = Project {
+        id: "original".into(),
+        revision: 11,
+        requests: vec![r1, r2],
+        scenarios: vec![scene],
+        environments: vec![Environment {
+            id: "testing".into(),
+            name: "测试".into(),
+            vars: vec![Row::new("baseUrl", "https://example.test")],
+        }],
+        active_env: "testing".into(),
+        name: "商店".into(),
+        ..Default::default()
+    };
+    let package = export(&src).unwrap();
+    let (dst, notes) = parse(&package).unwrap();
+    assert_eq!(notes, Vec::<String>::new());
+    assert_eq!(src.revision, 11);
+    assert_eq!(dst.revision, 0);
+    assert_ne!(dst.id, src.id);
+    assert_ne!(dst.active_env, src.active_env);
+    assert_eq!(dst.active_env, dst.environments[0].id);
+    assert_eq!(dst.values(), src.values());
+    assert_ne!(dst.scenarios[0].id, src.scenarios[0].id);
+    assert_eq!(
+        dst.scenarios[0].steps,
+        vec![
+            dst.requests[0].id.clone(),
+            dst.requests[1].id.clone(),
+            dst.requests[1].id.clone()
+        ]
+    );
+    assert_ne!(dst.requests[0].id, src.requests[0].id);
+    assert_eq!(dst.scenarios[0].data, src.scenarios[0].data);
+    let (copy, _) = parse(&package).unwrap();
+    assert_ne!(copy.id, dst.id);
+    assert_ne!(copy.requests[0].id, dst.requests[0].id);
+}
+
+#[test]
+fn portable_content_is_redacted_in_both_directions() {
+    let mut upload = Row::new("file", "/private/MARKER.xlsx");
+    upload.file = true;
+    let r = Request {
+        headers: vec![Row::new("Authorization", "Bearer MARKER")],
+        auth_value: "MARKER".into(),
+        form: vec![upload],
+        body_kind: "multipart".into(),
+        example: r#"{"token":"MARKER","price":42}"#.into(),
+        ..Request::new()
+    };
+    let original = Project {
+        name: "测试".into(),
+        requests: vec![
+            r,
+            Request {
+                body_kind: "binary".into(),
+                body: "/private/MARKER".into(),
+                ..Request::new()
+            },
+        ],
+        reports: vec![Report {
+            name: "MARKER".into(),
+            ..Default::default()
+        }],
+        history: vec![History {
+            error: "MARKER".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let portable = export(&original).unwrap();
+    assert!(!portable.contains("MARKER"));
+    assert!(portable.contains("price"));
+    let unsafe_input = json!({"format":"apikit","version":1,"project":original});
+    let (clean, warnings) = parse(&unsafe_input.to_string()).unwrap();
+    assert!(!clean.requests[0].form[0].value.contains("MARKER"));
+    assert!(clean.history.is_empty() && clean.reports.is_empty());
+    assert!(clean.requests[1].body.is_empty());
+    assert!(!serde_json::to_string(&clean).unwrap().contains("MARKER"));
+    assert!(!warnings.join("").contains("MARKER"));
+    assert!(!warnings.is_empty());
+}
+
+#[test]
+fn broken_package_is_rejected_before_persistence() {
+    let mut package = json!({"format":"apikit","version":1,"project":{"name":"p","requests":[{"id":"A"},{"id":"A"}]}});
+    assert!(parse(&package.to_string()).is_err());
+    package["project"]["requests"] = json!([{"id":"X"}]);
+    package["project"]["scenarios"] = json!([{"id":"s","steps":["A"]}]);
+    assert!(parse(&package.to_string()).is_err());
+    package["project"]["scenarios"] = json!([]);
+    package["project"]["active_env"] = json!("missing");
+    assert!(parse(&package.to_string()).is_err());
+    package["project"]["active_env"] = json!("");
+    package["version"] = json!(2);
+    assert!(parse(&package.to_string()).is_err());
+}
+
+#[test]
+fn rejects_unsupported_or_malformed_data_without_echoing_source() {
+    for s in [
+        "",
+        "[]",
+        r#"{"MARKER":"x"}"#,
+        r#"{"openapi":"2.0.0"}"#,
+        r#"{"openapi":"3.1.0"}"#,
+        r#"{"format":"apikit","version":1,"project":{"requests":"MARKER"}}"#,
+        r#"{"info":{"schema":"v1.0.0"},"item":[]}"#,
+    ] {
+        assert!(!parse(s).unwrap_err().contains("MARKER"));
+    }
+    assert!(parse(&" ".repeat(MAX_BYTES + 1)).is_err());
+}
+
+#[test]
+fn openapi_local_refs_form_parameters_and_overrides() {
+    let doc = json!({
+        "openapi":"3.0.3","info":{"title":"商品"},
+        "servers":[{"url":"https://{sub}.test/v1/","variables":{"sub":{"default":"shop"}}}],
+        "components":{
+            "parameters":{"id":{"name":"id","in":"path","required":true,"schema":{"example":42}}},
+            "schemas":{"Item":{"type":"object","properties":{"name":{"type":"string","example":"树莓"}}}},
+            "requestBodies":{"form":{"content":{"multipart/form-data":{"schema":{"type":"object","properties":{
+                "avatar":{"type":"string","format":"binary","example":"/private/NOT_IMPORTED"},
+                "note":{"type":"string","default":"test"}
+            }}}}}},
+            "securitySchemes":{"Key":{"type":"apiKey","in":"header","name":"X-Key"}}
+        },
+        "security":[{"Key":[]}],
+        "paths":{"/items/{id}":{
+            "parameters":[{"$ref":"#/components/parameters/id"},{"name":"tag","in":"query","example":"ignored"}],
+            "post":{"summary":"头像","tags":["商品","个人信息"],"parameters":[
+                {"name":"tag","in":"query","example":["a b","100%"]},
+                {"name":"X-Flag","in":"header","schema":{"default":true}}
+            ],"requestBody":{"$ref":"#/components/requestBodies/form"},
+            "responses":{"201":{"content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/Item"},
+                "examples":{"foo":{"value":{"id":42}}}
+            }}}}}}}
+    });
+    let (p, _) = parse(&doc.to_string()).unwrap();
+    let r = &p.requests[0];
+    assert_eq!(r.url, "{{baseUrl}}/items/{{id}}?tag=a+b&tag=100%25");
+    assert_eq!(p.values()["baseUrl"], "https://shop.test/v1");
+    assert_eq!(r.method, "POST");
+    assert_eq!(r.name, "头像");
+    assert_eq!(r.folder, "商品");
+    assert_eq!(r.auth_key, "X-Key");
+    assert_eq!(r.auth_kind, "api-key");
+    assert_eq!(r.headers[0], Row::new("X-Flag", "true"));
+    assert_eq!(r.pre[0], Row::new("id", "42"));
+    assert_eq!(r.body_kind, "multipart");
+    assert!(r.form[0].file && r.form[0].value.is_empty());
+    assert_eq!(r.form[1].value, "test");
+    assert_eq!(r.example, r#"{"id":42}"#);
+    assert!(r.schema.contains("#/components/schemas/Item"));
+    assert_eq!(p.models.len(), 1);
+}
+
+#[test]
+fn openapi_31_nested_sample_and_local_response_reference() {
+    let doc = json!({
+        "openapi":"3.1.0","info":{"title":"商店"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{"/create":{"post":{
+            "operationId":"createItem","servers":[{"url":"https://api.test/base"}],
+            "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Order"}}}},
+            "responses":{"200":{"$ref":"#/components/responses/success"}}
+        }}},
+        "components":{
+            "responses":{"success":{"content":{"application/json":{"schema":{"examples":[{"ok":true}]}}}}},
+            "schemas":{
+                "Order":{"properties":{
+                    "items":{"type":"array","items":{"$ref":"#/components/schemas/Item"}},
+                    "auto":{"type":"string","readOnly":true}
+                }},
+                "Item":{"allOf":[{"$ref":"#/components/schemas/Price"},{"properties":{"name":{"type":"string","default":"商品"}}}]},
+                "Price":{"properties":{"price":{"type":"integer","examples":[42]}}}
+            }
+        }
+    });
+    let (p, _) = parse(&format!("\u{feff}{}", doc)).unwrap();
+    let r = &p.requests[0];
+    assert_eq!(r.name, "createItem");
+    assert_eq!(r.url, "https://api.test/base/create");
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.body).unwrap(),
+        json!({"items":[{"price":42,"name":"商品"}]})
+    );
+    assert_eq!(r.example, r#"{"ok":true}"#);
+}
+
+#[test]
+fn references_do_not_open_external_paths_and_schema_cycles_stop() {
+    let doc = json!({"openapi":"3.1.1","components":{
+        "schemas":{"Node":{"type":"object","properties":{"child":{"$ref":"#/components/schemas/Node"}}}},
+        "parameters":{"loop":{"$ref":"#/components/parameters/loop"}}
+    },"paths":{
+        "/a":{"post":{
+            "parameters":[{"$ref":"#/components/parameters/loop"}],
+            "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Node"}}}},
+            "responses":{"200":{"$ref":"https://example.test/not-read.json"}}
+        }},
+        "/b":{"$ref":"file:///example.json"}
+    }});
+    let (p, notes) = parse(&doc.to_string()).unwrap();
+    assert_eq!(p.requests.len(), 1);
+    assert!(p.requests[0].body.len() < 256);
+    assert!(notes.iter().any(|m| m.contains("外部")));
+    assert!(!notes.join("").contains("example.test"));
+}
+
+#[test]
+fn project_scale_preview_and_reimport_preserve_counts() {
+    let paths: serde_json::Map<_, _> = (0..134)
+        .map(|i| {
+            (
+                format!("/item/{i}"),
+                json!({"get":{"tags":["商品","其他"]}}),
+            )
+        })
+        .collect();
+    let models: serde_json::Map<_, _> = (0..118)
+        .map(|i| (format!("Item{i}"), json!({"type":"object"})))
+        .collect();
+    let doc = json!({"openapi":"3.0.0","paths":paths,"components":{"schemas":models}});
+    let (p, _) = parse(&doc.to_string()).unwrap();
+    let (p, _) = parse(&export(&p).unwrap()).unwrap();
+    assert_eq!(p.requests.len(), 134);
+    assert_eq!(p.models.len(), 118);
+    assert_eq!(p.folders, vec!["商品"]);
+}
+
+#[test]
+fn postman_collection_preserves_public_variables_and_drops_scripts() {
+    let doc = json!({
+        "info":{"schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json","name":"示例"},
+        "variable":[{"key":"host","value":"https://example.test"}],
+        "auth":{"type":"bearer","bearer":[{"key":"token","value":"MARKER"}]},
+        "item":[{"name":"目录","item":[{"name":"查询","event":[{"script":{"exec":["MARKER"]}}],
+                "request":{"method":"post","url":{
+                    "raw":"{{host}}/users/:id?x=1&skip=2",
+                    "query":[{"key":"x","value":"1"},{"key":"skip","value":"2","disabled":true}],
+                    "variable":[{"key":"id","value":"42"}]
+                },"body":{"mode":"raw","raw":"{}","options":{"raw":{"language":"json"}}}
+                },"response":[{"body":"ok"}]
+        }]}]
+    });
+    let (p, notes) = parse(&doc.to_string()).unwrap();
+    let r = &p.requests[0];
+    assert_eq!(r.folder, "目录");
+    assert_eq!(r.method, "POST");
+    assert_eq!(r.url, "{{host}}/users/{{id}}?x=1");
+    assert_eq!(r.pre[0], Row::new("id", "42"));
+    assert_eq!(r.auth_kind, "bearer");
+    assert_eq!(r.body_kind, "json");
+    assert_eq!(p.values()["host"], "https://example.test");
+    assert_eq!(r.example, "ok");
+    assert!(!serde_json::to_string(&p).unwrap().contains("MARKER"));
+    assert!(notes.iter().any(|n| n.contains("脚本")));
+}

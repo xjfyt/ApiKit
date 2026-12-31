@@ -1,0 +1,116 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["."]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xjfyt/ApiKit"
+homepage = "https://github.com/xjfyt/ApiKit"
+
+[workspace.dependencies]
+folio-cpui = { path = "crates/folio-cpui" }
+folio-render = { path = "crates/folio-render", default-features = false }
+folio-emoji = { path = "crates/folio-emoji" }
+folio-theme = { path = "crates/folio-theme" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+unicode-segmentation = "1"
+unicode-bidi = "0.3"
+unicode-normalization = "0.1"
+unicode-bidi-mirroring = "0.4"
+unicode-linebreak = "0.1.5"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
+harfrust = "0.16.2"
+skrifa = "0.50"
+winit = "0.30"
+memmap2 = "0.9"
+windows-sys = "0.59"
+libc = "0.2"
+png = "0.18"
+zeno = "0.3"
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+web-time = "1.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+# 公开条目必须有文档。
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+# 文档里的 [`链接`] 必须指向存在且可见的条目。
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+# 文档规范：返回 `Result`、可能 panic、`unsafe` 的条目要有对应小节，`unsafe` 块要有 SAFETY 注释。
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev]
+debug = 0
+
+# Optimize the real-time compositing and text paths without rebuilding
+# network, persistence and build dependencies at release optimization.
+[profile.dev.package.folio-render]
+opt-level = 2
+
+[profile.dev.package.folio-cpui]
+opt-level = 2
+
+[profile.dev.package.harfrust]
+opt-level = 2
+
+[profile.dev.package.skrifa]
+opt-level = 2
+
+[profile.dev.package.zeno]
+opt-level = 2
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = "thin"
+
+[package]
+name="apikit"
+version="0.1.0"
+edition.workspace=true
+license.workspace=true
+publish=false
+repository.workspace=true
+description="Local-first native API workbench"
+
+[dependencies]
+hyper={version="1",features=["server","http1"]}
+hyper-util={version="0.1",features=["tokio"]}
+http-body-util="0.1"
+apikit-core={path="crates/apikit-core"}
+folio-render={workspace=true,features=["window"]}
+folio-cpui.workspace=true
+winit.workspace=true
+serde.workspace=true
+serde_json.workspace=true
+unicode-segmentation.workspace=true
+png.workspace=true
+tokio={version="1",features=["rt-multi-thread","time","sync","macros"]}
+tokio-util={version="0.7",features=["rt"]}
+arboard={version="3",default-features=false}
+rfd="0.15"
+url="2"
+chrono={version="0.4",default-features=false,features=["clock"]}
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2="0.6"
+objc2-foundation = { version="0.3", default-features=false, features=["std","NSString","NSData","objc2-core-foundation","NSGeometry","NSNotification","NSObject"] }
+objc2-app-kit = { version="0.3", default-features=false, features=["std","NSApplication","NSEvent","NSMenu","NSMenuItem","NSToolbar","NSView","NSWindow","NSVisualEffectView","NSWorkspace","NSResponder","NSGraphics","NSImage","objc2-core-foundation"] }
