@@ -5,6 +5,15 @@ use apikit_core::Rule;
 use folio_cpui::HitMap;
 pub use folio_render::{Color, Rect};
 use folio_render::{ColorStop, Faux, FontKind, Frame, GradientShape, StrokeStyle};
+pub(crate) fn duration_label(us: u64) -> String {
+    match us {
+        0 => "<1 µs".into(),
+        1..=999 => format!("{us} µs"),
+        1000..=9999 if !us.is_multiple_of(1000) => format!("{:.2} ms", us as f64 / 1000.),
+        _ => format!("{} ms", us / 1000),
+    }
+}
+
 pub const fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(x, y, w, h)
 }

@@ -29,14 +29,23 @@ struct Tally {
     failed: usize,
     skipped: usize,
     cancelled: usize,
-    elapsed: u64,
+    requests_us: Option<u64>,
+    legacy_sub_ms: bool,
 }
 
 impl Tally {
     fn of(report: &Report) -> Self {
         let mut totals = Self::default();
         for step in &report.steps {
-            totals.elapsed = totals.elapsed.saturating_add(step.elapsed_ms);
+            if let Some(us) = step
+                .elapsed_us
+                .or_else(|| (step.elapsed_ms > 0).then(|| step.elapsed_ms.saturating_mul(1000)))
+            {
+                totals.requests_us =
+                    Some(totals.requests_us.unwrap_or_default().saturating_add(us));
+            } else if step.status != 0 {
+                totals.legacy_sub_ms = true;
+            }
             match step.state.as_str() {
                 "pass" => totals.passed += 1,
                 "skip" => totals.skipped += 1,
@@ -86,12 +95,12 @@ fn summary(report: &Report) -> serde_json::Value {
                 "iteration":step.iteration,
                 "state":step.state,
                 "status":step.status,
-                "elapsed_ms":step.elapsed_ms,
+                "elapsed_ms":step.elapsed_ms,"elapsed_us":step.elapsed_us,
                 "checks":step.checks.iter().map(|check|check.passed).collect::<Vec<_>>()
             })
         })
         .collect();
-    json!({"format":"apikit-report-v1","id":report.id,"created":report.created,"passed":report.passed,"steps":entries})
+    json!({"format":"apikit-report-v1","id":report.id,"created":report.created,"duration_us":report.duration_us,"passed":report.passed,"steps":entries})
 }
 
 pub(super) fn export(report: &Report) -> Result<(), String> {
@@ -166,7 +175,15 @@ fn heading(ui: &mut Ui<'_, '_>, area: Rect, auto: &Automation, report: &Report, 
         );
         left += width + 28.;
     }
-    let elapsed = format!("请求合计 {} ms", totals.elapsed);
+    let request_time = match totals.requests_us {
+        Some(us) => format!("请求合计 {}", duration_label(us)),
+        None if totals.legacy_sub_ms => "各请求 <1 ms".into(),
+        None => "请求合计 —".into(),
+    };
+    let elapsed = match report.duration_us {
+        Some(us) => format!("总耗时 {}  ·  {request_time}", duration_label(us)),
+        None => request_time,
+    };
     let available = (area.right() - left - 4.).max(0.);
     ui.text(
         r(left, y + 48., available, 22.),
@@ -313,7 +330,12 @@ fn row(ui: &mut Ui<'_, '_>, area: Rect, report: &Report, index: usize, active: b
         );
         ui.text(
             cell(0.87, 0.114),
-            &format!("{} ms", step.elapsed_ms),
+            &match step.elapsed_us {
+                Some(us) => duration_label(us),
+                None if step.elapsed_ms > 0 => format!("{} ms", step.elapsed_ms),
+                None if step.status != 0 => "<1 ms".into(),
+                None => "—".into(),
+            },
             12.5,
             MUTED,
             false,
@@ -495,6 +517,24 @@ pub(super) fn draw(
     }
     ui.clip = prev;
     ui.scrollbar(r(body.x, body.y, body.w + 6., body.h), total, auto.offset);
+}
+
+#[test]
+fn aggregate_before_rounding_and_preserve_legacy_reports() {
+    let mut report: Report =
+        serde_json::from_str(r#"{"steps":[{"status":200,"elapsed_ms":0}]}"#).unwrap();
+    assert_eq!(report.duration_us, None);
+    assert!(Tally::of(&report).legacy_sub_ms);
+    report.duration_us = Some(202_000);
+    report.steps[0].elapsed_us = Some(725);
+    report.steps.push(report.steps[0].clone());
+    assert_eq!(duration_label(725), "725 µs");
+    assert_eq!(
+        duration_label(Tally::of(&report).requests_us.unwrap()),
+        "1.45 ms"
+    );
+    assert_eq!(summary(&report)["duration_us"], 202_000);
+    assert_eq!(summary(&report)["steps"][0]["elapsed_us"], 725);
 }
 
 #[test]

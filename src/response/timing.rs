@@ -30,6 +30,9 @@ fn connection(res: &Response) -> String {
 }
 
 pub(super) fn total(res: &Response) -> String {
+    if let Some(us) = res.elapsed_us.filter(|&us| us < 1000) {
+        return duration_label(us);
+    }
     // A validation error can return a default Response before any send.
     let measured = res.status != 0
         || res.elapsed_ms > 0

@@ -350,14 +350,27 @@ pub(super) fn overview(
             false,
         );
         let passed = reports.iter().filter(|(_, r)| r.passed).count();
-        let ms = reports
+        let duration = reports
             .iter()
-            .flat_map(|(_, r)| &r.steps)
-            .fold(0u64, |a, t| a.saturating_add(t.elapsed_ms));
+            .try_fold(0u64, |sum, (_, r)| Some(sum.saturating_add(r.duration_us?)));
+        let timing = match duration {
+            Some(us) => format!("场景合计 {}", duration_label(us)),
+            None => {
+                let ms = reports
+                    .iter()
+                    .flat_map(|(_, r)| &r.steps)
+                    .fold(0u64, |a, t| a.saturating_add(t.elapsed_ms));
+                if ms == 0 {
+                    "耗时未记录".into()
+                } else {
+                    format!("请求合计 {ms} ms")
+                }
+            }
+        };
         let color = if passed == reports.len() { GREEN } else { RED };
         ui.text(
             r(x, y + 24., width, 26.),
-            &format!("已通过 {passed} / {}  ·  步骤合计 {ms} ms", reports.len()),
+            &format!("已通过 {passed} / {}  ·  {timing}", reports.len()),
             14.,
             color,
             true,

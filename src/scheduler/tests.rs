@@ -21,6 +21,18 @@ fn local_suite_runs_in_order_and_keeps_ids_per_batch() {
     assert_eq!(run[0].run_id, run[1].run_id);
     assert!(run.iter().all(|r| r.passed), "{run:?}");
     assert_eq!(run[0].steps.len(), 3);
+    let timing = &run[1];
+    let mut requests = 0;
+    for step in &timing.steps {
+        if step.state == "skip" {
+            assert!(step.elapsed_us.is_none());
+            continue;
+        }
+        let us = step.elapsed_us.unwrap();
+        assert_eq!(step.elapsed_ms, us / 1000);
+        requests += us;
+    }
+    assert!(timing.duration_us.unwrap() >= requests + 200_000);
     assert_eq!(run[1].steps.iter().filter(|s| s.state == "pass").count(), 4);
     assert_eq!(run[1].steps[1].state, "skip");
     assert_eq!(run[1].steps.last().unwrap().iteration, 1);

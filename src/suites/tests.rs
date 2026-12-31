@@ -170,6 +170,7 @@ fn compact_workspace_routes_picker_and_requires_an_explicit_schedule() {
                 suite_id: p.suites[0].id.clone(),
                 run_id: run_id.clone(),
                 created: apikit_core::now(),
+                duration_us: None,
                 passed: true,
                 steps: scene
                     .steps
