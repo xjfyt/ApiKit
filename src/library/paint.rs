@@ -1,7 +1,5 @@
-use super::{
-    tree::{MODELS, ROW},
-    *,
-};
+use super::{tree::ROW, *};
+mod sections;
 use std::time::{Duration, Instant};
 
 pub(crate) fn toggle_button(u: &mut Ui<'_, '_>, w: &Work, b: Rect) {
@@ -95,20 +93,17 @@ fn controls(u: &mut Ui<'_, '_>, w: &Work, bar: Rect) {
 }
 
 fn fold(f: &Tree, path: &str) -> A {
-    if f.query.is_empty() {
+    if !f.filtered() {
         A::Folder(path.to_owned())
     } else {
         act(Action::Fold(path.to_owned()))
     }
 }
 
-fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: Option<usize>, indent: f32, drop: bool) {
+fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: usize, indent: f32, drop: bool) {
     let state = &w.library;
     let tree = &state.tree;
-    let (key, title, count) = match i {
-        Some(i) => (tree.path(i), tree.name(i), tree.folders[i].range.len()),
-        None => (MODELS, "数据模型", tree.models.len()),
-    };
+    let (key, title, count) = (tree.path(i), tree.name(i), tree.folders[i].range.len());
     let open = tree.open(key);
     let hot = u.hover(b) && !state.dragging();
     if drop || hot {
@@ -119,9 +114,7 @@ fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: Option<usize>, indent: f32, 
     }
     let mut x = b.x + indent;
     u.hit(b, fold(tree, key));
-    if let Some(i) = i
-        && state.batch
-    {
+    if state.batch {
         let sel = r(b.x + 1., b.y, 23., b.h);
         if count > 0 {
             let n = state.selected(&tree.folders[i].range);
@@ -136,16 +129,10 @@ fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: Option<usize>, indent: f32, 
         if open { "down" } else { "right" },
         color,
     );
-    if b.w >= 185. || !state.batch || i.is_none() {
+    if b.w >= 185. || !state.batch {
         u.icon(
             r(x + 22., b.y + 7., 17., 17.),
-            if i.is_none() {
-                "layers"
-            } else if open {
-                "open_folder"
-            } else {
-                "folder"
-            },
+            if open { "open_folder" } else { "folder" },
             color,
         );
         x += 22.;
@@ -161,7 +148,7 @@ fn folder(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: Option<usize>, indent: f32, 
         if drop { ACCENT } else { INK },
         true,
     );
-    if hot && i.is_some() {
+    if hot {
         let menu = r(b.right() - 30., b.y + 3., 26., 26.);
         if !key.is_empty() {
             u.io.hint = key.to_owned();
@@ -215,9 +202,9 @@ fn request(u: &mut Ui<'_, '_>, w: &Work, b: Rect, i: usize, indent: f32, drop: b
         x += 26.;
     } else {
         u.hit(b, A::Open(i));
-        x += 19.;
+        x += if b.w < 186. { 5. } else { 12. };
     }
-    let method_w = if b.w < 186. { 43. } else { 52. };
+    let method_w = if b.w < 186. { 43. } else { 49. };
     u.text(
         r(x, b.y, method_w - 2., b.h),
         &req.method,
@@ -274,7 +261,7 @@ fn drag_hint(u: &mut Ui<'_, '_>, w: &Work) {
         {
             format!("{verb} {} 项到", state.checked.len())
         }
-        Kind::Folder(_) if !state.tree.query.is_empty() => format!("{verb}整个目录到"),
+        Kind::Folder(_) if state.tree.filtered() => format!("{verb}整个目录到"),
         _ => format!("{verb}到"),
     };
     u.fill(b, if root { PALE } else { WHITE }, 10.);
@@ -329,7 +316,7 @@ pub(super) fn expand_target(w: &mut Work, x: f32, y: f32, now: Instant) -> Optio
         d.hover = Some((i, deadline));
         return Some(deadline);
     }
-    if s.tree.query.is_empty() {
+    if !s.tree.filtered() {
         w.folded.remove(path);
     } else {
         let path = path.to_owned();
@@ -370,24 +357,23 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
     {
         u.io.motion.next = Some(u.io.motion.next.map_or(at, |d| d.min(at)));
     }
+    catalog::follow_tab(w);
     let p = &w.projects[w.project];
     let active = &w.tabs[w.active].request.id;
     let state = &mut w.library;
     let query = w.filter.trim().to_lowercase();
-    if w.reveal_tab
-        && state.reveal.is_none()
-        && query.is_empty()
-        && !w.folded.is_empty()
-        && let Some(req) = p.requests.iter().find(|q| q.id == *active)
+    if state
+        .tree
+        .update(p, &query, &w.folded, &state.module_id, &state.scope)
     {
-        for key in prefixes(&req.folder) {
-            w.folded.remove(key);
-        }
-    }
-    if state.tree.update(p, &query, &w.folded) {
         state.cancel_drag();
         if !state.checked.is_empty() {
-            let valid: HashSet<_> = p.requests.iter().map(|r| r.id.as_str()).collect();
+            let valid: HashSet<_> = p
+                .requests
+                .iter()
+                .filter(|r| r.module_id == state.module_id)
+                .map(|r| r.id.as_str())
+                .collect();
             state.checked.retain(|id| valid.contains(id.as_str()));
             state.recount(p);
         }
@@ -401,10 +387,13 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
     state.view = view;
     let tree = &state.tree;
     let reveal = state.reveal.take();
-    if (reveal.is_some() || w.reveal_tab)
+    if (reveal.is_some() || (w.reveal_tab && !w.landing))
         && let Some(row) = tree.rows.iter().find(|r| match (r.kind, &reveal) {
             (Kind::Request(i), None) => p.requests[i].id == *active,
             (Kind::Folder(i), Some(path)) => tree.path(i) == path,
+            (Kind::Section(section), Some(path)) => {
+                section.key() == path || path.is_empty() && section == Section::Interfaces
+            }
             _ => false,
         })
         && (row.y < w.tree_y || row.y + ROW > w.tree_y + view.h)
@@ -434,28 +423,25 @@ pub(crate) fn draw(u: &mut Ui<'_, '_>, w: &mut Work, area: Rect) {
         let step = if view.w < 190. { 9. } else { 14. };
         let indent = (row.depth as f32 * step).min((view.w - 134.).max(0.));
         let b = r(view.x + 2., y, view.w - 5., ROW - 1.);
-        let drop = state.dragging() && u.hover(b);
-        if indent > 0. && view.w > 195. {
+        let drop = state.dragging() && u.hover(b) && destination(w, u.mouse.0, u.mouse.1).is_some();
+        if row.depth > 1 && indent > 0. && view.w > 195. {
             let guide = view.x + indent + if state.batch { 24. } else { 3. };
             u.fill(r(guide, y, 1., ROW), LINE.alpha(0.75), 0.);
         }
         match row.kind {
-            Kind::Folder(i) => folder(u, w, b, Some(i), indent, drop),
+            Kind::Folder(i) => folder(u, w, b, i, indent, drop),
             Kind::Request(i) => request(u, w, b, i, indent, drop),
-            Kind::Models => folder(u, w, b, None, 0., false),
-            Kind::Model(i) => {
-                if u.hover(b) {
-                    u.fill(b, WHITE, 10.);
-                }
-                u.text(b.inset(12., 0.), &tree.models[i], 13., INK, false);
-                u.hit(b, A::Model(tree.models[i].clone()));
+            Kind::Section(section) => {
+                sections::header(u, w, b, section, drop && section == Section::Interfaces)
             }
+            Kind::Model(i) => sections::model(u, b, &tree.models[i]),
+            Kind::Document(i) => sections::document(u, b, &w.p().documents[i]),
         }
     }
     if tree.rows.is_empty() {
         u.center(
             r(view.x, view.y + 33., view.w, 25.),
-            "没有匹配的接口或目录",
+            "没有匹配的资源",
             12.,
             MUTED,
             false,
