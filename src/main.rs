@@ -6,9 +6,11 @@ mod dialogs;
 mod editor;
 mod environment;
 mod icons;
+mod library;
 mod motion;
 mod native;
 mod network;
+mod palette;
 mod snippets;
 mod theme;
 use motion::Part;
@@ -218,21 +220,29 @@ impl App {
         if initial != self.work.modal && self.work.modal.is_some() {
             self.io.motion.start(Part::Sheet);
         }
-        if initial != self.work.modal
-            && matches!(
-                self.work.modal,
-                Some(
-                    Modal::Save
-                        | Modal::Curl
-                        | Modal::NewFolder
-                        | Modal::Project
-                        | Modal::Rename
-                        | Modal::Scene
-                        | Modal::Bulk(_)
+        if self.work.modal == Some(Modal::Palette)
+            || initial != self.work.modal
+                && matches!(
+                    self.work.modal,
+                    Some(
+                        Modal::Save
+                            | Modal::Curl
+                            | Modal::NewFolder
+                            | Modal::Project
+                            | Modal::Rename
+                            | Modal::Scene
+                            | Modal::Bulk(_)
+                    )
                 )
-            )
         {
             self.io.pending = Some((F::Dialog, None))
+        } else if initial == Some(Modal::Palette)
+            && self.work.modal.is_none()
+            && previous.1 != self.work.active
+            && self.work.nav == 0
+            && self.work.tab().request.url.is_empty()
+        {
+            self.io.pending = Some((F::Url, None))
         } else if let Some(field) = focus {
             self.io.pending = Some((field, None))
         }
@@ -289,7 +299,7 @@ impl App {
         if key == Key::Named(NamedKey::Escape) {
             if modal || self.work.popup.is_some() {
                 self.act(A::Dismiss)
-            } else if self.work.tab_drag.cancel() {
+            } else if self.work.tab_drag.cancel() || library::escape(&mut self.work) {
                 self.drag = None;
                 self.io.pressed = None;
             } else if self.work.nav == 0 && self.work.tab().view.search {
@@ -349,6 +359,12 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
+        if self.work.modal == Some(Modal::Palette)
+            && let Some(k) = named
+            && palette::navigate(&mut self.work, k)
+        {
+            return;
+        }
         if cmd
             && !repeat
             && !modal
@@ -384,7 +400,11 @@ impl App {
             }
         }
         if named == Some(NamedKey::Enter) && !repeat {
-            if modal && (cmd || self.io.focus.as_ref().is_some_and(|v| !v.multi)) {
+            if modal
+                && (cmd
+                    || self.work.modal == Some(Modal::Palette)
+                    || self.io.focus.as_ref().is_some_and(|v| !v.multi))
+            {
                 self.act(A::Confirm);
                 return;
             }
@@ -437,6 +457,7 @@ impl App {
                 }
                 _ if modal || repeat => {}
                 "i" => self.act(A::Curl),
+                "k" => self.act(A::Palette(palette::Action::Open)),
                 "g" if shift && self.work.nav == 0 => self.act(if self.work.tab().sent.is_some() {
                     A::CodeSent
                 } else {
@@ -487,6 +508,7 @@ impl App {
                 .read_release(self.io.cursor.0, self.io.cursor.1);
         }
         self.work.tab_drag.cancel();
+        self.work.library.cancel_drag();
         self.io.pressed = None;
     }
     fn context_menu(&mut self) {
@@ -504,6 +526,8 @@ impl App {
                 Some(A::Tab(i) | A::Close(i) | A::TogglePin(i)) => tabs::menu(w, *i),
                 _ => None,
             }
+        } else if w.tree_area.contains(x, y) {
+            library::context(w, x, y)
         } else if w.resp_area.contains(x, y)
             && w.tab().draft.is_none()
             && matches!(
@@ -548,6 +572,7 @@ impl App {
         }
         self.io.pressed = Some(h.clone());
         self.drag = Some(h.clone());
+        library::press(&mut self.work, &h, x, y, self.modifiers);
         match h {
             A::Tab(i) => {
                 if let Some(tab) = self.work.tabs.get(i) {
@@ -590,6 +615,10 @@ impl App {
             .release(&self.work.tabs, self.work.tab_area)
         {
             self.dispatch(action, Rect::default());
+            return None;
+        }
+        if let Some(action) = library::release(&mut self.work, x, y) {
+            self.dispatch(action, self.io.hits.hit_rect_at(x, y).unwrap_or_default());
             return None;
         }
         if matches!(a, A::Resp(response::Action::Hover(_))) && self.work.t().view.read_release(x, y)
@@ -635,7 +664,7 @@ impl App {
             };
             window.set_cursor(icon);
         }
-        if self.work.tab_drag.moved(x, y) {
+        if self.work.tab_drag.moved(x, y) || library::moved(&mut self.work, x, y) {
             return true;
         }
         match self.drag.as_ref() {

@@ -299,9 +299,58 @@ fn top(u: &mut Ui, w: &Work, width: f32) {
     );
     let b = r(env.x - 125., 6., 115., 30.);
     u.button(b, "导入 cURL", "terminal", false, A::Curl);
-    let b = r(b.x - 110., 6., 101., 30.);
-    if b.x > p.right() + 8. {
-        u.button(b, "快捷请求", "bolt", false, A::New)
+    let mut end = b.x - 10.;
+    if end - p.right() > 158. {
+        end -= 101.;
+        u.button(r(end, 6., 101., 30.), "快捷请求", "bolt", false, A::New);
+        end -= 10.;
+    }
+    let gap = end - p.right() - 12.;
+    let action = A::Palette(crate::palette::Action::Open);
+    let key = if cfg!(target_os = "macos") {
+        "⌘ K"
+    } else {
+        "Ctrl K"
+    };
+    if gap >= 184. {
+        let win = width;
+        let width = (gap - 14.).clamp(160., 274.);
+        let x = ((win - width) * 0.5).clamp(p.right() + 12., end - width);
+        let search = r(x, 6., width, 30.);
+        let hot = u.hover(search);
+        u.fill(search, WHITE.alpha(if hot { 0.82 } else { 0.47 }), 14.);
+        u.border(
+            search,
+            if hot {
+                ACCENT.alpha(0.3)
+            } else {
+                WHITE.alpha(0.58)
+            },
+            14.,
+        );
+        u.icon(
+            r(x + 11., 13.5, 15., 15.),
+            "search",
+            if hot { ACCENT } else { MUTED },
+        );
+        u.text(
+            r(x + 33., 6., width - 88., 30.),
+            "搜索与命令",
+            12.8,
+            MUTED,
+            false,
+        );
+        let shortcut = r(search.right() - 51., 11., 43., 20.);
+        u.fill(shortcut, WHITE.alpha(0.72), 7.);
+        u.center(shortcut, key, 11.3, MUTED, true);
+        u.hit(search, action);
+    } else {
+        u.tool(
+            r(end - 30., 6., 30., 30.),
+            "search",
+            action,
+            &format!("搜索与命令  {key}"),
+        );
     }
 }
 fn rail(u: &mut Ui, w: &Work, area: Rect) {
@@ -352,39 +401,20 @@ fn rail(u: &mut Ui, w: &Work, area: Rect) {
         u.hit(slot, A::Nav(i));
     }
 }
-// Preserve the order of named folders, imported implicit folders, and
-// original request indices without scanning the entire project per folder.
-fn request_groups<'a>(
-    project: &'a apikit_core::Project,
-    query: &str,
-) -> indexmap::IndexMap<&'a str, Vec<usize>> {
-    let mut groups = indexmap::IndexMap::<&str, Vec<usize>>::with_capacity(project.folders.len());
-    for name in &project.folders {
-        groups.entry(name).or_default();
-    }
-    for (i, req) in project.requests.iter().enumerate() {
-        let group = groups.entry(&req.folder).or_default();
-        if query.is_empty()
-            || [&req.name, &req.url, &req.method]
-                .iter()
-                .any(|s| s.to_lowercase().contains(query))
-        {
-            group.push(i);
-        }
-    }
-    if groups.is_empty() {
-        groups.insert("", Vec::new());
-    }
-    groups
-}
-
 fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
     u.glass(b, 20.);
     let auto = w.nav == 1;
     u.text(
-        r(b.x + 16., b.y + 8., b.w - 86., 37.),
+        r(
+            b.x + 16.,
+            b.y + 8.,
+            b.w - if auto { 86. } else { 116. },
+            37.,
+        ),
         if auto {
             "自动化测试"
+        } else if b.w < 198. {
+            "接口"
         } else {
             "接口管理"
         },
@@ -415,6 +445,9 @@ fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
         A::Panel,
         "收起侧栏",
     );
+    if !auto {
+        crate::library::toggle_button(u, w, r(b.right() - 108., b.y + 12., 28., 28.));
+    }
     let search = r(b.x + 12., b.y + 53., b.w - 24., 32.);
     u.fill(search, Color::hex(0xb0b5d1).alpha(0.15), 11.);
     u.border(search, MUTED.alpha(0.07), 11.);
@@ -514,135 +547,12 @@ fn sidebar(u: &mut Ui, w: &mut Work, b: Rect) {
             }
             y += 10.;
         }
+        let total = (y + w.tree_y - area.y).max(0.);
+        w.tree_y = w.tree_y.clamp(0., (total - area.h).max(0.));
+        u.scrollbar(area, total, w.tree_y);
     } else {
-        let p = &w.projects[w.project];
-        let groups = request_groups(p, &q);
-        // Resolve the selection before painting. A tab change reveals its
-        // request once, without pulling a user's manual scroll back on hover.
-        let mut height = 0.;
-        let mut target = None;
-        for (&name, indices) in &groups {
-            if !q.is_empty() && indices.is_empty() {
-                continue;
-            }
-            height += 34.;
-            let label = if name.is_empty() {
-                "默认目录"
-            } else {
-                name
-            };
-            if q.is_empty() && w.folded.contains(label) {
-                continue;
-            }
-            if w.reveal_tab
-                && let Some(i) = indices
-                    .iter()
-                    .position(|i| p.requests[*i].id == w.tab().request.id)
-            {
-                target = Some(height + i as f32 * 34.);
-            }
-            height += indices.len() as f32 * 34. + 8.;
-        }
-        if !p.models.is_empty() {
-            height += 34.;
-            if !q.is_empty() || !w.folded.contains("数据模型") {
-                height += 32.
-                    * p.models
-                        .keys()
-                        .filter(|name| q.is_empty() || name.to_lowercase().contains(&q))
-                        .count() as f32;
-            }
-        }
-        if let Some(top) = target
-            && (top < w.tree_y || top + 33. > w.tree_y + area.h)
-        {
-            w.tree_y = top - area.h * 0.42;
-        }
-        w.tree_y = w.tree_y.clamp(0., (height - area.h).max(0.));
-        y = area.y - w.tree_y;
-        for (group, items) in groups {
-            if !q.is_empty() && items.is_empty() {
-                continue;
-            }
-            let (open, dy) = folder(
-                u,
-                area,
-                y,
-                if group.is_empty() {
-                    "默认目录"
-                } else {
-                    group
-                },
-                "folder",
-                items.len(),
-                w,
-            );
-            y += dy;
-            if !open {
-                continue;
-            }
-            for i in items {
-                let req = &p.requests[i];
-                let row = r(area.x + 2., y, area.w - 4., 33.);
-                if row.bottom() >= area.y && y < area.bottom() {
-                    let on = req.id == w.tab().request.id;
-                    if on {
-                        u.gradient(
-                            row,
-                            11.,
-                            Color::hex(0xded7ff).alpha(0.92),
-                            Color::hex(0xeceaff).alpha(0.84),
-                            115.,
-                        );
-                        u.border(row, WHITE.alpha(0.78), 11.);
-                    } else if u.hover(row) {
-                        u.fill(row, WHITE.alpha(0.95), 10.)
-                    }
-                    u.text(
-                        r(row.x + 19., y, 51., 33.),
-                        &req.method,
-                        11.3,
-                        method_color(&req.method),
-                        true,
-                    );
-                    u.text(
-                        r(row.x + 71., y, row.w - 78., 33.),
-                        &req.name,
-                        13.3,
-                        if on { ACCENT } else { INK },
-                        on,
-                    );
-                    u.hit(row, A::Open(i))
-                }
-                y += 34.
-            }
-            y += 8.;
-        }
-        if !p.models.is_empty() {
-            let (open, dy) = folder(u, area, y, "数据模型", "layers", p.models.len(), w);
-            y += dy;
-            if open {
-                for name in p
-                    .models
-                    .keys()
-                    .filter(|name| name.to_lowercase().contains(&q))
-                {
-                    let row = r(area.x + 8., y, area.w - 9., 32.);
-                    if row.bottom() >= area.y && y < area.bottom() {
-                        if u.hover(row) {
-                            u.fill(row, WHITE, 10.)
-                        }
-                        u.text(row.inset(11., 0.), name, 13., INK, false);
-                        u.hit(row, A::Model(name.clone()));
-                    }
-                    y += 32.;
-                }
-            }
-        }
+        crate::library::draw(u, w, area);
     }
-    let total = (y + w.tree_y - area.y).max(0.);
-    w.tree_y = w.tree_y.clamp(0., (total - area.h).max(0.));
-    u.scrollbar(area, total, w.tree_y);
     u.clip = u.f.bounds();
     let foot = r(b.x + 12., b.bottom() - 44., b.w - 24., 34.);
     u.line(foot.x, b.bottom() - 51., foot.w);
@@ -743,6 +653,7 @@ fn workspace(u: &mut Ui, w: &mut Work, b: Rect) {
             A::TogglePin(w.active),
         ),
         ("删除接口…".into(), A::DeleteRequest),
+        ("释放后台响应…".into(), A::ReleaseResponses),
     ];
     if total > clip.w {
         for (i, t) in w.tabs.iter().enumerate() {
@@ -1099,40 +1010,17 @@ fn popup(u: &mut Ui, p: &mut Popup) {
             u.fill(row, PALE, 8.)
         }
         let c = match a {
-            A::DeleteRequest | A::ClearHistory => RED,
+            A::DeleteRequest | A::ClearHistory | A::ReleaseResponses => RED,
             _ if u.hover(row) => ACCENT,
             _ => INK,
         };
-        u.text(row.inset(11., 0.), s, 13.4, c, false);
+        let title = folio_cpui::truncate_middle(s, row.w - 22., |text| u.width(text, 13.4));
+        if title.as_ref() != s && u.hover(row) {
+            u.io.hint = s.clone();
+        }
+        u.text(row.inset(11., 0.), &title, 13.4, c, false);
         u.hit(row, a.clone())
     }
     u.scrollbar(u.clip, total, p.offset);
     u.clip = bounds;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::request_groups;
-    use apikit_core::{Project, Request};
-    #[test]
-    fn search_keeps_the_original_index_and_implicit_folders_in_first_seen_order() {
-        let p = Project {
-            folders: vec!["库存".into(), "订单".into(), "空".into()],
-            requests: (0..5000)
-                .map(|i| Request {
-                    folder: ["订单", "新增 B", "库存", "新增 A"][i % 4].into(),
-                    name: format!("SKU-{i:04}"),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let groups = request_groups(&p, "");
-        assert_eq!(
-            groups.keys().copied().collect::<Vec<_>>(),
-            ["库存", "订单", "空", "新增 B", "新增 A"]
-        );
-        assert_eq!(groups["订单"].len(), 1250);
-        assert_eq!(request_groups(&p, "sku-4999")["新增 A"], [4999]);
-    }
 }

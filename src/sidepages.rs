@@ -257,7 +257,7 @@ fn history_row(ui: &mut Ui<'_, '_>, b: Rect, idx: usize, h: &History) {
 
 const SETTING_HEIGHT: f32 = 64.;
 const GROUP_TITLE: f32 = 40.;
-const PAGES: [(&str, &str); 6] = [
+pub(crate) const PAGES: [(&str, &str); 6] = [
     ("基本设置", "sliders"),
     ("环境与会话", "globe"),
     ("项目数据", "database"),
@@ -675,9 +675,12 @@ fn shortcuts(ui: &mut Ui<'_, '_>, body: Rect, offset: &mut f32) {
             "工作台",
             &[
                 ("新建快捷请求", "T"),
+                ("全局搜索与命令", "K"),
                 ("导入 cURL", "I"),
                 ("导入项目", "O"),
                 ("切换侧栏", "B"),
+                ("下一个标签", "Ctrl + Tab"),
+                ("上一个标签", "Ctrl + Shift + Tab"),
                 ("打开设置", ","),
             ],
         ),
@@ -687,6 +690,8 @@ fn shortcuts(ui: &mut Ui<'_, '_>, body: Rect, offset: &mut f32) {
                 ("聚焦地址栏", "L"),
                 ("发送请求或运行场景", "Enter"),
                 ("查找响应内容", "F"),
+                ("全选响应文本", "A"),
+                ("复制响应选区", "C"),
                 ("保存接口或场景", "S"),
                 ("关闭请求标签", "W"),
                 ("关闭弹窗或停止运行", "Esc"),
@@ -725,7 +730,10 @@ fn shortcuts(ui: &mut Ui<'_, '_>, body: Rect, offset: &mut f32) {
                 INK,
                 false,
             );
-            let value = if matches!(*shortcut, "Esc" | "← / →") {
+            let value = if matches!(
+                *shortcut,
+                "Esc" | "← / →" | "Ctrl + Tab" | "Ctrl + Shift + Tab"
+            ) {
                 (*shortcut).to_owned()
             } else {
                 format!("{key} + {shortcut}")

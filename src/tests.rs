@@ -744,3 +744,115 @@ fn response_pointer_selection_context_menu_fold_and_select_all() {
             .contains("笔袋")
     );
 }
+
+#[test]
+fn compare_finished_models_seek_locally_and_release_inactive_results() {
+    use response::{Action, Page, ReplayAction};
+    let (rt, mut app) = fixture();
+    app.work.projects[0].environments[0].vars[0].value = demo::start(rt.handle()).unwrap();
+    let mut g = Renderer::offscreen(1350., 850., 1., WHITE, None, None).unwrap();
+    for id in ["Anthropic-false", "Responses-true"] {
+        let index = app
+            .work
+            .p()
+            .requests
+            .iter()
+            .position(|r| r.id == format!("apikit-demo-model-{id}"))
+            .unwrap();
+        app.act(A::Open(index));
+        app.act(A::Page(1));
+        let req = app.work.tab().request.clone();
+        let vars = app.work.p().values();
+        let res = rt.block_on(http::execute(&req, &vars, CancellationToken::new()));
+        assert_eq!(res.status, 200);
+        app.work
+            .t()
+            .finish(&req, vars, response::Received::prepare(res, None));
+    }
+    let uid = app.work.tab().uid.clone();
+    let duel = A::Resp(Action::Tab(Page::Duel));
+    let replay = A::Resp(Action::Tab(Page::Replay));
+    snap(&mut g, &mut app, "two-models");
+    assert!(app.io.hits.rect_of(&duel).is_some());
+    assert!(app.io.hits.rect_of(&replay).is_some());
+    app.act(replay);
+    app.act(A::Expand);
+    snap(&mut g, &mut app, "replay-end");
+    let rail = app
+        .io
+        .hits
+        .rect_of(&A::Resp(Action::Replay(ReplayAction::Seek)))
+        .unwrap();
+    let y = rail.y + 6.;
+    app.moved(rail.x + 10., y);
+    app.pointer_down(rail.x + 10., y);
+    let x = rail.x + rail.w * 0.66;
+    app.moved(x, y);
+    app.pointer_up(x, y);
+    app.moved(-1., -1.);
+    snap(&mut g, &mut app, "replay");
+    assert!(
+        app.io
+            .hits
+            .rect_of(&A::Resp(Action::Replay(ReplayAction::Step(true))))
+            .is_some()
+    );
+    app.act(duel.clone());
+    snap(&mut g, &mut app, "duel");
+    let (t, peers) = app.work.active_response();
+    assert_eq!(peers.len(), 1);
+    assert!(
+        t.view
+            .duel_text(t.response.as_ref().unwrap(), &peers)
+            .contains("Anthropic")
+    );
+    app.act(A::Theme(theme::Mode::Dark));
+    snap(&mut g, &mut app, "duel-dark");
+    g.resize_offscreen(980., 660., 1.);
+    app.act(A::Expand);
+    snap(&mut g, &mut app, "duel-small");
+    assert!(app.io.hits.rect_of(&A::Close(app.work.active)).is_some());
+    app.act(A::Resp(Action::Tab(Page::Replay)));
+    snap(&mut g, &mut app, "replay-small");
+    app.act(duel.clone());
+    app.act(A::ReleaseResponses);
+    assert_eq!(app.work.modal, Some(Modal::ReleaseResponses));
+    app.act(A::Dismiss);
+    assert!(app.work.tabs[1].response.is_some());
+    app.act(A::ReleaseResponses);
+    app.act(A::Confirm);
+    snap(&mut g, &mut app, "released");
+    assert!(app.io.hits.rect_of(&duel).is_none());
+    assert_eq!(app.work.tab().view.page, Page::Model);
+    assert_eq!(app.work.tab().uid, uid);
+    assert!(app.work.tabs[1].response.is_none());
+    assert!(app.work.tabs[1].sent.is_none());
+    assert!(app.work.p().history.is_empty());
+    assert!(app.work.tabs.iter().all(|t| t.running.is_none()));
+}
+
+#[test]
+fn nested_folders_and_command_palette_in_primary_window() {
+    let (_rt, mut app) = fixture();
+    let mut g = Renderer::offscreen(1350., 810., 1., WHITE, None, None).unwrap();
+    app.work.projects[0].requests[0].folder = "本地开发/商品服务".into();
+    app.work.projects[0].requests[1].folder = "本地开发/商品服务".into();
+    app.act(A::Library(library::Action::Batch));
+    app.act(A::Library(library::Action::Pick(0, false)));
+    app.act(A::Library(library::Action::Pick(1, false)));
+    snap(&mut g, &mut app, "tree");
+    app.modifiers = if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL
+    };
+    app.key(Key::Character("k".into()), None, false);
+    assert_eq!(app.work.modal, Some(Modal::Palette));
+    snap(&mut g, &mut app, "search-start");
+    app.modifiers = ModifiersState::empty();
+    app.key(Key::Character("P".into()), Some("POST"), false);
+    snap(&mut g, &mut app, "global-search");
+    app.key(Key::Named(NamedKey::Escape), None, false);
+    assert!(app.work.modal.is_none());
+    assert!(app.work.p().history.is_empty());
+}

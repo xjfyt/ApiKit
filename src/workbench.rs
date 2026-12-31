@@ -116,6 +116,8 @@ struct SavedTab {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Modal {
+    Palette,
+    ReleaseResponses,
     Save,
     NewFolder,
     Project,
@@ -139,6 +141,8 @@ pub struct Popup {
     pub offset: f32,
 }
 pub struct Work {
+    pub library: crate::library::State,
+    pub palette: crate::palette::State,
     pub tab_drag: crate::tabs::Drag,
     pub projects: Vec<Project>,
     pub project: usize,
@@ -219,6 +223,8 @@ impl Work {
             projects,
             project,
             tabs: vec![],
+            library: Default::default(),
+            palette: Default::default(),
             tab_drag: Default::default(),
             active: 0,
             nav: 0,
@@ -304,6 +310,7 @@ impl Work {
         }
     }
     fn restore(&mut self) {
+        self.library = Default::default();
         self.tab_drag = Default::default();
         self.tabs.clear();
         self.active = 0;
@@ -636,6 +643,14 @@ impl Work {
                 let (req, public_vars) = *req;
                 let h = (!t.media_link).then(|| store::history(&req, &resp.res));
                 t.finish(&req, public_vars, *resp);
+                if t.response.as_ref().is_some_and(|r| r.llm.is_some()) {
+                    self.invalidate_peers();
+                }
+                response::budget::trim(&mut self.tabs, self.active);
+                if self.modal == Some(Modal::ReleaseResponses) {
+                    self.dismiss();
+                    self.notice("后台请求已更新，请重新确认");
+                }
                 let Some(h) = h else { return Ok(()) };
                 let history = &mut self.projects[self.project].history;
                 history.insert(0, h);
@@ -733,21 +748,23 @@ impl Work {
             return Err("请填写名称".into());
         }
         match m {
+            Modal::Palette => return crate::palette::apply(self, crate::palette::Action::Accept),
+            Modal::ReleaseResponses => {
+                let n = response::budget::clear(&mut self.tabs, self.active);
+                self.notice(format!("已释放 {n} 个后台响应"));
+            }
             Modal::Save => {
                 let folder = self.extra.trim().to_owned();
+                if !folder.is_empty() && folder != self.tab().request.folder {
+                    crate::library::validate_path(&folder)?;
+                }
                 let t = self.t();
                 t.request.name = name;
                 t.request.folder = folder;
                 t.dirty = true;
                 self.save_request()?
             }
-            Modal::NewFolder => {
-                if self.p().folders.contains(&name) {
-                    return Err("目录已存在".into());
-                }
-                self.projects[self.project].folders.push(name);
-                self.save_project()?;
-            }
+            Modal::NewFolder => crate::library::create_folder(self, name)?,
             Modal::Project => {
                 let e = Environment {
                     id: id(),
@@ -862,6 +879,9 @@ impl Work {
         Ok(())
     }
     pub fn dismiss(&mut self) {
+        if self.modal == Some(Modal::Palette) {
+            self.palette = Default::default();
+        }
         self.popup = None;
         self.modal = None;
         self.entry.clear();
@@ -891,7 +911,9 @@ impl Work {
     }
     pub fn command(&mut self, action: A, anchor: Rect) -> Result<(), String> {
         self.popup = None;
-        if matches!(action, A::Req(_) | A::Method(_) | A::Confirm) {
+        if matches!(action, A::Req(_) | A::Method(_))
+            || matches!(action, A::Confirm) && self.modal != Some(Modal::Palette)
+        {
             self.t().invalidate_preview();
         }
         if matches!(action, A::PickEnv(_))
@@ -902,6 +924,15 @@ impl Work {
             }
         }
         match action {
+            A::Library(a) => crate::library::apply(self, a, anchor)?,
+            A::Palette(a) => crate::palette::apply(self, a)?,
+            A::ReleaseResponses => {
+                if let Some(summary) = response::budget::summary(&self.tabs, self.active) {
+                    self.show(Modal::ReleaseResponses, summary, "");
+                } else {
+                    self.notice("没有可释放的后台响应");
+                }
+            }
             A::Reorder(from, to) => crate::tabs::reorder(self, from, to),
             A::Idle
             | A::Focus(_)

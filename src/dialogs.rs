@@ -10,7 +10,7 @@ use apikit_core::{curl, store};
 const PAD: f32 = 24.;
 const NOTE: Color = Color::hex(0x9a5e14);
 
-fn frame(ui: &mut Ui<'_, '_>, width: f32, height: f32) -> Rect {
+pub(crate) fn frame(ui: &mut Ui<'_, '_>, width: f32, height: f32) -> Rect {
     let bounds = ui.f.bounds();
     ui.clip = bounds;
     ui.io.fields.clear();
@@ -377,6 +377,8 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     let Some(modal) = w.modal else { return };
     let old = ui.clip;
     let (width, height, title, icon, confirm) = match modal {
+        Modal::Palette => return crate::palette::draw(ui, w),
+        Modal::ReleaseResponses => (480., 252., "释放后台响应？", "trash", "释放响应"),
         Modal::Env => (800., 500., "", "", ""),
         Modal::Save => (468., 330., "保存接口", "save", "保存"),
         Modal::NewFolder => (450., 252., "新建目录", "folder", "创建"),
@@ -409,7 +411,11 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     }
     let danger = matches!(
         modal,
-        Modal::Clear | Modal::ClearReports | Modal::Close(_) | Modal::Delete
+        Modal::Clear
+            | Modal::ClearReports
+            | Modal::Close(_)
+            | Modal::Delete
+            | Modal::ReleaseResponses
     );
     header(ui, area, title, icon, danger);
     let inner = r(
@@ -423,7 +429,7 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
         Modal::Save | Modal::NewFolder | Modal::Project | Modal::Rename | Modal::Scene => {
             let (key, hint) = match modal {
                 Modal::Save => ("接口名称", "输入方便查找的名称"),
-                Modal::NewFolder => ("目录名称", "输入目录名称"),
+                Modal::NewFolder => ("目录名称", "可用 / 分层，例如 订单/评价"),
                 Modal::Scene => ("场景名称", "例如 商品报价校验"),
                 _ => ("项目名称", "输入项目名称"),
             };
@@ -436,7 +442,7 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
                     r(x, y + 104., b, 37.),
                     F::Extra,
                     &w.extra,
-                    "留空时保存到根目录",
+                    "可用 / 分层，留空保存到根目录",
                     false,
                 );
             }
@@ -490,6 +496,7 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
         Modal::Env => unreachable!(),
         _ => {
             let text = match modal {
+                Modal::ReleaseResponses => w.entry.clone(),
                 Modal::Close(i) => format!(
                     "将关闭「{}」。未保存的修改会丢失。",
                     w.tabs.get(i).map_or("当前请求", |t| t.name())
