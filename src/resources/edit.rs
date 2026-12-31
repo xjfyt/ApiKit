@@ -65,9 +65,10 @@ fn referenced(w: &Work, name: &str, replacement: Option<&Value>) -> bool {
             .requests
             .iter()
             .chain(w.tabs.iter().map(|t| &t.request))
-            .any(|q| {
-                q.schema.contains('$')
-                    && serde_json::from_str::<Value>(&q.schema).is_ok_and(|v| has_ref(&v, &prefix))
+            .flat_map(|q| [&q.request_schema, &q.schema])
+            .any(|raw| {
+                (raw.contains('$') || raw.contains("\\u0024"))
+                    && serde_json::from_str::<Value>(raw).is_ok_and(|v| has_ref(&v, &prefix))
             })
 }
 
@@ -272,6 +273,11 @@ pub(super) fn commit(
         rollback.apply(&mut w.projects[w.project]);
         w.projects[w.project].revision = revision;
         return Err(err);
+    }
+    if kind == Kind::Model {
+        for tab in &mut w.tabs {
+            tab.invalidate_preview();
+        }
     }
     close(w);
     match kind {

@@ -122,6 +122,89 @@ fn example_requires_replacement_confirmation_and_never_bypasses_apply() {
 }
 
 #[test]
+fn request_body_tree_uses_only_the_json_draft_and_returns_to_design() {
+    fn click(app: &mut crate::App, action: Action) {
+        let r = app.io.hits.rect_of(&act(action)).unwrap();
+        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+    }
+
+    let (_rt, mut app) = fixture();
+    app.act(A::Page(8));
+    let body = r#"{"orderId":145,"customer":{"id":3,"name":"never-copy"},"items":[{"sku":"cup","quantity":2}],"paid":false}"#;
+    let original = app.work.p().clone();
+    let req = &mut app.work.t().request;
+    req.name = "创建订单".into();
+    req.body_kind = "json".into();
+    req.request_schema.clear();
+    req.body = body.into();
+    req.schema = "true".into();
+    req.example = r#"{"code":200}"#.into();
+    req.validate_response = true;
+    let mut g = Renderer::offscreen(1350., 822., 1., WHITE, None, None).unwrap();
+    snap(&mut g, &mut app, "request-fields-entry");
+    click(&mut app, Action::OpenRequest);
+    snap(&mut g, &mut app, "request-fields-empty");
+    click(&mut app, Action::Infer);
+    snap(&mut g, &mut app, "request-fields");
+    assert!(app.work.tab().request.request_schema.is_empty());
+    app.act(A::Theme(crate::theme::Mode::Dark));
+    g.resize_offscreen(980., 660., 1.);
+    snap(&mut g, &mut app, "request-fields-dark");
+    click(&mut app, Action::Apply);
+    assert!(app.work.modal.is_none());
+    let tab = app.work.tab();
+    assert_eq!(tab.page, 8);
+    assert!(tab.dirty);
+    assert_eq!(app.work.p(), &original);
+    assert!(tab.request.validate_response);
+    assert_eq!(tab.request.schema, "true");
+    assert_eq!(tab.request.body, body);
+    assert!(!tab.request.request_schema.contains("never-copy"));
+    let schema: Value = serde_json::from_str(&tab.request.request_schema).unwrap();
+    assert!(schema["properties"].get("code").is_none());
+    assert_eq!(
+        schema["properties"]["items"]["items"]["properties"]["quantity"]["type"],
+        "integer"
+    );
+}
+
+#[test]
+fn incompatible_body_and_stale_tab_never_supply_an_inference_source() {
+    let (_rt, mut app) = fixture();
+    app.act(A::Page(8));
+    let tab = app.work.t();
+    tab.scroll = 117.;
+    tab.request.request_schema = r#"{"type":"object"}"#.into();
+    tab.request.example = r#"{"unexpected":true}"#.into();
+    tab.request.body = r#"{"name":"secret-value"}"#.into();
+    tab.request.body_kind = "text".into();
+    app.act(act(Action::OpenRequest));
+    app.act(act(Action::Infer));
+    assert!(app.work.banner.contains("Body"));
+    assert!(!app.work.schema.dirty());
+    app.work.t().request.body_kind = "json".into();
+    let uid = std::mem::take(&mut app.work.t().uid);
+    app.act(act(Action::Infer));
+    assert!(app.work.banner.contains("切换"));
+    app.work.t().uid = uid;
+    app.act(act(Action::Infer));
+    assert!(matches!(
+        app.work.schema.draft.as_ref().unwrap().prompt,
+        Some(Prompt::Replace(_))
+    ));
+    app.act(act(Action::Accept));
+    app.work.t().request.request_schema = "false".into();
+    app.act(act(Action::Apply));
+    assert!(app.work.banner.contains("变更"));
+    assert_eq!(app.work.tab().request.request_schema, "false");
+    app.act(A::Dismiss);
+    app.act(act(Action::Accept));
+    assert_eq!(app.work.tab().scroll, 117.);
+}
+
+#[test]
 fn model_edits_are_nested_drafts_and_preserve_the_saved_project() {
     let (_rt, mut app) = fixture();
     let before = app.work.p().clone();
@@ -158,7 +241,7 @@ fn malformed_inputs_and_stale_sources_keep_the_existing_draft() {
     let (_rt, mut app) = fixture();
     app.act(A::Page(8));
     app.work.t().request.schema = "{".into();
-    assert!(open(&mut app.work).is_err());
+    assert!(open(&mut app.work, Side::Response).is_err());
     assert!(app.work.modal.is_none());
     assert_eq!(app.work.tab().request.schema, "{");
     app.work.t().request.schema = "{  \"type\": \"object\"  }".into();

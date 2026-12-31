@@ -9,7 +9,7 @@ use crate::{
     ui::{F, Focus},
     workbench::Work,
 };
-use apikit_core::{Project, Request, store};
+use apikit_core::{Project, Request, contract, store};
 use serde_json::Value;
 use std::{collections::HashSet, ops::Range};
 
@@ -169,23 +169,61 @@ fn variables(p: &Project, req: &Request, field: &F, range: Range<usize>, prefix:
     }
 }
 
-fn private_property(spec: &Value) -> bool {
-    spec.get("writeOnly") == Some(&Value::Bool(true))
-        || spec.get("format").and_then(Value::as_str) == Some("password")
-}
-
-fn descend<'a>(mut model: &'a Value, path: &[String]) -> Option<&'a Value> {
-    for part in path {
-        if private_property(model) {
+// Bound each alias chain separately. A recursive object remains usable when
+// descending through a finite path, but an alias loop never becomes a hint.
+fn resolve<'a>(project: Option<&'a Project>, mut spec: &'a Value) -> Option<&'a Value> {
+    for _ in 0..=16 {
+        if !spec.is_object()
+            || spec["readOnly"] == true
+            || spec["writeOnly"] == true
+            || spec["format"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("password"))
+        {
             return None;
         }
-        model = if part.is_empty() {
-            model.get("items")?
-        } else {
-            model.get("properties")?.get(part)?
+        let (Some(p), Some(reference)) = (project, spec.get("$ref")) else {
+            return Some(spec);
         };
+        spec = p
+            .models
+            .get(&contract::reference_name(reference.as_str()?)?)?;
     }
-    (!private_property(model)).then_some(model)
+    None
+}
+
+// Missing paths can use another model. Restricted paths suppress all sources,
+// including saved bodies that happen to contain the same property.
+fn descend<'a>(
+    project: Option<&'a Project>,
+    model: &'a Value,
+    path: &[String],
+) -> Result<Option<&'a Value>, ()> {
+    let mut model = resolve(project, model).ok_or(())?;
+    for part in path {
+        let child = if part.is_empty() {
+            model.get("items")
+        } else {
+            model["properties"].get(part)
+        };
+        let Some(child) = child else { return Ok(None) };
+        model = resolve(project, child).ok_or(())?;
+    }
+    Ok(Some(model))
+}
+
+fn field_type(spec: &Value) -> Option<&str> {
+    let ty = &spec["type"];
+    ty.as_str()
+        .or_else(|| {
+            ty.as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|s| *s != "null")
+        })
+        .or_else(|| ty.as_array()?.first()?.as_str())
+        .or_else(|| spec["properties"].is_object().then_some("object"))
+        .or_else(|| spec["items"].is_object().then_some("array"))
 }
 
 const TEMPLATES: [(&str, &str, &str); 7] = [
@@ -240,50 +278,71 @@ fn json(p: &Project, req: &Request, ctx: Context, manual: bool, before: &str) ->
     let mut items = Vec::new();
     let mut seen: HashSet<String> = ctx.keys.into_iter().collect();
     let prefix = ctx.prefix.to_lowercase();
-    let mut preferred = if ctx.path.is_empty() { 1 } else { 0 };
-    // Data models are optional hints, scoped to this module. No response
-    // schema is assumed to describe a request. Ignore private branches.
+    let mut preferred = None;
+    // A broken link must not silently fall back to unrelated request fields.
+    let linked = !req.request_schema.trim().is_empty();
+    let mut custom = true;
     if ctx.path.iter().all(|k| k.is_empty() || visible(k)) {
-        for (_, model) in p
+        let schema = (linked && req.request_schema.len() <= 256 * 1024)
+            .then(|| serde_json::from_str::<Value>(&req.request_schema).ok())
+            .flatten();
+        let hints = p
             .models
             .iter()
             .filter(|(id, _)| p.model_modules.get(*id).map_or("", String::as_str) == req.module_id)
-            .take(64)
-        {
-            let Some(node) = descend(model, &ctx.path) else {
-                continue;
-            };
-            if ctx.slot == Slot::Value {
-                if let Some(ty) = node.get("type").and_then(Value::as_str) {
-                    preferred = template(ty);
+            .take(if linked { 0 } else { 64 })
+            .map(|(_, model)| model);
+        let project = linked.then_some(p);
+        let mut allow_saved = !linked;
+        let mut hidden = HashSet::new();
+        for model in schema.iter().chain(hints) {
+            let node = match descend(project, model, &ctx.path) {
+                Ok(Some(node)) => node,
+                Ok(None) => continue,
+                Err(()) => {
+                    items.clear();
+                    preferred = None;
+                    allow_saved = false;
                     break;
                 }
+            };
+            if linked {
+                custom = node["additionalProperties"] != false;
+            }
+            if ctx.slot == Slot::Value {
+                preferred = preferred.or_else(|| field_type(node).map(template));
             } else if let Slot::Key { has_colon } = ctx.slot
                 && let Some(props) = node.get("properties").and_then(Value::as_object)
             {
                 for (key, spec) in props.iter().take(512) {
-                    if !visible(key)
-                        || private_property(spec)
+                    let Some(spec) = resolve(project, spec) else {
+                        hidden.insert(key.as_str());
+                        continue;
+                    };
+                    if items.len() >= LIMIT
+                        || !visible(key)
                         || !key.to_lowercase().starts_with(&prefix)
                         || !seen.insert(key.clone())
                     {
                         continue;
                     }
-                    let ty = spec.get("type").and_then(Value::as_str).unwrap_or("string");
+                    let ty = field_type(spec).unwrap_or("string");
                     items.push(make(template(ty), Some(key), has_colon, before));
-                    if items.len() >= LIMIT {
+                    if linked && items.len() >= LIMIT {
                         break;
                     }
                 }
-                if items.len() >= LIMIT {
-                    break;
-                }
             }
         }
-        if let Slot::Key { has_colon } = ctx.slot {
+        items.retain(|item| !hidden.contains(item.label.as_str()));
+        if allow_saved
+            && items.len() < LIMIT
+            && let Slot::Key { has_colon } = ctx.slot
+        {
             saved::collect(p, req, &ctx.path, |key| {
                 if items.len() < LIMIT
                     && visible(key)
+                    && !hidden.contains(key)
                     && key.to_lowercase().starts_with(&prefix)
                     && seen.insert(key.to_owned())
                 {
@@ -296,14 +355,19 @@ fn json(p: &Project, req: &Request, ctx: Context, manual: bool, before: &str) ->
         }
     }
     let heading = if let Slot::Key { has_colon } = ctx.slot {
-        if manual && items.is_empty() && prefix.is_empty() && !has_colon {
+        if manual && custom && items.is_empty() && prefix.is_empty() && !has_colon {
             let mut item = make(0, Some(""), false, before);
             item.slot = before.len() + 1..before.len() + 1;
             item.label = "自定义字段".into();
             items.push(item);
         }
-        "同模块字段"
+        if linked {
+            "请求字段"
+        } else {
+            "同模块字段"
+        }
     } else {
+        let preferred = preferred.unwrap_or(if ctx.path.is_empty() { 1 } else { 0 });
         for i in std::iter::once(preferred).chain((0..TEMPLATES.len()).filter(|i| *i != preferred))
         {
             if TEMPLATES[i].2.starts_with(&prefix) {

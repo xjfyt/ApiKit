@@ -17,7 +17,8 @@ pub fn draw(u: &mut Ui, w: &mut Work, bounds: Rect) {
     u.icon(badge.inset(8., 8.), "layers", WHITE);
     let tabs = r(area.right() - 224., area.y + 3., 179., 33.);
     let infer = r(tabs.x - 137., tabs.y, 125., tabs.h);
-    let can_infer = d.request.is_some() && d.preview.is_none();
+    let side = d.request.as_ref().map(|(_, side)| *side);
+    let can_infer = side.is_some() && d.preview.is_none();
     let left = badge.right() + 12.;
     let width = if can_infer || d.preview.is_some() {
         infer.x
@@ -26,10 +27,10 @@ pub fn draw(u: &mut Ui, w: &mut Work, bounds: Rect) {
     } - left
         - 12.;
     u.text(r(left, area.y - 1., width, 21.), "字段设计", 17., INK, true);
-    let target = if d.request.is_some() {
-        "响应结构"
-    } else {
-        "数据模型"
+    let target = match side {
+        Some(Side::Request) => "请求体结构",
+        Some(Side::Response) => "响应结构",
+        None => "数据模型",
     };
     u.text(
         r(left, area.y + 22., width, 18.),
@@ -39,9 +40,17 @@ pub fn draw(u: &mut Ui, w: &mut Work, bounds: Rect) {
         false,
     );
     if can_infer {
-        u.button(infer, "从示例生成", "bolt", false, act(Action::Infer));
+        let (label, hint) = if side == Some(Side::Request) {
+            (
+                "从正文生成",
+                "根据当前 JSON 请求正文生成可选字段，不带入正文值",
+            )
+        } else {
+            ("从示例生成", "根据响应示例生成可选字段，仅提取名称与结构")
+        };
+        u.button(infer, label, "bolt", false, act(Action::Infer));
         if u.hover(infer) {
-            u.io.hint = "根据响应示例生成可选字段，仅提取名称与结构".into();
+            u.io.hint = hint.into();
         }
     } else if d.preview.is_some() {
         u.button(infer, "复制 JSON", "copy", false, act(Action::Copy));
@@ -142,7 +151,7 @@ fn question(u: &mut Ui, prompt: &Prompt) {
             "放弃修改",
         ),
         Prompt::Replace(_) => (
-            "从示例重新生成？",
+            "重新生成字段？",
             "会替换当前结构和约束，新字段默认为可选。",
             "重新生成",
         ),

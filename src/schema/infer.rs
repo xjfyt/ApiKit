@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub(super) fn from_example(raw: &str) -> Result<Value, String> {
     if raw.trim().is_empty() {
-        return Err("请先在设计页填写 JSON 响应示例".into());
+        return Err("请先填写 JSON 示例".into());
     }
     let value = parse_json(raw, true)?;
     check(&value, 0)?;
@@ -16,16 +16,16 @@ pub(super) fn from_example(raw: &str) -> Result<Value, String> {
 
 fn check(value: &Value, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
-        return Err("响应示例嵌套超过 16 层，请简化结构".into());
+        return Err("JSON 示例嵌套超过 16 层，请简化结构".into());
     }
     match value {
         Value::Object(fields) => {
             for (key, child) in fields {
                 if key.trim().is_empty() || key.chars().any(char::is_control) {
-                    return Err("响应示例中的字段名不能为空或包含控制字符".into());
+                    return Err("JSON 示例中的字段名不能为空或包含控制字符".into());
                 }
                 if key.len() > 256 {
-                    return Err("响应示例中的字段名不能超过 256 字节".into());
+                    return Err("JSON 示例中的字段名不能超过 256 字节".into());
                 }
                 check(child, depth + 1)?;
             }
@@ -56,7 +56,7 @@ fn kind(value: &Value) -> &'static str {
 // contribute no item observations and repeated rows cost only one schema node.
 fn infer(samples: &[&Value], depth: usize, remaining: &mut usize) -> Result<Value, String> {
     if *remaining == 0 {
-        return Err("生成的结构超过 512 个节点，请精简响应示例".into());
+        return Err("生成的结构超过 512 个节点，请精简 JSON 示例".into());
     }
     *remaining -= 1;
     let Some((first, rest)) = samples.split_first() else {
@@ -78,7 +78,7 @@ fn infer(samples: &[&Value], depth: usize, remaining: &mut usize) -> Result<Valu
                 for (key, value) in sample.as_object().unwrap() {
                     columns.entry(key).or_default().push(value);
                     if columns.len() > *remaining {
-                        return Err("生成的结构超过 512 个节点，请精简响应示例".into());
+                        return Err("生成的结构超过 512 个节点，请精简 JSON 示例".into());
                     }
                 }
             }
@@ -90,7 +90,7 @@ fn infer(samples: &[&Value], depth: usize, remaining: &mut usize) -> Result<Valu
         }
         "array" => {
             if depth >= MAX_DEPTH {
-                return Err("生成的数组结构将超过 16 层，请简化响应示例".into());
+                return Err("生成的数组结构将超过 16 层，请简化 JSON 示例".into());
             }
             let items = samples
                 .iter()

@@ -78,6 +78,106 @@ fn fields_follow_nested_model_types_but_never_copy_example_values_or_response_fi
 }
 
 #[test]
+fn linked_request_hints_resolve_nested_aliases_and_ignore_unrelated_or_private_fields() {
+    let (_rt, mut app) = fixture();
+    let p = &mut app.work.projects[0];
+    p.models.insert(
+        "A~/B".into(),
+        json!({"properties":{
+            "server":{"readOnly":true},
+            "entry":{"$ref":"#/components/schemas/Entry"},
+            "pin":{"$ref":"#/components/schemas/Pin"},
+            "protected":{"writeOnly":true,"properties":{"inside":{}}},
+            "rows":{"items":{"$ref":"#/components/schemas/A~0~1B"}}
+        }}),
+    );
+    p.model_modules.insert("A~/B".into(), "outside".into());
+    p.models.insert("Pin".into(), json!({"format":"password"}));
+    p.models.insert(
+        "Entry".into(),
+        json!({"type":["null","integer"],"default":123456}),
+    );
+    p.models.insert(
+        "Alias".into(),
+        json!({"$ref":"#/components/schemas/A~0~1B"}),
+    );
+    let mut saved = apikit_core::Request::new();
+    saved.body_kind = "json".into();
+    saved.body = r#"{"fromSaved":1,"server":2}"#.into();
+    p.requests.push(saved);
+    app.work.t().request.request_schema = r##"{"$ref":"#/components/schemas/Alias"}"##.into();
+    app.work.t().request.schema = r#"{"properties":{"fromResponse":{}}}"#.into();
+    for text in [r#"{""#, r#"{"rows":[{""#] {
+        body(&mut app, text);
+        typed(&mut app.io, &app.work);
+        assert_eq!(labels(&app), ["entry", "rows"]);
+        let choices = &menu(&app).choices;
+        assert_eq!(choices.heading, "请求字段");
+        assert_eq!(choices.items[0].insert, "\"entry\": 0");
+        assert_eq!(choices.items[1].insert, "\"rows\": []");
+    }
+    body(&mut app, r#"{"protected":{""#);
+    typed(&mut app.io, &app.work);
+    assert!(app.io.completion.0.is_none());
+    body(&mut app, r#"{"rows":[{"entry":"#);
+    typed(&mut app.io, &app.work);
+    assert_eq!(labels(&app)[0], "0");
+}
+
+#[test]
+fn private_fields_are_not_reintroduced_by_saved_bodies_or_other_module_hints() {
+    let (_rt, mut app) = fixture();
+    let p = &mut app.work.projects[0];
+    p.models.insert(
+        "A".into(),
+        json!({"properties":{"note":{},"meta":{"properties":{"code":{}}}}}),
+    );
+    p.models.insert(
+        "B".into(),
+        json!({"properties":{"note":{"readOnly":true},"meta":{"writeOnly":true}}}),
+    );
+    let mut saved = apikit_core::Request::new();
+    saved.body_kind = "json".into();
+    saved.body = r#"{"note":"private","meta":{"code":1,"label":"sample"}}"#.into();
+    p.requests.push(saved);
+    for text in [r#"{"no"#, r#"{"meta":{""#] {
+        body(&mut app, text);
+        typed(&mut app.io, &app.work);
+        assert!(app.io.completion.0.is_none());
+    }
+}
+
+#[test]
+fn inline_request_contracts_hide_extra_keys_and_broken_links_never_offer_module_hints() {
+    let (_rt, mut app) = fixture();
+    app.work.t().request.request_schema =
+        r#"{"properties":{"local":{"type":"boolean"}},"additionalProperties":false}"#.into();
+    body(&mut app, r#"{""#);
+    typed(&mut app.io, &app.work);
+    assert_eq!(labels(&app), ["local"]);
+    body(&mut app, r#"{"local":true}"#);
+    manual(&mut app);
+    assert!(app.io.completion.0.is_none());
+    app.work.projects[0]
+        .models
+        .insert("Loop".into(), json!({"$ref":"#/components/schemas/Loop"}));
+    body(&mut app, r#"{""#);
+    for invalid in [
+        "{",
+        r##"{"$ref":"#/components/schemas/Missing"}"##,
+        r##"{"$ref":"#/components/schemas/Loop"}"##,
+        r#"{"$ref":"https://example.test/model.json"}"#,
+    ] {
+        app.work.t().request.request_schema = invalid.into();
+        typed(&mut app.io, &app.work);
+        assert!(app.io.completion.0.is_none());
+    }
+    app.work.t().request.request_schema = " ".into();
+    typed(&mut app.io, &app.work);
+    assert!(labels(&app).contains(&"sku"));
+}
+
+#[test]
 fn variable_scope_omits_values_and_inactive_bindings_and_preserves_url_suffix() {
     let (_rt, mut app) = fixture();
     let p = &mut app.work.projects[0];

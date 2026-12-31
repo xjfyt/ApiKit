@@ -140,6 +140,28 @@ fn schema_validation_and_ref_guards_cover_escaped_keys_and_nested_drafts() {
 }
 
 #[test]
+fn request_schema_guards_saved_requests_and_open_tabs_when_deleting_or_renaming() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    w.projects[0].models.insert("A~/B".into(), json!({}));
+    apply(w, Action::EditModel("A~/B".into())).unwrap();
+    change(w, &Field::Name, "New".into());
+    let link = r##"{"properties":{"list":{"items":{"\u0024ref":"#/components/schemas/A~0~1B"}}}}"##;
+    w.projects[0].requests[0].request_schema = link.into();
+    for remove in [false, true] {
+        assert!(edit::commit(w, remove, save).unwrap_err().contains("$ref"));
+    }
+    w.projects[0].requests[0].request_schema.clear();
+    w.t().request.request_schema = link.into();
+    for remove in [false, true] {
+        assert!(edit::commit(w, remove, save).unwrap_err().contains("$ref"));
+    }
+    w.t().request.request_schema = link.replace("~1B", "~1B2");
+    edit::commit(w, false, save).unwrap();
+    assert!(w.p().models.contains_key("New"));
+}
+
+#[test]
 fn minimum_size_reader_filters_quick_and_foreign_entries_and_keeps_modals_interactive() {
     let (_rt, mut app) = fixture();
     let p = &mut app.work.projects[0];

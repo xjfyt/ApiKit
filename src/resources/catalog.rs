@@ -90,7 +90,7 @@ impl Catalog {
                     .iter()
                     .find(|q| q.id == *id)
                     .map(|q| reader::request(q, p)),
-                Page::Model(name) => p.models.get(name).map(reader::schema),
+                Page::Model(name) => p.models.get(name).map(|m| reader::schema(m, p)),
                 Page::Overview => None,
             }
             .unwrap_or_default();

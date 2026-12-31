@@ -7,6 +7,7 @@ mod view;
 
 use crate::{
     editor::Editor,
+    request::Field as RequestField,
     ui::*,
     workbench::{Modal, Work},
 };
@@ -22,6 +23,7 @@ pub enum Field {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    OpenRequest,
     Add(usize),
     Toggle(usize),
     Required(usize),
@@ -56,9 +58,37 @@ enum Prompt {
     Replace(Tree),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Request,
+    Response,
+}
+
+impl Side {
+    fn binding(self, req: &apikit_core::Request) -> (RequestField, &str) {
+        match self {
+            Self::Request => (RequestField::RequestSchema, &req.request_schema),
+            Self::Response => (RequestField::Schema, &req.schema),
+        }
+    }
+
+    fn example(self, req: &apikit_core::Request) -> Result<&str, String> {
+        match self {
+            Self::Request if req.body_kind != "json" || req.body.trim().is_empty() => {
+                Err("请先在调试页将 Body 设为 JSON 并填写请求正文".into())
+            }
+            Self::Request => Ok(&req.body),
+            Self::Response if req.example.trim().is_empty() => {
+                Err("请先在设计页填写 JSON 响应示例".into())
+            }
+            Self::Response => Ok(&req.example),
+        }
+    }
+}
+
 struct Draft {
     project: String,
-    request: Option<String>,
+    request: Option<(String, Side)>,
     title: String,
     source: String,
     tree: Tree,
@@ -70,17 +100,17 @@ struct Draft {
     prompt: Option<Prompt>,
 }
 
-fn open(w: &mut Work) -> Result<(), String> {
+fn open(w: &mut Work, side: Side) -> Result<(), String> {
     let (request, title, raw) = match w.modal {
         None if w.nav == 0 && w.tab().page == 8 => {
             let tab = w.tab();
             (
-                Some(tab.uid.clone()),
+                Some((tab.uid.clone(), side)),
                 tab.name(),
-                tab.request.schema.as_str(),
+                side.binding(&tab.request).1,
             )
         }
-        Some(Modal::Resource) => {
+        Some(Modal::Resource) if side == Side::Response => {
             let (name, source) = w.resources.model_input().ok_or("请先打开数据模型编辑器")?;
             (
                 None,
@@ -138,14 +168,12 @@ pub fn dismiss(w: &mut Work) {
 
 fn commit(w: &mut Work) -> Result<(), String> {
     let d = w.schema.draft.as_ref().ok_or("字段设计已关闭")?;
-    let (target, raw) = if let Some(uid) = &d.request {
+    let (target, raw) = if let Some((uid, side)) = &d.request {
         if *uid != w.tab().uid {
             return Err("当前接口已切换，请重新打开字段设计".into());
         }
-        (
-            F::Req(crate::request::Field::Schema),
-            w.tab().request.schema.as_str(),
-        )
+        let (field, raw) = side.binding(&w.tab().request);
+        (F::Req(field), raw)
     } else {
         let (_, raw) = w.resources.model_input().ok_or("数据模型已关闭")?;
         (F::Resource(crate::resources::Field::Body), raw)
@@ -173,8 +201,10 @@ impl Draft {
 }
 
 pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
-    if action == Action::Open {
-        return open(w);
+    match action {
+        Action::Open => return open(w, Side::Response),
+        Action::OpenRequest => return open(w, Side::Request),
+        _ => {}
     }
     if w.modal != Some(Modal::Schema) {
         return Err("字段设计已关闭".into());
@@ -203,7 +233,7 @@ pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
         }
     }
     match action {
-        Action::Open | Action::Accept | Action::Fold | Action::Copy => {}
+        Action::Open | Action::OpenRequest | Action::Accept | Action::Fold | Action::Copy => {}
         Action::Apply => return commit(w),
         Action::Preview(show) => {
             d.fold = false;
@@ -213,8 +243,13 @@ pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
                 None
             };
         }
-        Action::Infer if d.request.is_some() => {
-            let example = &w.tabs[w.active].request.example;
+        Action::Infer => {
+            let (uid, side) = d.request.as_ref().ok_or("请从接口设计页生成字段")?;
+            let tab = &w.tabs[w.active];
+            if *uid != tab.uid || d.project != w.projects[w.project].id {
+                return Err("当前接口已切换，请重新打开字段设计".into());
+            }
+            let example = side.example(&tab.request)?;
             let tree = Tree::build(infer::from_example(example)?)?;
             if d.changed || !d.source.trim().is_empty() {
                 d.prompt = Some(Prompt::Replace(tree));
@@ -222,7 +257,6 @@ pub fn apply(w: &mut Work, action: Action, anchor: Rect) -> Result<(), String> {
                 d.replace(tree);
             }
         }
-        Action::Infer => return Err("请从接口设计页使用响应示例生成".into()),
         Action::Add(id) => {
             d.reveal = Some(d.tree.add(id)?);
             d.changed = true;

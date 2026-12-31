@@ -1,10 +1,52 @@
 //! Build inert, local documentation from saved definitions only. Never expand
 //! environment variables or include the last exchange or request payload.
-use apikit_core::{Request, http, store};
+use apikit_core::{Project, Request, contract, http, store};
 use serde_json::Value;
 use std::{collections::HashSet, fmt::Write};
 
 const LIMIT: usize = 64 * 1024;
+const MAX_MODELS: usize = 8;
+
+fn note(text: &str) -> String {
+    if text.contains(store::PRIVATE)
+        || text.split_once(' ').is_some_and(|(prefix, _)| {
+            prefix.eq_ignore_ascii_case("Bearer") || prefix.eq_ignore_ascii_case("Basic")
+        })
+    {
+        return "••••••".into();
+    }
+    if !text.contains([':', '=', '<']) {
+        return text.to_owned();
+    }
+    store::redact(&Request {
+        description: text.to_owned(),
+        ..Default::default()
+    })
+    .description
+    .replace(store::PRIVATE, "••••••")
+}
+
+// Annotations and external schema URLs are not typed examples. The JSON
+// block can be copied independently from the table, so clean both together.
+fn clean_notes(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                match child {
+                    Value::String(s) if key == "$ref" && !s.starts_with('#') => {
+                        *s = "已隐藏外部引用".into();
+                    }
+                    Value::String(s) if matches!(key.as_str(), "description" | "title") => {
+                        *s = note(s);
+                    }
+                    _ => clean_notes(child),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clean_notes),
+        _ => {}
+    }
+}
 
 fn cell(s: &str) -> String {
     let mut out = String::new();
@@ -20,8 +62,8 @@ fn cell(s: &str) -> String {
 fn kind(field: &Value) -> String {
     if let Some(reference) = field["$ref"].as_str() {
         return cell(
-            reference
-                .strip_prefix("#/components/schemas/")
+            contract::reference_name(reference)
+                .as_deref()
                 .unwrap_or("引用"),
         );
     }
@@ -88,13 +130,51 @@ fn fields(out: &mut String, model: &Value) {
     out.push('\n');
 }
 
-fn json_block(out: &mut String, raw: &str, is_schema: bool) {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+// Only schema positions can reference a model. A $ref in sample data,
+// annotations or arbitrary JSON must not pull other models into the page.
+fn references(spec: &Value, names: &mut Vec<String>) {
+    if !spec.is_object() || names.len() >= MAX_MODELS {
+        return;
+    }
+    if let Some(name) = spec["$ref"].as_str().and_then(contract::reference_name)
+        && !names.contains(&name)
+    {
+        names.push(name);
+    }
+    if let Some(properties) = spec["properties"].as_object() {
+        for field in properties.values() {
+            references(field, names);
+        }
+    }
+    for key in [
+        "items",
+        "additionalProperties",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+    ] {
+        references(&spec[key], names);
+    }
+    for key in ["allOf", "oneOf", "anyOf", "prefixItems"] {
+        if let Some(items) = spec[key].as_array() {
+            for field in items {
+                references(field, names);
+            }
+        }
+    }
+}
+
+fn json_block(out: &mut String, raw: &str, models: Option<&mut Vec<String>>) {
+    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
         out.push_str("仅展示 JSON 格式的内容。\n\n");
         return;
     };
-    if is_schema {
+    clean_notes(&mut value);
+    if let Some(names) = models {
         fields(out, &value);
+        references(&value, names);
     }
     // Limit pretty-print expansion for deeply nested models. Avoid copying
     // a partial JSON fragment into the code block's copy action.
@@ -113,21 +193,28 @@ fn json_block(out: &mut String, raw: &str, is_schema: bool) {
     }
 }
 
-pub(super) fn schema(model: &Value) -> String {
+fn model_block(model: &Value, project: &Project, names: &mut Vec<String>) -> String {
     let mut out = String::new();
     if let Some(summary) = model["description"].as_str().filter(|s| !s.is_empty()) {
-        let _ = writeln!(out, "{}\n", cell(summary));
+        let _ = writeln!(out, "{}\n", cell(&note(summary)));
     }
     let _ = writeln!(out, "## 数据结构 · {}\n", kind(model));
-    let safe = store::redact(&Request {
-        schema: model.to_string(),
-        ..Default::default()
-    });
-    json_block(&mut out, &safe.schema, true);
+    let safe = store::redact_with_models(
+        &Request {
+            schema: model.to_string(),
+            ..Default::default()
+        },
+        &project.models,
+    );
+    json_block(&mut out, &safe.schema, Some(names));
     out
 }
 
-pub(super) fn request(req: &Request, project: &apikit_core::Project) -> String {
+pub(super) fn schema(model: &Value, project: &Project) -> String {
+    model_block(model, project, &mut Vec::new())
+}
+
+pub(super) fn request(req: &Request, project: &Project) -> String {
     let path = req.url.split(['?', '#']).next().unwrap_or_default();
     let endpoint = if path.is_empty() {
         "尚未设置路径"
@@ -142,7 +229,7 @@ pub(super) fn request(req: &Request, project: &apikit_core::Project) -> String {
         endpoint.replace(['\r', '\n'], " ")
     );
     if !req.description.trim().is_empty() {
-        let _ = writeln!(out, "{}\n", req.description.trim());
+        let _ = writeln!(out, "{}\n", note(req.description.trim()));
     }
     if req.body_kind != "none" && !req.body_kind.is_empty() {
         let _ = writeln!(out, "**请求体** · {}\n", cell(&req.body_kind));
@@ -170,7 +257,7 @@ pub(super) fn request(req: &Request, project: &apikit_core::Project) -> String {
                 out,
                 "| {source} | {} | {} |",
                 cell(&r.key),
-                cell(&r.description)
+                cell(&note(&r.description))
             );
         }
     }
@@ -179,32 +266,48 @@ pub(super) fn request(req: &Request, project: &apikit_core::Project) -> String {
     }
     // Redact structured samples before formatting. Skip arbitrary raw text
     // because malformed examples cannot be safely filtered field by field.
-    let safe = store::redact(&Request {
-        example: req.example.clone(),
-        schema: req.schema.clone(),
-        ..Default::default()
-    });
+    let safe = store::redact_with_models(
+        &Request {
+            request_schema: req.request_schema.clone(),
+            example: req.example.clone(),
+            schema: req.schema.clone(),
+            ..Default::default()
+        },
+        &project.models,
+    );
+    let mut names = Vec::new();
+    let response_heading = if req.validate_response {
+        "响应结构 · 已启用校验"
+    } else {
+        "响应结构"
+    };
     for (heading, raw, is_schema) in [
+        ("请求结构", safe.request_schema, true),
         ("响应示例", safe.example, false),
-        ("响应结构", safe.schema, true),
+        (response_heading, safe.schema, true),
     ] {
         if !raw.trim().is_empty() {
             let _ = writeln!(out, "## {heading}\n");
-            json_block(&mut out, &raw, is_schema);
+            json_block(&mut out, &raw, is_schema.then_some(&mut names));
+        } else if heading == response_heading && req.validate_response {
+            let _ = writeln!(out, "## {heading}\n\n请先设置响应结构。\n");
         }
     }
-    // Resolve only a direct, project-local model. Never follow URLs or walk
-    // arbitrary nested references, including self-referential structures.
-    if let Ok(value) = serde_json::from_str::<Value>(&req.schema)
-        && let Some(reference) = value["$ref"].as_str()
-        && let Some(key) = reference.strip_prefix("#/components/schemas/")
-        && !key.contains('/')
-    {
-        let name = key.replace("~1", "/").replace("~0", "~");
-        if let Some(model) = project.models.get(&name) {
-            let _ = writeln!(out, "## 引用模型 · {}\n", cell(&name));
-            out.push_str(&schema(model));
+    // Follow local links breadth first. Each model is rendered at most once
+    // even if both sides share it, or two models refer to one another.
+    let mut index = 0;
+    while let Some(name) = names.get(index) {
+        if out.len() >= LIMIT {
+            out.push_str("内容较长，部分引用模型已省略。\n");
+            break;
         }
+        if let Some(model) = project.models.get(name) {
+            let _ = writeln!(out, "## 引用模型 · {}\n", cell(name));
+            out.push_str(&model_block(model, project, &mut names));
+        } else {
+            let _ = writeln!(out, "未找到项目模型 · {}\n", cell(name));
+        }
+        index += 1;
     }
     out
 }
@@ -252,12 +355,82 @@ mod tests {
     }
 
     #[test]
+    fn copied_document_omits_external_reference_urls_and_credentials_in_annotations() {
+        let req = Request {
+            description: "概要\nAuthorization: Bearer hidden-key".into(),
+            request_schema: json!({"properties":{
+                "row":{"$ref":"https://example.test/item?key=hidden-query"},
+                "info":{"type":"string","description":"token=hidden-note"}
+            }})
+            .to_string(),
+            validate_response: true,
+            ..Default::default()
+        };
+        let md = request(&req, &Project::default());
+        assert!(!md.contains("hidden-") && !md.contains("example.test"));
+        assert!(md.contains("概要") && md.contains("已隐藏外部引用"));
+        assert!(md.contains("请先设置响应结构"));
+    }
+
+    #[test]
+    fn docs_follow_escaped_nested_models_once_and_hide_private_samples() {
+        let mut project = Project::default();
+        project.models.insert(
+            "Alias".into(),
+            json!({"$ref":"#/components/schemas/A~0~1B"}),
+        );
+        project.models.insert(
+            "A~/B".into(),
+            json!({"properties":{
+                "code":{"type":"integer"},
+                "note":{"type":"string","writeOnly":true,"default":"sensitive-default"},
+                "parent":{"$ref":"#/components/schemas/Alias"}
+            }}),
+        );
+        project
+            .models
+            .insert("Other".into(), json!({"description":"unrelated model"}));
+        let req = Request {
+            request_schema: json!({
+                "properties":{
+                    "rows":{"type":"array","items":{"$ref":"#/components/schemas/Alias"}},
+                    "apiKey":{"type":"string","example":"sensitive-key"}
+                },
+                "example":{"rows":[{"note":"sensitive-inline"}],"$ref":"#/components/schemas/Other"}
+            })
+            .to_string(),
+            schema: r##"{"$ref":"#/components/schemas/A~0~1B"}"##.into(),
+            example: r#"{"code":42,"note":"sensitive-response"}"#.into(),
+            validate_response: true,
+            ..Default::default()
+        };
+        let md = request(&req, &project);
+        assert!(md.contains("## 请求结构"));
+        assert!(md.contains("rows | Alias[]"));
+        assert!(md.contains("## 响应结构 · 已启用校验"));
+        assert!(md.contains("code | integer"));
+        assert!(md.contains("\"code\": 42"));
+        assert!(md.contains("## 引用模型 · A\\~/B"));
+        assert_eq!(md.matches("## 引用模型").count(), 2);
+        assert!(!md.contains("sensitive") && !md.contains("unrelated model"));
+        let standalone = schema(
+            &json!({
+                "$ref":"#/components/schemas/Alias",
+                "example":{"note":"sensitive-model","code":12}
+            }),
+            &project,
+        );
+        assert!(standalone.contains("\"code\": 12"));
+        assert!(!standalone.contains("sensitive-model"));
+    }
+
+    #[test]
     fn schema_previews_preserve_names_and_constraints_but_mask_password_samples() {
         let model = json!({"type":"array","items":{"type":"object","required":["password"],"properties":{
             "password":{"type":"string","default":"sensitive"},
             "x|y":{"$ref":"#/components/schemas/Item","description":"A\nB"}
         }}});
-        let md = schema(&model);
+        let md = schema(&model, &Project::default());
         assert!(md.contains("password | string | 是"));
         assert!(md.contains("x\\|y | Item | 否 | A B"));
         assert!(!md.contains("sensitive"));
