@@ -162,6 +162,21 @@ fn scoped_tools_and_strict_updates() {
 }
 
 #[test]
+fn request_patch_checks_the_linked_model_before_writing() {
+    let mut p: Project = serde_json::from_value(json!({
+        "models":{"Item":{"properties":{"pin":{"writeOnly":true}}}},
+        "requests":[{"id":"a","name":"商品","url":"https://example.test","body_kind":"json",
+            "request_schema":r##"{"$ref":"#/components/schemas/Item"}"##}]
+    }))
+    .unwrap();
+    let args = |body: &str| json!({"request_id":"a","body":body});
+    let public = r#"{"title":"商品","pin":"{{value}}"}"#;
+    tools::modify(&mut p, "save_request", &args(public)).unwrap();
+    assert!(tools::modify(&mut p, "save_request", &args(r#"{"pin":"MARKER"}"#)).is_err());
+    assert_eq!(p.requests[0].body, public);
+}
+
+#[test]
 fn request_patch_respects_module_and_quick_request_ownership() {
     let mut p: Project = serde_json::from_value(json!({
         "modules":[{"id":"sales","name":"销售"}],
@@ -248,6 +263,7 @@ fn report_never_includes_values_or_error_text() {
         suite_parallelism: Some(3),
         steps: vec![StepResult {
             iteration: 2,
+            cycle: 2,
             checks: vec![crate::Check {
                 actual: "hidden".into(),
                 expected: "hidden".into(),
@@ -267,7 +283,48 @@ fn report_never_includes_values_or_error_text() {
     assert_eq!(result["suite_duration_us"], 123_456);
     assert_eq!(result["suite_parallelism"], 3);
     assert_eq!(result["steps"][0]["iteration"], 3);
+    assert_eq!(result["steps"][0]["cycle"], 2);
     assert_eq!(result["steps"][0]["failed_checks"], json!([1]));
+}
+
+#[test]
+fn preflight_counts_disabled_loop_positions_separately_from_requests() {
+    let request = Request::new();
+    let mut scene = Scenario {
+        steps: vec![request.id.clone(); 2],
+        data: vec![Vars::new(); 2],
+        options: vec![
+            StepOptions {
+                loop_steps: 2,
+                loop_count: 25,
+                ..Default::default()
+            },
+            StepOptions {
+                disabled: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let project = Project {
+        requests: vec![request],
+        ..Default::default()
+    };
+    assert!(tools::preflight(&project, &scene).is_ok());
+    scene.options[0].loop_count = 26;
+    assert_eq!(crate::runner::planned_steps(&project, &scene).unwrap(), 52);
+    assert!(
+        tools::preflight(&project, &scene)
+            .unwrap_err()
+            .contains("100")
+    );
+    scene.options[0].loop_count = 25;
+    scene.options[0].repeat = 3;
+    assert!(
+        tools::preflight(&project, &scene)
+            .unwrap_err()
+            .contains("100")
+    );
 }
 
 #[test]
@@ -357,6 +414,9 @@ fn isolated_saved_request_and_scenario() {
         tokio::time::timeout(Duration::from_secs(10), roundtrip())
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), contract_roundtrip())
+            .await
+            .unwrap();
     });
 }
 
@@ -420,6 +480,8 @@ async fn roundtrip() {
     req["revision"] = scene["revision"].clone();
     let single = invoke("run_request", req.clone()).await.unwrap();
     assert_eq!(single["status"], 200);
+    assert_eq!(single.get("response_valid"), Some(&Value::Null));
+    assert_eq!(single["checks"], 0);
     assert!(!single.to_string().contains("hidden"));
     let run = invoke(
         "run_scenario",
@@ -430,6 +492,7 @@ async fn roundtrip() {
     .await
     .unwrap();
     assert_eq!(run["passed"], true);
+    assert_eq!(run["steps"][0]["cycle"], 0);
     assert!(!run.to_string().contains("hidden"));
     let mut project = crate::store::load().unwrap().remove(0);
     project.modules.push(crate::Module {
@@ -460,6 +523,14 @@ async fn roundtrip() {
     );
     project.datasets[0].rows.clear();
     crate::store::save(&mut project).unwrap();
+    let list = invoke("list_scenarios", json!({"project_id":p["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(list["scenarios"][0]["rows"], 0);
+    assert_eq!(
+        list["scenarios"][0].get("planned_positions"),
+        Some(&Value::Null)
+    );
     args["revision"] = json!(project.revision);
     assert!(
         invoke("run_scenario", args.clone())
@@ -512,13 +583,20 @@ async fn roundtrip() {
         .unwrap();
     assert_eq!(list["requests"][1]["module_id"], "stock");
     assert_eq!(list["requests"][1]["quick"], true);
+    assert_eq!(list["requests"][1]["has_request_schema"], false);
+    assert_eq!(list["requests"][1]["has_response_schema"], false);
+    assert_eq!(list["requests"][1]["validate_response"], false);
     let list = invoke("list_scenarios", json!({"project_id":p["id"]}))
         .await
         .unwrap();
     assert_eq!(list["scenarios"][0]["rows"], 2);
+    assert_eq!(list["scenarios"][0]["planned_positions"], 6);
     assert_eq!(list["scenarios"][0]["planned_steps"], 6);
     assert_eq!(list["scenarios"][0]["planned_wait_ms"], 4);
     assert_eq!(list["scenarios"][0]["execution"][0]["repeat"], 2);
+    assert_eq!(list["scenarios"][0]["execution"][0]["loop_steps"], 0);
+    assert_eq!(list["scenarios"][0]["execution"][0]["loop_count"], 0);
+    assert_eq!(list["scenarios"][0]["execution"][0]["is_else"], false);
     assert_eq!(list["scenarios"][0]["execution"][1]["conditional"], true);
     assert_eq!(list["scenarios"][0]["execution"][2]["disabled"], true);
     assert_eq!(list["suites"][0]["scene_ids"][0], scene["saved"]["id"]);
@@ -583,4 +661,118 @@ async fn roundtrip() {
         .collect::<Vec<_>>();
     assert_eq!(ids, [1, 3]);
     server.await.unwrap().unwrap();
+}
+
+async fn contract_roundtrip() {
+    let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", host.local_addr().unwrap());
+    // One single request, two ELSE visits, then a failed validation on both
+    // paths. The failed scenario must skip the second visit.
+    let service = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut conn, _) = host.accept().await.unwrap();
+            let mut data = [0; 2048];
+            assert!(conn.read(&mut data).await.unwrap() > 0);
+            let body = r#"{"hidden-field":"hidden-value"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let request = Request {
+        url: format!("{origin}/contract"),
+        request_schema: json!({"description":"hidden-request"}).to_string(),
+        schema: json!({"$ref":"#/components/schemas/hidden-model"}).to_string(),
+        validate_response: true,
+        rules: vec![crate::Rule {
+            source: "status".into(),
+            op: "eq".into(),
+            expected: "200".into(),
+            ..Default::default()
+        }],
+        ..Request::new()
+    };
+    let scene = Scenario {
+        id: crate::id(),
+        steps: vec![request.id.clone(); 2],
+        options: vec![
+            StepOptions {
+                op: "eq".into(),
+                variable: "hidden-condition".into(),
+                expected: "hidden-literal".into(),
+                loop_steps: 2,
+                loop_count: 2,
+                ..Default::default()
+            },
+            StepOptions {
+                op: "else".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut project = Project {
+        id: crate::id(),
+        requests: vec![request],
+        scenarios: vec![scene],
+        ..Default::default()
+    };
+    let access = Access {
+        origins: vec![origin],
+        ..Default::default()
+    };
+    let invoke = async |name: &str, project: &Project| {
+        let mut args = json!({"project_id":project.id});
+        if name == "run_request" {
+            args["request_id"] = json!(project.requests[0].id);
+        } else if name == "run_scenario" {
+            args["scenario_id"] = json!(project.scenarios[0].id);
+        }
+        if name.starts_with("run_") {
+            args["revision"] = json!(project.revision);
+        }
+        let result = tools::call(&access, name, &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!result.to_string().contains("hidden"));
+        result
+    };
+    for (kind, valid) in [("string", true), ("integer", false)] {
+        project.models.insert(
+            "hidden-model".into(),
+            json!({"type":"object","required":["hidden-field"],"properties":{"hidden-field":{"type":kind}}}),
+        );
+        crate::store::save(&mut project).unwrap();
+        let requests = invoke("list_requests", &project).await;
+        assert_eq!(requests["requests"][0]["has_request_schema"], true);
+        assert_eq!(requests["requests"][0]["has_response_schema"], true);
+        assert_eq!(requests["requests"][0]["validate_response"], true);
+        let list = invoke("list_scenarios", &project).await;
+        let info = &list["scenarios"][0];
+        assert_eq!(info["planned_positions"], 4);
+        assert_eq!(info["planned_steps"], 4);
+        assert_eq!(info["execution"][0]["loop_steps"], 2);
+        assert_eq!(info["execution"][0]["loop_count"], 2);
+        assert_eq!(info["execution"][1]["is_else"], true);
+        assert_eq!(info["execution"][1]["conditional"], true);
+        let single = invoke("run_request", &project).await;
+        let failed = if valid { json!([]) } else { json!([2]) };
+        assert_eq!(single["response_valid"], valid);
+        assert_eq!(single["checks"], 2);
+        assert_eq!(single["failed_checks"], failed);
+        let run = invoke("run_scenario", &project).await;
+        assert_eq!(run["passed"], valid);
+        assert_eq!(run["total"], 4);
+        assert_eq!(run["steps"][0]["state"], "skip");
+        assert_eq!(run["steps"][1]["cycle"], 1);
+        assert_eq!(run["steps"][1]["failed_checks"], failed);
+        assert_eq!(run["steps"][3]["cycle"], 2);
+        assert_eq!(
+            run["steps"][3]["state"],
+            if valid { "pass" } else { "skip" }
+        );
+    }
+    service.await.unwrap();
 }

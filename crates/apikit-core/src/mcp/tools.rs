@@ -92,14 +92,14 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
     );
     register(
         "list_requests",
-        "Inspect saved request IDs, module IDs, quick flags, methods, fixed origins and attachment flags. Values are omitted.",
+        "Inspect saved request IDs, module IDs, quick flags, methods, fixed origins, attachments and schema validation flags. Values and schemas are omitted.",
         p,
         &[],
         "read",
     );
     register(
         "list_scenarios",
-        "List saved scenarios and suites, ordered request IDs, execution flags, rows, maximum requests and waits. Condition names and values are omitted.",
+        "List scenarios and suites, ordered request IDs, branch and loop flags, rows, planned positions, maximum requests and waits. Condition names and values are omitted.",
         p,
         &[],
         "read",
@@ -170,14 +170,14 @@ pub(super) fn schema(a: &Access) -> Vec<Value> {
     if !a.origins.is_empty() {
         register(
             "run_request",
-            "Send a saved request once in the saved environment. No redirects, files or unsaved edits. Only returns status and check metadata.",
+            "Send a saved request once in the saved environment. No redirects, files or unsaved edits. Returns status and check metadata. response_valid is null when no response schema check ran.",
             &["project_id", "revision", "request_id"],
             &[],
             "run",
         );
         register(
             "run_scenario",
-            "Run a saved scenario with its rows, conditions and repeats. Check planned_steps and planned_wait_ms using list_scenarios first. Returns a transient report. Can change remote data.",
+            "Run a saved scenario with rows, branches, loops and repeats. Check planned_positions, planned_steps and planned_wait_ms using list_scenarios first. Returns a transient report. Can change remote data.",
             &["project_id", "revision", "scenario_id"],
             &[],
             "run",
@@ -231,7 +231,9 @@ fn scenario_info(
     scene: &Scenario,
     requests: &std::collections::HashMap<&str, &Request>,
 ) -> Value {
-    let rows = runner::scenario_data(project, scene).map_or(0, |data| data.len().max(1));
+    let rows = runner::scenario_data(project, scene)
+        .ok()
+        .map(|data| data.len().max(1));
     // Report effective settings in step order, never raw control objects. A
     // condition may refer to a private field or contain a literal credential.
     let defaults = crate::StepOptions::default();
@@ -240,13 +242,17 @@ fn scenario_info(
             let step = scene.options.get(index).unwrap_or(&defaults);
             json!({
                 "disabled":step.disabled, "conditional":!step.op.is_empty(),
+                "is_else":step.op=="else", "loop_steps":step.loop_steps, "loop_count":step.loop_count,
                 "repeat":step.repeat.max(1), "delay_ms":step.delay_ms
             })
         })
         .collect::<Vec<_>>();
+    // A missing dataset is not the implicit one-row default.
+    let positions = rows.and_then(|n| runner::planned_positions_for_rows(scene, n).ok());
     json!({
-        "id":scene.id, "name":scene.name, "steps":scene.steps, "rows":rows,
+        "id":scene.id, "name":scene.name, "steps":scene.steps, "rows":rows.unwrap_or(0),
         "execution":execution, "stop_on_fail":scene.stop_on_fail,
+        "planned_positions":positions,
         "planned_steps":runner::planned_steps(project,scene).ok(),
         "planned_wait_ms":runner::planned_wait_ms_with(project,scene,requests).ok()
     })
@@ -257,22 +263,23 @@ pub(super) fn preflight(project: &Project, scene: &Scenario) -> Result<()> {
         .map_err(|_| "Scenario dataset is missing, ambiguous or empty.")?
         .len()
         .max(1);
-    // Keep the logical row/step limit even when most steps are disabled. The
-    // separate call bound counts all repeats, including conditional writes.
+    // Count loop visits even when the steps are disabled. The separate call
+    // bound counts all repeats, including conditional writes.
+    let positions = runner::planned_positions_for_rows(scene, rows)
+        .map_err(|_| "Invalid scenario settings or excessive number of steps.")?;
     let total = runner::planned_steps(project, scene)
         .map_err(|_| "Invalid scenario settings or excessive number of steps.")?;
-    if scene.steps.len().saturating_mul(rows) > MAX_SCENARIO_STEPS
-        || !(1..=MAX_SCENARIO_STEPS).contains(&total)
+    if !(1..=MAX_SCENARIO_STEPS).contains(&positions) || !(1..=MAX_SCENARIO_STEPS).contains(&total)
     {
         return Err(
-            "MCP requires 1 to 100 possible requests and at most 100 steps across all rows.",
+            "MCP requires 1 to 100 possible requests and at most 100 positions across all rows and loops.",
         );
     }
     let wait = runner::planned_wait_ms(project, scene)
         .map_err(|_| "Invalid scenario wait settings or request reference.")?;
     if wait >= RUN_TIMEOUT_MS {
         return Err(
-            "Scenario waits including all rows and repeats must total less than 120 seconds.",
+            "Scenario waits including all rows, loops and repeats must total less than 120 seconds.",
         );
     }
     Ok(())
@@ -301,7 +308,7 @@ pub(super) fn report(r: &Report) -> Value {
         .map(|step| {
             json!({
                 "row":step.row.saturating_add(1),"step":step.step.saturating_add(1),"request_id":step.request_id,
-                "iteration":step.iteration.saturating_add(1),
+                "iteration":step.iteration.saturating_add(1),"cycle":step.cycle,
                 "state":step.state,"status":step.status,"elapsed_ms":step.elapsed_ms,"elapsed_us":step.elapsed_us,
                 "failed_checks":failed(&step.checks)
             })
@@ -369,7 +376,7 @@ pub(super) fn guarded(req: &Request, vars: &Vars, access: &Access) -> Result<Req
 }
 
 async fn send(
-    project: &Project,
+    project: Project,
     access: &Access,
     args: &Value,
     name: &str,
@@ -385,14 +392,22 @@ async fn send(
     };
     if name == "run_request" {
         let r = guarded(find(text(args, "request_id"))?, &vars, access)?;
-        let result = http::execute(&r, &vars, cancel).await;
+        let result = http::execute_with_models(&r, &vars, cancel, &project.models).await;
         if !result.error.is_empty() {
             return Err(
                 "Request failed. Check variables, connection and authentication in ApiKit. The server may have received it.",
             );
         }
+        // HTTP appends the schema check after the regular assertions. Only its
+        // outcome may leave the process, never the model or diagnostic text.
+        let response_valid = if r.validate_response && result.status != 0 {
+            result.checks.last().map(|check| check.passed)
+        } else {
+            None
+        };
         return Ok(
             json!({"status":result.status,"elapsed_ms":result.elapsed_ms,"size":result.size,
+          "response_valid":response_valid,
           "truncated":result.truncated,"checks":result.checks.len(),"failed_checks":failed(&result.checks)}),
         );
     }
@@ -401,7 +416,7 @@ async fn send(
         .iter()
         .find(|s| s.id == text(args, "scenario_id"))
         .ok_or("Unknown scenario ID.")?;
-    preflight(project, scene)?;
+    preflight(&project, scene)?;
     let mut run = Project::default();
     for (index, key) in scene.steps.iter().enumerate() {
         if scene.options.get(index).is_some_and(|step| step.disabled) {
@@ -411,15 +426,15 @@ async fn send(
             run.requests.push(guarded(find(key)?, &vars, access)?);
         }
     }
-    run.active_env = project.active_env.clone();
-    run.environments = project.environments.clone();
+    run.active_env = project.active_env;
+    run.environments = project.environments;
+    run.models = project.models;
     if !scene.dataset_id.is_empty() {
         run.datasets.extend(
             project
                 .datasets
-                .iter()
-                .filter(|d| d.id == scene.dataset_id)
-                .cloned(),
+                .into_iter()
+                .filter(|d| d.id == scene.dataset_id),
         );
     }
     let r = runner::run(&run, scene, &Vars::new(), cancel).await;
@@ -490,7 +505,7 @@ fn save_request(p: &mut Project, name: &str, args: &Value) -> Result<Value> {
             ..Default::default()
         });
     }
-    if has_files(&req) || store::redact(&req) != req {
+    if has_files(&req) || store::redact_with_models(&req, &p.models) != req {
         return Err("Remove credentials and files before saving through MCP.");
     }
     let folders = if req.module_id.is_empty() {
@@ -607,6 +622,9 @@ pub(super) async fn call(
                     let mut info = request_info(r, &vars);
                     info["module_id"] = json!(r.module_id);
                     info["quick"] = json!(r.quick);
+                    info["has_request_schema"] = json!(!r.request_schema.trim().is_empty());
+                    info["has_response_schema"] = json!(!r.schema.trim().is_empty());
+                    info["validate_response"] = json!(r.validate_response);
                     info
                 })
                 .collect::<Vec<_>>();
@@ -641,7 +659,7 @@ pub(super) async fn call(
             check_revision(&project, args)?;
             let result = tokio::time::timeout(
                 std::time::Duration::from_millis(RUN_TIMEOUT_MS),
-                send(&project, access, args, name, cancel),
+                send(project, access, args, name, cancel),
             )
             .await;
             result.map_err(
