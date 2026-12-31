@@ -3,6 +3,7 @@
 
 mod body;
 mod details;
+pub(crate) mod path;
 mod rules;
 mod table;
 
@@ -158,6 +159,7 @@ pub fn draw(
     query: &[Row],
     page: usize,
     offset: &mut f32,
+    params: (&[&str], Option<&apikit_core::Environment>),
 ) {
     if area.h < 4. || area.w < 72. {
         return;
@@ -171,8 +173,13 @@ pub fn draw(
         5 => Some(Table::Pre),
         _ => None,
     };
+    let paths = if page == 0 {
+        path::height(params.0)
+    } else {
+        0.
+    };
     let h = if let Some(kind) = table {
-        table::height(kind.rows(req, query).len())
+        paths + table::height(kind.rows(req, query).len())
     } else {
         match page {
             1 => body::height(req, area.w - PAD * 2., area.h),
@@ -187,7 +194,19 @@ pub fn draw(
     *offset = offset.clamp(0., (h - area.h).max(0.));
     let rect = r(area.x + PAD, area.y - *offset, area.w - PAD * 2., h);
     if let Some(kind) = table {
-        table::draw(ui, rect, kind, req, query);
+        let mut rows = rect;
+        if paths > 0. {
+            path::draw(
+                ui,
+                r(rect.x, rect.y, rect.w, paths),
+                params.0,
+                req,
+                params.1,
+            );
+            rows.y += paths;
+            rows.h -= paths;
+        }
+        table::draw(ui, rows, kind, req, query);
     } else {
         match page {
             1 => body::draw(ui, rect, req),
