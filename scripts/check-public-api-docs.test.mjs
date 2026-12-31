@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { repo } from './check-docs.mjs';
-import { auditApi, cliDispatch } from './check-public-api-docs.mjs';
+import { auditApi, cliDispatch, serverRoutes } from './check-public-api-docs.mjs';
 
 const manifest = 'scripts/public-api-docs-manifest.json';
 const read = name => readFileSync(join(repo, name), 'utf8');
@@ -28,7 +28,7 @@ test('接口变更需要同步对应文档，只有工具测试变更时不拦�
   assert.deepEqual(auditApi(repo, new Set(['crates/apikit-core/src/mcp/tests.rs'])), []);
 });
 
-test('检测工具更名、文档遗漏、协议版本变化、清单重复和无效路径', t => {
+function fixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'apikit-contract-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const files = contract.surfaces.flatMap(s => [...s.sources, ...s.docs]);
@@ -37,6 +37,11 @@ test('检测工具更名、文档遗漏、协议版本变化、清单重复和�
     mkdirSync(dirname(path), { recursive: true });
     copyFileSync(join(repo, name), path);
   }
+  return root;
+}
+
+test('检测工具更名、文档遗漏、协议版本变化、清单重复和无效路径', t => {
+  const root = fixture(t);
   const mcp = surface('mcp');
   const [protocol, tools] = mcp.sources;
   writeFileSync(join(root, protocol), read(protocol).replace(mcp.protocolVersions[0], '2099-01-01'));
@@ -52,4 +57,34 @@ test('检测工具更名、文档遗漏、协议版本变化、清单重复和�
   broken.catalog = '../README.md';
   writeFileSync(join(root, manifest), JSON.stringify(broken));
   assert.throws(() => auditApi(root), /登记路径无效/);
+});
+
+test('识别多行和链式路由，排除页面资源、注释和未支持的处理函数', () => {
+  const code = `
+    app.route("/", get(index))
+      // .route("/api/removed", post(old))
+      .route(
+        "/api/projects/{id}",
+        get(current)
+          .put(projects::save),
+      )
+      .route("/auth/oidc/start", get(start))`;
+  assert.deepEqual(serverRoutes(code), [
+    'GET /api/projects/{id}', 'PUT /api/projects/{id}', 'GET /auth/oidc/start',
+  ]);
+  assert.throws(() => serverRoutes(code.replace('.put(', '.any(')), /无法识别服务端路由/);
+});
+
+test('核对服务端路径、方法、说明和清单之外的新模块', t => {
+  const root = fixture(t);
+  const dir = 'crates/apikit-server/src';
+  const file = dir + '/users.rs';
+  writeFileSync(join(root, file), read(file).replace('get(status)', 'post(status)'));
+  writeFileSync(join(root, dir, 'extra.rs'), 'app.route("/api/new", get(new))');
+  writeFileSync(join(root, contract.catalog), read(contract.catalog).replaceAll('POST /api/login', 'missing'));
+  const errors = auditApi(root);
+  for (const message of ['已移除或更名 GET /api/status', '未登记 POST /api/status',
+    '文档缺少 POST /api/login', '未登记 GET /api/new', '文件未登记 ' + dir + '/extra.rs']) {
+    assert.ok(errors.some(err => err.includes(message)), message);
+  }
 });

@@ -13,6 +13,7 @@
     "commit:check": "node scripts/validate-commit-msg.mjs",
     "git:hooks:install": "node scripts/install-git-hooks.mjs",
     "test:commit-msg": "node --test scripts/validate-commit-msg.test.mjs",
-    "test": "npm run test:docs && npm run test:commit-msg"
+    "test:web": "node --test web/tests/*.test.js",
+    "test": "npm run test:docs && npm run test:commit-msg && npm run test:web"
   }
 }

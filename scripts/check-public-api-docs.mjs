@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { dirname, posix, resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { localPath, repo } from './check-docs.mjs';
 
@@ -13,6 +13,26 @@ export function cliDispatch(main) {
   const dispatch = main.match(/^    match std::env::args\(\)[\s\S]*?^    \}/m);
   if (!dispatch) throw new Error('无法识别命令行入口，请复核参数分派规则');
   return dispatch[0].replaceAll('\r\n', '\n');
+}
+
+// ApiKit registers API and login routes with literal Axum paths and named
+// handlers. Reject unsupported handler syntax rather than dropping a verb.
+export function serverRoutes(code) {
+  const routes = [];
+  const source = code.replace(/^\s*\/\/.*$/gm, '');
+  for (const match of source.matchAll(/\.route\s*\(\s*"(\/(?:api|auth)\/[^"]*)"/g)) {
+    const path = match[1];
+    let rest = source.slice(match.index + match[0].length);
+    let separator = ',';
+    do {
+      const handler = rest.match(/^\s*([,.])\s*(get|post|put|patch|delete|head|options|trace)\s*\(\s*[\w:]+\s*,?\s*\)/);
+      if (!handler || handler[1] !== separator) throw new Error(`无法识别服务端路由 ${path}，请复核方法和处理函数`);
+      routes.push(handler[2].toUpperCase() + ' ' + path);
+      rest = rest.slice(handler[0].length);
+      separator = '.';
+    } while (!/^\s*,?\s*\)/.test(rest));
+  }
+  return routes;
 }
 
 function baseline(root, revision) {
@@ -85,9 +105,22 @@ export function auditApi(root, changed = null) {
       compare('MCP 协议版本', versions, item.protocolVersions);
       if (versions[0] !== item.protocolVersions[0]) errors.push('MCP 默认协议版本变化，请复核兼容性');
     }
+    if (id === 'server') {
+      // Discover new router modules even before they appear in the manifest.
+      const dir = 'crates/apikit-server/src';
+      const routes = [];
+      for (const file of readdirSync(localPath(root, dir), { recursive: true })) {
+        const path = dir + '/' + file.split(sep).join('/');
+        if (!path.endsWith('.rs') || /\/tests(?:\.rs|\/)/.test(path)) continue;
+        const found = serverRoutes(read(path));
+        if (found.length && !sources.includes(path)) errors.push(`服务端路由文件未登记 ${path}`);
+        routes.push(...found);
+      }
+      compare('服务端路由', routes, item.routes, text);
+    }
     if (id === 'skill' && !/^name:\s*apikit\s*$/m.test(code)) errors.push('Skill 入口名称与 apikit 不符');
   }
-  for (const id of ['cli', 'mcp', 'skill']) if (!ids.has(id)) errors.push(`缺少公共入口 ${id}`);
+  for (const id of ['cli', 'mcp', 'skill', 'server']) if (!ids.has(id)) errors.push(`缺少公共入口 ${id}`);
   return errors;
 }
 
@@ -102,7 +135,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.error(errors.join('\n'));
       process.exitCode = 1;
     } else {
-      console.log(`公共入口、命令参数、MCP 工具与协议版本检查通过${args.length ? '，已核对基准提交与文档变更' : ''}。运行兼容性请另行测试。`);
+      console.log(`公共入口、命令参数、MCP 工具与协议版本、服务端路由检查通过${args.length ? '，已核对基准提交与文档变更' : ''}。运行兼容性请另行测试。`);
     }
   } catch (err) {
     console.error(err.message);

@@ -34,6 +34,50 @@
       "owner": "apikit",
       "sources": ["skills/apikit/SKILL.md"],
       "docs": ["docs/04-modules/04-mcp.md", "docs/01-overview/02-public-api-catalog.md"]
+    },
+    {
+      "id": "server",
+      "title": "云端协作服务",
+      "transport": "HTTP",
+      "stability": "preview",
+      "owner": "apikit-server",
+      "sources": [
+        "crates/apikit-server/src/lib.rs",
+        "crates/apikit-server/src/auth.rs",
+        "crates/apikit-server/src/oidc.rs",
+        "crates/apikit-server/src/users.rs",
+        "crates/apikit-server/src/projects.rs",
+        "crates/apikit-server/src/projects/members.rs",
+        "crates/apikit-server/src/projects/tools.rs",
+        "crates/apikit-server/src/execute.rs"
+      ],
+      "docs": ["docs/01-overview/02-public-api-catalog.md", "docs/03-config/02-cloud.md"],
+      "routes": [
+        "GET /api/status",
+        "POST /api/bootstrap",
+        "POST /api/login",
+        "GET /auth/oidc/start",
+        "GET /auth/oidc/callback",
+        "GET /api/me",
+        "POST /api/logout",
+        "POST /api/pair",
+        "POST /api/pair/exchange",
+        "GET /api/users",
+        "POST /api/users",
+        "PUT /api/users/{user_id}",
+        "GET /api/projects",
+        "POST /api/projects",
+        "GET /api/projects/{id}",
+        "PUT /api/projects/{id}",
+        "GET /api/projects/{id}/members",
+        "PUT /api/projects/{id}/members/{user_id}",
+        "DELETE /api/projects/{id}/members/{user_id}",
+        "GET /api/projects/{id}/versions",
+        "GET /api/projects/{id}/versions/{version}",
+        "POST /api/projects/{id}/execute",
+        "POST /api/projects/{id}/codegen",
+        "POST /api/projects/{id}/import-curl"
+      ]
     }
   ]
 }
