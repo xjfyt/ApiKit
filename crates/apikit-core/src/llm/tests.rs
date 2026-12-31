@@ -408,3 +408,33 @@ fn large_json_prefilter_allows_model_payloads_and_truncates_at_character_boundar
     assert_eq!(out.text.len(), 2 * 1024 * 1024 / 3 * 3);
     assert!(!out.complete && out.error.contains("2 MiB"));
 }
+
+#[test]
+fn protocol_parity_with_live_decoding_at_every_step() {
+    for events in [
+        vec![
+            json!({"object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant"}}]}),
+            json!({"choices":[{"delta":{"content":"你好"}}]}),
+            json!({"choices":[],"usage":{"completion_tokens":1}}),
+        ],
+        vec![
+            json!({"type":"message_start","message":{"model":"example","usage":{"output_tokens":0}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ],
+        vec![
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":"你好"}]}}]}),
+            json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":1}}),
+        ],
+    ] {
+        let mut decoder = Decoder::default();
+        let mut replay = Playback::default();
+        for (i, event) in events.iter().enumerate() {
+            decoder.push(format!("data: {event}\n\n").as_bytes(), 10 + i as u64);
+            assert!(replay.push(&decoder.stream().events[i]));
+            assert_eq!(replay.snapshot(), decoder.snapshot());
+        }
+        assert_eq!(replay.snapshot().unwrap().text, "你好");
+    }
+}

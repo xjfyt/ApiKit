@@ -166,6 +166,45 @@ impl Decoder {
     }
 }
 
+/// Reconstruct a transcript from a retained event sequence in arrival order.
+/// Reuses the live protocol state machine without copying or recording SSE
+/// payloads a second time. Start a fresh decoder to seek backwards.
+#[derive(Default)]
+pub struct Playback(Assembly);
+
+impl Playback {
+    /// Returns false if this frame was too large or incomplete for playback.
+    pub fn push(&mut self, event: &Event) -> bool {
+        if event.truncated || event.data.len() > sse::MODEL_LIMIT {
+            return false;
+        }
+        if event.name != "heartbeat" {
+            consume(
+                &mut self.0,
+                &event.name,
+                event.data.as_bytes(),
+                event.elapsed_ms,
+            );
+        }
+        true
+    }
+
+    /// Return the same ordered text, reasoning and tools as live rendering.
+    pub fn snapshot(&self) -> Option<Output> {
+        self.0.snapshot()
+    }
+}
+
+fn consume(model: &mut Assembly, name: &str, bytes: &[u8], elapsed_ms: u64) -> Option<Value> {
+    let value = if bytes.trim_ascii_start().starts_with(b"{") {
+        parse(bytes, false)
+    } else {
+        None
+    };
+    model.event(name, bytes, value.as_ref(), elapsed_ms);
+    value
+}
+
 fn record(model: &mut Assembly, events: &mut Recorder, frame: sse::Frame, elapsed_ms: u64) {
     let mut name = frame.name;
     let bytes = &frame.data;
@@ -217,12 +256,7 @@ fn record(model: &mut Assembly, events: &mut Recorder, frame: sse::Frame, elapse
             return;
         }
     } else {
-        let value = if bytes.trim_ascii_start().starts_with(b"{") {
-            parse(bytes, false)
-        } else {
-            None
-        };
-        model.event(&name, bytes, value.as_ref(), elapsed_ms);
+        let value = consume(model, &name, bytes, elapsed_ms);
         if name.is_empty() {
             if bytes.trim_ascii() == b"[DONE]" {
                 name = "done".into();
