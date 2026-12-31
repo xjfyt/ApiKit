@@ -1,5 +1,6 @@
 // Capture names and data columns are suggestions only. Never preview their values.
 import { esc, icon } from './ui.js'
+import { canBeElse, loopSettings, validateFlow } from './automation-flow.js'
 
 const operators = { eq: '等于', ne: '不等于', contains: '包含', exists: '存在', missing: '不存在' }
 const requiresValue = op => ['eq', 'ne', 'contains'].includes(op)
@@ -32,11 +33,12 @@ export function validateOptions(scene) {
       })
     } else {
       if (groups.length) throw Error(title + '存在未启用的条件组')
-      if (op !== '') validateTerm(option, title)
+      if (op !== '' && op !== 'else') validateTerm(option, title)
     }
     if (!Number.isInteger(repeat) || repeat < 0 || repeat > 100) throw Error(title + '的执行次数应为 1 至 100 的整数')
     if (!Number.isInteger(delay_ms) || delay_ms < 0 || delay_ms > 60000) throw Error(title + '的等待应为 0 至 60000 毫秒的整数')
   })
+  return validateFlow(scene)
 }
 
 export function hasMaskedValue(option) {
@@ -60,23 +62,26 @@ export function editCondition(option, field, value, { group, term }) {
     delete option.groups
   } else if (field === 'op' && value === 'groups' && !nested && group === undefined) {
     const { variable = '', op, expected = '' } = option
-    option.groups = [[op ? { variable, op, expected } : empty()]]
+    option.groups = [[op && op !== 'else' ? { variable, op, expected } : empty()]]
     Object.assign(option, { op: 'groups', variable: '', expected: '' })
+  } else if (field === 'op' && value === 'else' && !nested && group === undefined) {
+    Object.assign(option, { op: 'else', variable: '', expected: '' })
   } else {
     const target = nested ? list?.[n] : group === undefined && option
     if (!target || !['op', 'variable', 'expected'].includes(field)) return false
+    if (target.op === 'else' && field !== 'op') return false
     if (field === 'op' && !Object.hasOwn(operators, value) && (nested || value !== '')) return false
     target[field] = value
   }
   return true
 }
 
-function comparison(term, attrs, nested) {
+function comparison(term, attrs, nested, allowElse = false, paired = false) {
   const { variable, op = '', expected } = term
-  const options = nested ? operators : { '': '始终执行', ...operators, groups: '组合条件' }
+  const options = nested ? operators : { '': '始终执行', ...operators, groups: '组合条件', else: '否则（ELSE）' }
   const select = `<label>${nested ? '关系' : '执行条件'}<select data-field="op" ${attrs}>${Object.entries(options)
-    .map(([key, text]) => `<option value="${key}"${op === key ? ' selected' : ''}>${text}</option>`).join('')}</select></label>`
-  const key = op ? `<label>变量名<input list="au-variables" spellcheck="false" data-field="variable" placeholder="例如 sku" value="${esc(variable)}" ${attrs}></label>` : ''
+    .map(([key, text]) => `<option value="${key}"${op === key ? ' selected' : ''}${(key === 'else' && !allowElse) || (key === '' && paired) ? ' disabled' : ''}>${text}</option>`).join('')}</select></label>`
+  const key = op && op !== 'else' ? `<label>变量名<input list="au-variables" spellcheck="false" data-field="variable" placeholder="例如 sku" value="${esc(variable)}" ${attrs}></label>` : ''
   const expectedField = requiresValue(op) ? `<label>比较值<input spellcheck="false" data-field="expected" placeholder="按原文比较，可留空" value="${esc(expected)}" ${attrs}></label>` : ''
   return (nested ? key + select : select + key) + expectedField
 }
@@ -108,10 +113,14 @@ function groupsPanel(groups, index, locked) {
   </div>`
 }
 
-export function stepSettings(option, i, locked, choices) {
+export function stepSettings(option, i, locked, choices, scene) {
   const { op = '', repeat = 1, delay_ms = 0 } = option
   const attrs = `data-index="${i}"${locked ? ' disabled' : ''}`
   const nested = op === 'groups'
+  const paired = scene.options?.[i + 1]?.op === 'else'
+  const hint = op === 'else' ? '仅当上一步的 IF 条件不满足时执行。停用 IF 时同时跳过 ELSE。'
+    : paired ? 'IF 与下一步 ELSE 共用本次判断结果。要解除配对，请先修改下一步的执行条件。'
+    : op ? '变量名无需双花括号。可将下一步设为「否则（ELSE）」。' : ''
   // A malformed imported rule must stay invalid and allow an explicit reset.
   if (nested && (!Array.isArray(option.groups) || !option.groups.length || option.groups.length > limit ||
     option.groups.some(group => !Array.isArray(group) || !group.length || group.length > limit || group.some(term => !term)))) {
@@ -123,22 +132,24 @@ export function stepSettings(option, i, locked, choices) {
       ${nested ? `<div class="au-combine row">${icon('branch', 15)} 满足任一条件组
         ${!locked && option.groups.length === 1 && option.groups[0].length === 1
           ? `<button data-au="ungroup" data-index="${i}">切回单条件</button>` : ''}</div>`
-        : comparison(option, attrs, false)}
+        : comparison(option, attrs, false, canBeElse(scene, i), paired)}
       <label>执行次数<input type="number" min="1" max="100" step="1" data-field="repeat" value="${esc(repeat === 0 ? 1 : repeat)}" ${attrs}></label>
       <label>每次等待 (ms)<input type="number" min="0" max="60000" step="1" data-field="delay_ms" value="${esc(delay_ms)}" ${attrs}></label>
     </div>
-    ${op ? `<datalist id="au-variables">${choices}</datalist>` : ''}
+    ${op && op !== 'else' ? `<datalist id="au-variables">${choices}</datalist>` : ''}
     ${nested ? groupsPanel(option.groups, i, locked) : ''}
+    ${loopSettings(scene, i, attrs)}
     <div class="row au-explain">
-      <span class="muted">${op ? '每行进入步骤时判断一次，变量名无需双花括号。' : ''}每次执行前先等待，最多 60 秒。</span>
+      <span class="muted">${hint}每次执行前先等待，最多 60 秒。</span>
       ${locked ? '' : `<button data-au="reset" data-index="${i}">恢复默认</button>`}
     </div>
   </div>`
 }
 
-export function stepSummary(option) {
-  if (option.disabled) return '已停用'
-  const condition = option.op === 'groups' ? (option.groups?.length || 0) + ' 组条件' : option.op ? '有条件' : ''
-  return [condition, option.repeat > 1 ? '×' + option.repeat : '',
+export function stepSummary(option, previous) {
+  const condition = option.op === 'groups' ? 'IF ' + (option.groups?.length || 0) + ' 组条件'
+    : option.op === 'else' ? 'ELSE' : option.op ? 'IF' : ''
+  const status = option.disabled ? '已停用' : option.op === 'else' && previous?.disabled ? '随 IF 停用' : ''
+  return [status, condition, option.repeat > 1 ? '×' + option.repeat : '',
     option.delay_ms > 0 ? option.delay_ms + ' ms' : ''].filter(Boolean).join(' · ') || '执行规则'
 }

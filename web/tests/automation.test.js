@@ -946,3 +946,186 @@ test('套件未选择或并发数越界时串行执行，运行中编辑待派�
     assert.equal(jobs.length, width === '4' ? 4 : 1)
   }
 })
+
+test('IF / ELSE 可在同一区段配对，邻接、跨界、重叠和半填循环在保存与执行前被拒绝', () => {
+  const { project } = workspace()
+  const scene = project.scenarios[0]
+  const cond = { op: 'groups', groups: [[{ variable: 'sku', op: 'exists' }]] }
+  const paired = { ...cond, loop_steps: 2, loop_count: 3 }
+  const otherwise = { op: 'else' }
+  const single = { loop_steps: 1, loop_count: 2 }
+  for (const options of [
+    [otherwise], [{}, otherwise], [cond, { ...otherwise, expected: 'x' }], [cond, { ...otherwise, variable: 'x' }],
+    [cond, { ...otherwise, ...single }], [{ ...cond, ...single }, otherwise], [paired, single],
+    [{ ...paired, loop_steps: 3 }], [{ loop_steps: 1 }], [{ loop_count: 2 }], [{ loop_steps: 1.5, loop_count: 2 }],
+    [{ ...paired, loop_count: 101 }], [{ ...paired, loop_count: 1 }], [{ ...single, loop_count: '' }],
+    [cond, { ...otherwise, groups: cond.groups }], [{ op: 'groups', groups: [[otherwise]] }]
+  ]) {
+    scene.options = options
+    assert.throws(() => validateRun(project, scene), JSON.stringify(options))
+  }
+  for (const [options, calls] of [
+    [[paired, otherwise], 6], [[cond, otherwise], 2], [[{ loop_count: 0, loop_steps: 0 }], 2],
+    [[single, single], 4], [[{ ...paired, disabled: true }, otherwise], 3]
+  ]) {
+    scene.options = options
+    assert.equal(validateRun(project, scene), calls)
+  }
+})
+
+test('循环预算包含行数、每轮单步重复和等待，位置预算包含停用步骤和套件中的所有场景', async () => {
+  const { ctx, calls, click, notices } = suiteWorkspace()
+  const scene = ctx.project.scenarios[0]
+  scene.data = [{ sku: 'A' }, { sku: 'B' }]
+  scene.options = [{ loop_steps: 2, loop_count: 25, disabled: true }, { repeat: 2, delay_ms: 899 }]
+  assert.equal(validateRun(ctx.project, scene), 100)
+  ctx.project.requests[0].wait_ms = 1
+  assert.throws(() => validateRun(ctx.project, scene), /90 秒/)
+  scene.options[1].repeat++
+  assert.throws(() => validateRun(ctx.project, scene), /150 步/)
+  scene.options[1].repeat = 1
+  scene.options[0].loop_count++
+  assert.throws(() => validateRun(ctx.project, scene), /展开后的步骤数/)
+  scene.options[0].loop_count--
+  await click('open', { kind: 'suite', id: 'all' })
+  await click('run')
+  assert.deepEqual(calls, [])
+  assert.match(notices.at(-1).text, /套件展开后的步骤数/)
+})
+
+test('步骤编排形成 IF / ELSE、扩展循环、从图定位并保存运行，移除循环保留原分支', async () => {
+  const { ctx, calls, root, click, change, input, notices } = suiteWorkspace()
+  const original = ctx.project.scenarios[0]
+  original.steps.push('get')
+  original.options = [{}, { op: 'eq', variable: 'old', expected: 'x' }]
+  await click('open', { kind: 'scene', id: 'scene' })
+  const [tab] = ctx.automation.tabs
+  await click('settings', { index: '0' })
+  change('op', 'eq', false, '0')
+  input('variable', 'sku', '0')
+  change('op', 'groups', false, '0')
+  await click('settings', { index: '1' })
+  change('op', 'else', false, '1')
+  assert.deepEqual(tab.draft.options[1], { op: 'else', variable: '', expected: '' })
+  assert.doesNotMatch(root.innerHTML, /data-field="variable"/)
+  await click('settings', { index: '0' })
+  change('loop', '', true, '0')
+  assert.equal(tab.draft.options[0].loop_steps, 2)
+  change('loop_steps', '1', false, '0')
+  assert.equal(tab.draft.options[0].loop_steps, 2)
+  change('loop_steps', '3', false, '0')
+  input('loop_count', '', '0')
+  await click('save')
+  assert.equal(ctx.meta.version, 7)
+  assert.match(notices.at(-1).text, /循环轮数/)
+  input('loop_count', '4', '0')
+  await click('graph')
+  assert.match(root.innerHTML, /循环 4 轮/)
+  assert.match(root.innerHTML, /ELSE · 否则/)
+  assert.match(root.innerHTML, /最多发送 12 次请求/)
+  await click('graph-step', { index: '2' })
+  assert.match(root.innerHTML, /id="step-settings-2"/)
+  assert.match(root.innerHTML, /最多发送 12 次请求/)
+  assert.match(root.innerHTML, /第 1 至 3 步 · 4 轮/)
+  assert.equal(root.innerHTML.match(/class="au-cycle" data-au="graph-step" data-index="0"/g).length, 3)
+  assert.deepEqual(original.options[0], {})
+  await click('run')
+  assert.deepEqual(calls, [{ scenario_id: 'scene', version: 8 }])
+  const [start, otherwise] = ctx.project.scenarios[0].options
+  assert.deepEqual([start.op, start.loop_steps, start.loop_count, otherwise.op], ['groups', 3, 4, 'else'])
+  await click('open', { kind: 'scene', id: 'scene' })
+  change('loop', '', false, '0')
+  assert.equal(tab.draft.options[0].loop_count, undefined)
+  assert.equal(tab.draft.options[1].op, 'else')
+})
+
+test('循环首步可快速切换，停用 IF 会标明 ELSE 随之停用，跨循环的 ELSE 不可选', async () => {
+  const { ctx, root, click, change, input } = suiteWorkspace()
+  await click('open', { kind: 'scene', id: 'scene' })
+  await click('settings', { index: '0' })
+  change('loop', '', true, '0')
+  change('op', 'exists', false, '0')
+  input('variable', 'sku', '0')
+  await click('settings', { index: '1' })
+  assert.match(root.innerHTML, /option value="else" disabled/)
+  await click('graph-step', { index: '0' })
+  change('loop_steps', '2', false, '0')
+  await click('settings', { index: '1' })
+  assert.match(root.innerHTML, /option value="else">/)
+  change('op', 'else', false, '1')
+  change('enabled', '', false, '0')
+  assert.match(root.innerHTML, /随 IF 停用 · ELSE/)
+  change('enabled', '', true, '0')
+  assert.doesNotMatch(root.innerHTML, /随 IF 停用/)
+  change('op', 'groups', false, '1')
+  assert.deepEqual(ctx.automation.tabs[0].draft.options[1].groups, [[{ op: 'eq', variable: '', expected: '' }]])
+})
+
+test('同一接口被多次引用时，拖动、键盘、重置、移除不会拆分循环或让 ELSE 关联另一 IF', async () => {
+  const { ctx, root, click, change, notices } = suiteWorkspace()
+  const scene = ctx.project.scenarios[0]
+  const cond = { op: 'exists', variable: 'sku' }
+  scene.steps.push('get', 'get')
+  scene.options = [cond, { ...cond, variable: 'key', loop_steps: 3, loop_count: 2 }, { op: 'else' }, {}]
+  await click('open', { kind: 'scene', id: 'scene' })
+  const [tab] = ctx.automation.tabs
+  await click('reset', { index: '1' })
+  change('op', '', false, '1')
+  await click('remove', { index: '1' })
+  await click('up', { index: '2' })
+  const row = step => ({ dataset: { step }, removeAttribute() {} })
+  const start = { target: { closest: () => ({ closest: () => row('3') }) },
+    dataTransfer: { setData() {} }, preventDefault() {} }
+  root.ondragstart(start)
+  root.ondrop({ target: { closest: () => row('0') }, preventDefault() {} })
+  root.onkeydown({ ...start, altKey: true, key: 'ArrowUp' })
+  await click('remove', { index: '3' })
+  assert.equal(notices.length, 7)
+  assert.equal(tab.dirty, false)
+  assert.deepEqual(tab.draft, scene)
+  change('loop', '', false, '1')
+  await click('remove', { index: '1' })
+  assert.equal(tab.draft.steps.length, 4)
+  change('op', '', false, '2')
+  await click('remove', { index: '1' })
+  assert.equal(tab.draft.steps.length, 3)
+})
+
+test('流程图允许只读、执行者和运行中的用户定位，所有规则编辑路径均锁定', async () => {
+  for (const role of ['viewer', 'runner', 'editor']) {
+    const { ctx, root, click, input, change } = suiteWorkspace()
+    ctx.readonly = role !== 'editor'
+    ctx.meta.role = role
+    const scene = ctx.project.scenarios[0]
+    scene.options = [{ op: 'exists', variable: 'sku', loop_steps: 2, loop_count: 2 }, { op: 'else' }]
+    await click('open', { kind: 'scene', id: 'scene' })
+    const [tab] = ctx.automation.tabs
+    if (!ctx.readonly) tab.busy = 'run'
+    await click('graph')
+    await click('graph-step', { index: '0' })
+    assert.match(root.innerHTML, /data-field="loop_steps" data-index="0" disabled/)
+    assert.match(root.innerHTML, /data-field="loop_count" value="2" data-index="0" disabled/)
+    change('loop', '', false, '0')
+    change('loop_steps', '1', false, '0')
+    input('loop_count', '3', '0')
+    change('op', '', false, '1')
+    await click('reset', { index: '0' })
+    await click('remove', { index: '0' })
+    assert.equal(tab.dirty, false)
+    assert.deepEqual(tab.draft, scene)
+  }
+})
+
+test('报告按循环轮次区分单步重复和一次跳过，旧版未循环步骤不出现轮数', async () => {
+  const ctx = workspace()
+  const step = { row: 0, step: 0, name: '商品查询', elapsed_ms: 2, state: 'pass', status: 200 }
+  ctx.automation.reports = [{ id: 'r', created: 10, passed: true, name: '条件测试', steps: [
+    { ...step, cycle: 1 }, { ...step, cycle: 1, iteration: 1 },
+    { ...step, cycle: 2, state: 'skip' }, { ...step, step: 1 }
+  ] }]
+  const { root, click } = controls(ctx)
+  await click('open', { kind: 'report', id: 'r' })
+  assert.match(root.innerHTML, /步骤 1 · 第 1 轮 · 第 2 次/)
+  assert.match(root.innerHTML, /步骤 1 · 第 2 轮<\/small>/)
+  assert.match(root.innerHTML, /步骤 2<\/small>/)
+})
