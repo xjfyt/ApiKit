@@ -2,6 +2,7 @@
 
 > **对应代码**
 > - `.github/workflows/ci.yml` — 平台和仓库检查
+> - `src/cloud/integration.rs`、`crates/apikit-server/tests/`、`web/tests/` — 桌面配对、协作接口和网页交互
 > - `src/tests.rs` — 本机回环请求与整窗渲染
 > - `src/response/budget/tests.rs` — 后台布局与数据保留测试
 > - `scripts/check-docs.mjs` — 文档结构和链接
@@ -39,7 +40,13 @@ git diff --cached --check
 3. 需要离屏截图时预先创建空目录，将 `APIKIT_SNAPSHOTS` 指向该目录再运行工作区测试。使用合成项目，复核后仅选择正式文档插图更新[资源索引](../assets/README.md)。
 4. 桌面端的输入法、系统剪贴板、Dock、文件对话框和多屏缩放需要在各平台单独验收。离屏图片不含系统窗口按钮。
 
-## 四、重复收取测试
+## 四、协作与隔离验证
+
+`npm test` 包含 `npm run test:web`。网页测试使用 Node.js 内置测试器，覆盖各工作区的状态、渲染与事件逻辑。工作区 Rust 测试包括随机回环端口上的桌面配对、发布、网页修改、旧版写入冲突和本机更新，使用合成数据与隔离库。
+
+按[网页端配置](../03-config/02-cloud.md)启动独立服务，以两位合成用户验证只读、编辑、移除权限和重新登录。确认未配置执行来源时仍能编辑资源，且无法发起线上请求。修改网页资源后需重新构建服务。OIDC 合成签名测试不覆盖实际身份提供商、TLS 终止或公开部署。
+
+## 五、重复收取测试
 
 ```sh
 APIKIT_STRESS_ROUNDS=800000 cargo test --locked -p apikit --bin apikit \

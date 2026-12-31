@@ -5,10 +5,12 @@
 
 ## 一、来源与复核
 
-下表截图状态均为 `CURRENT`，由 [工作台离屏测试](../../src/tests.rs) 使用合成项目和本机回环服务生成。数据、耗时和模型用量仅供演示。截图使用 CPUI 绘制，不包括系统窗口外框。更新方式见[开发验证](../05-maintenance/01-validation.md)。
+下表截图状态均为 `CURRENT`，由[工作台](../../src/tests.rs)、[项目](../../src/projects.rs)、[目录](../../src/library/tests/catalog.rs)、[资源](../../src/resources/tests.rs)、[自动化](../../src/automation/tests.rs)和[同步](../../src/cloud/tests.rs)的离屏测试使用合成项目和本机回环服务生成。数据、耗时和模型用量仅供演示。截图使用 CPUI 绘制，不包括系统窗口外框。更新方式见[开发验证](../05-maintenance/01-validation.md)。
 
 | 场景 | 正式插图 |
 | --- | --- |
+| 项目 | [主窗口](./screenshots/project-home.png) · [新建资源](./screenshots/catalog-create.png) · [接入指南](./screenshots/shop-guide.png) · [云端连接](./screenshots/cloud-connect.png) |
+| 自动化 | [场景与数据](./screenshots/automation-home.png) · [深色数据表](./screenshots/automation-table-dark.png) |
 | 工作台 | [浅色](./screenshots/workbench.png) · [深色](./screenshots/dark.png) · [搜索](./screenshots/global-search.png) · [多选](./screenshots/tree.png) |
 | 设置 | [导航](./screenshots/settings.png) · [外观](./screenshots/appearance.png) · [代理](./screenshots/network.png) |
 | 请求 | [cURL](./screenshots/curl.png) · [草稿](./screenshots/code.png) · [已发送](./screenshots/code-light.png) · [深色代码](./screenshots/code-dark.png) |

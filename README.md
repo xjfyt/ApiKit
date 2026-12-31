@@ -7,7 +7,7 @@
 
 [![Desktop CI](https://github.com/xjfyt/ApiKit/actions/workflows/ci.yml/badge.svg)](https://github.com/xjfyt/ApiKit/actions/workflows/ci.yml) · [文档中心](./docs/README.md) · [操作指南](./docs/02-getting-started/01-workbench.md) · [公开接口](./docs/01-overview/02-public-api-catalog.md)
 
-ApiKit 是用 Rust 和 CPUI 编写的本地 API 工作台，支持 macOS 与 Windows。可在同一窗口编辑请求、调试响应、维护接口文档和运行测试。项目保存在本机 SQLite 中，无须登录。当前为 **0.1.0 开发预览**，不提供云同步或内置 AI。
+ApiKit 是用 Rust 和 CPUI 编写的本地 API 工作台，支持 macOS 与 Windows。可在同一窗口编辑请求、调试响应、维护接口文档和运行测试。项目保存在本机 SQLite 中，无须登录。当前为 **0.1.0 开发预览**。需要团队协作时，可选用同仓的[自托管服务和网页端](./docs/03-config/02-cloud.md)。桌面端只在手动操作时同步。应用没有内置 AI。
 
 ![调试本机示例商店的商品详情](./docs/assets/screenshots/workbench.png)
 
@@ -31,10 +31,12 @@ cargo run --locked --release
 
 | 工作区 | 已支持 |
 | --- | --- |
-| 接口管理 | 项目、多级目录、批量移动与复制、全局搜索、标签排序、草稿与固定、可拖动分栏、接口设计与文档预览 |
+| 项目 | 主窗口、独立项目设置、全局外观与网络设置、全局搜索、标签排序、草稿与固定、可拖动分栏 |
+| 接口管理 | 模块、多级目录、快捷请求转接口、批量移动与复制、Markdown 文档、JSON Schema 模型与引用、项目文档 |
 | HTTP(S) | Query 与 URL 双向编辑、重复参数、Headers、Cookies、鉴权、JSON、文本、表单、文件、超时、取消及同源跳转 |
 | 响应 | JSON 折叠、文本选区与字段菜单、原文、响应头、Cookie、实际请求、查找、复制、保存和从字段生成断言或提取规则 |
-| 自动化 | 前置赋值、等待、响应断言、变量提取、串行步骤、CSV / JSON 数据驱动、停止、失败筛选和报告摘要导出 |
+| 自动化 | 单接口用例、场景目录、前置赋值、等待、断言与提取、串行步骤、CSV / JSON 与共享静态数据集、表格编辑、停止及报告导出 |
+| 云端协作 | 网页工作台、OIDC 登录、用户管理、项目角色、版本记录和恢复、桌面配对与双向手动同步 |
 | 迁移 | [cURL 导入预览](./docs/assets/screenshots/curl.png)、脱敏 cURL 导出、OpenAPI 3.0 / 3.1 JSON、Postman Collection 2.1 JSON、ApiKit 项目 JSON 导入导出 |
 
 ### 1、请求代码
@@ -55,14 +57,21 @@ cargo run --locked --release
 
 当前聚焦 HTTP(S)，默认直连。暂不支持 WebSocket、gRPC、任意脚本、OpenAPI YAML 和 PowerShell / CMD 版 cURL。JSON 字段路径支持对象键和数组下标。响应最多保留 64 MiB，文本解码预览上限为 8 MiB。每次自动化执行最多 10,000 步。重跑使用当前已保存的接口定义和当前环境。
 
-两端共用布局、颜色、图标和控件。macOS 使用原生窗口材质，Windows 使用 CPUI 绘制玻璃层与系统窗口阴影。窗口按钮、系统字体及原生背景效果随平台变化。
+macOS 与 Windows 桌面端共用布局、颜色、图标和控件。macOS 使用原生窗口材质，Windows 使用 CPUI 绘制玻璃层与系统窗口阴影。窗口按钮、系统字体及原生背景效果随平台变化。
 
-## 四、开发与测试
+## 四、可选的团队服务
+
+在本机运行 `cargo run --locked -p apikit-server`，访问 [本机网页](http://127.0.0.1:8787/) 创建首个管理员。服务使用独立数据库，网页随服务端编译。桌面端从「项目设置 → 云端同步」进入，使用网页生成的配对码建立会话。首次上传前核对共享内容，特别是正文、文档和测试数据。
+
+网页调试仅针对管理员允许的公网接口。默认没有配置目标，内网、本机、文件、代理和客户端证书留在桌面端。部署、单点登录与版本冲突处理见[云端协作与自托管](./docs/03-config/02-cloud.md)。
+
+## 五、开发与测试
 
 按[开发验证](./docs/05-maintenance/01-validation.md)执行 Rust 测试和界面核对。提交前请阅读[文档与提交规范](./docs/00-doc-rules.md)。Node.js 20 及以上用于仓库校验，运行桌面程序无需 Node.js。
 
 ```sh
 npm run git:hooks:install
+npm test
 npm run docs:check:strict
 cargo fmt --all -- --check
 cargo test --workspace --locked
