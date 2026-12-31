@@ -1,6 +1,6 @@
 //! One revision-checked save per drop, even for a large selection. Request IDs
 //! are stable on moves; copies never replace steps in automation scenarios.
-use super::tree::prefixes;
+use super::{folders, folders_mut, tree::prefixes};
 use crate::workbench::Work;
 use apikit_core::{Project, Request, id};
 use std::collections::{HashMap, HashSet};
@@ -14,11 +14,23 @@ fn under(path: &str, folder: &str) -> bool {
         })
 }
 
-fn paths(p: &Project) -> impl Iterator<Item = &str> {
-    p.folders
+fn paths(w: &Work) -> impl Iterator<Item = &str> {
+    let module = &w.library.module_id;
+    folders(w.p(), module).iter().map(String::as_str).chain(
+        w.p()
+            .requests
+            .iter()
+            .filter(|r| !r.quick && r.module_id == *module)
+            .map(|r| r.folder.as_str()),
+    )
+}
+
+fn draft_paths(w: &Work) -> impl Iterator<Item = &str> {
+    w.tabs
         .iter()
-        .map(String::as_str)
-        .chain(p.requests.iter().map(|r| r.folder.as_str()))
+        .map(|t| &t.request)
+        .filter(|r| !r.quick && r.module_id == w.library.module_id)
+        .map(|r| r.folder.as_str())
 }
 
 fn copy_name(name: &str, index: usize) -> String {
@@ -30,8 +42,7 @@ fn copy_name(name: &str, index: usize) -> String {
 
 // Include implied ancestors, even when only "a/b/c" is present in storage.
 fn destination(w: &Work, folder: Option<&str>, target: &str, copy: bool) -> Result<String, String> {
-    let p = w.p();
-    if !target.is_empty() && !paths(p).any(|path| under(path, target)) {
+    if !target.is_empty() && !paths(w).any(|path| under(path, target)) {
         return Err("目标目录已变化，请重新选择".into());
     }
     if !target.is_empty() && target.split('/').any(str::is_empty) {
@@ -41,7 +52,7 @@ fn destination(w: &Work, folder: Option<&str>, target: &str, copy: bool) -> Resu
         return Ok(target.to_owned());
     };
     let leaf = source.rsplit('/').next().unwrap_or_default();
-    if source.is_empty() || !paths(p).any(|path| under(path, source)) {
+    if source.is_empty() || !paths(w).any(|path| under(path, source)) {
         return Err("无法找到要操作的目录".into());
     }
     if source.split('/').any(str::is_empty) {
@@ -65,8 +76,8 @@ fn destination(w: &Work, folder: Option<&str>, target: &str, copy: bool) -> Resu
     if !copy && source == path {
         return Err("已在目标目录中".into());
     }
-    let names: HashSet<_> = paths(p)
-        .chain(w.tabs.iter().map(|tab| tab.request.folder.as_str()))
+    let names: HashSet<_> = paths(w)
+        .chain(draft_paths(w))
         .filter_map(|path| path.strip_prefix(&base)?.split('/').next())
         .collect();
     if !names.contains(leaf) {
@@ -85,22 +96,24 @@ fn destination(w: &Work, folder: Option<&str>, target: &str, copy: bool) -> Resu
     }
 }
 
-fn duplicate(p: &Project, changes: &[(usize, String)]) -> Vec<Request> {
+fn duplicate(p: &Project, module: &str, changes: &[(usize, String, bool)]) -> Vec<Request> {
     // Preserve display order. Count separately by destination and original
     // name to avoid repeatedly scanning thousands of similarly named items.
     let used: HashSet<_> = p
         .requests
         .iter()
+        .filter(|r| !r.quick && r.module_id == module)
         .map(|r| (r.folder.as_str(), r.name.as_str()))
         .collect();
     let mut added = HashSet::new();
     let mut numbers = HashMap::new();
     changes
         .iter()
-        .map(|(index, to)| {
+        .map(|(index, to, _)| {
             let original = &p.requests[*index];
             let mut item = original.clone();
             item.id = id();
+            item.quick = false;
             item.folder.clone_from(to);
             let n = numbers
                 .entry((to.as_str(), original.name.as_str()))
@@ -127,22 +140,57 @@ pub(super) fn transfer(
     target: &str,
     copy: bool,
 ) -> Result<(usize, String), String> {
-    commit(w, ids, folder, target, copy, Work::save_project)
+    commit_to(
+        w,
+        ids,
+        folder,
+        Target::Folder { target, copy },
+        Work::save_project,
+    )
 }
 
-fn commit(
+pub(super) fn change_module(w: &mut Work, id: &str, module: &str) -> Result<(), String> {
+    commit_to(
+        w,
+        &[id.to_owned()],
+        None,
+        Target::Module(module),
+        Work::save_project,
+    )?;
+    Ok(())
+}
+
+enum Target<'a> {
+    Folder { target: &'a str, copy: bool },
+    Module(&'a str),
+}
+
+fn commit_to(
     w: &mut Work,
     ids: &[String],
     folder: Option<&str>,
-    target: &str,
-    copy: bool,
+    target: Target<'_>,
     save: impl FnOnce(&mut Work) -> Result<(), String>,
 ) -> Result<(usize, String), String> {
     if w.running.is_some() {
         return Err("请等待自动化测试结束".into());
     }
     let p = w.p();
-    let dest = destination(w, folder, target, copy)?;
+    let module = w.library.module_id.clone();
+    // Filing a quick request into a folder promotes it. Switching modules
+    // preserves the request kind and puts it at the destination root.
+    let (dest, copy, next) = match target {
+        Target::Folder { target, copy } => (destination(w, folder, target, copy)?, copy, None),
+        Target::Module(id) => {
+            if id == module {
+                return Err("已在目标模块中".into());
+            }
+            if !id.is_empty() && !p.modules.iter().any(|m| m.id == id) {
+                return Err("目标模块已变化，请重新选择".into());
+            }
+            (String::new(), false, Some(id))
+        }
+    };
     let selection: HashSet<_> = ids.iter().map(String::as_str).collect();
     let remap = |path: &str| {
         folder
@@ -155,12 +203,9 @@ fn commit(
             .count()
             .saturating_sub(prefixes(source).count());
         if extra > 0
-            && paths(p)
-                .chain(w.tabs.iter().map(|t| t.request.folder.as_str()))
-                .any(|old| {
-                    remap(old)
-                        .is_some_and(|new| prefixes(&new).count() < prefixes(old).count() + extra)
-                })
+            && paths(w).chain(draft_paths(w)).any(|old| {
+                remap(old).is_some_and(|new| prefixes(&new).count() < prefixes(old).count() + extra)
+            })
         {
             return Err("子目录层级过深，请选择更上层的目录".into());
         }
@@ -168,6 +213,9 @@ fn commit(
     let mut changes = Vec::new();
     let mut affected = HashMap::new();
     for (i, r) in p.requests.iter().enumerate() {
+        if r.module_id != module || (folder.is_some() && r.quick) {
+            continue;
+        }
         let to = if folder.is_some() {
             let Some(path) = remap(&r.folder) else {
                 continue;
@@ -178,12 +226,12 @@ fn commit(
         } else {
             continue;
         };
-        let changed = copy || r.folder != to;
+        let changed = copy || next.is_some() || r.quick || r.folder != to;
         if r.id.is_empty() || affected.insert(r.id.as_str(), changed).is_some() {
             return Err("接口标识缺失或重复，请检查项目".into());
         }
         if changed {
-            changes.push((i, to));
+            changes.push((i, to, r.quick));
         }
     }
     if folder.is_none() {
@@ -194,10 +242,13 @@ fn commit(
             return Err("已在目标目录中".into());
         }
     }
-    // Only paths change on existing tabs. Do not publish draft edits as
+    // Only location metadata changes on existing tabs. Do not publish draft edits as
     // saved content, even when a modified request is being copied.
     let mut tabs = Vec::new();
     for (index, t) in w.tabs.iter().enumerate() {
+        if t.request.module_id != module || (folder.is_some() && t.request.quick) {
+            continue;
+        }
         let to = if folder.is_some() {
             remap(&t.request.folder)
         } else {
@@ -212,11 +263,12 @@ fn commit(
             tabs.push((index, path));
         }
     }
-    let mut folders = p.folders.clone();
+    let current = folders(p, &module);
+    let mut folders = current.to_vec();
     if !copy {
         // Imported collections can omit all parent records. Materialize the
         // source directory so moving its last child does not also delete it.
-        let mut known: HashSet<_> = p.folders.iter().map(String::as_str).collect();
+        let mut known: HashSet<_> = current.iter().map(String::as_str).collect();
         if let Some(source) = folder {
             if let Some((parent, _)) = source.rsplit_once('/')
                 && !known.contains(parent)
@@ -224,9 +276,9 @@ fn commit(
                 folders.push(parent.to_owned());
             }
         } else {
-            for (index, _) in &changes {
+            for (index, _, quick) in &changes {
                 let path = p.requests[*index].folder.as_str();
-                if !path.is_empty() && known.insert(path) {
+                if !quick && !path.is_empty() && known.insert(path) {
                     folders.push(path.to_owned());
                 }
             }
@@ -238,7 +290,7 @@ fn commit(
         }
         folders.push(dest.clone());
         folders.extend(
-            p.folders
+            current
                 .iter()
                 .filter(|path| path.as_str() != source)
                 .filter_map(|path| remap(path)),
@@ -252,246 +304,43 @@ fn commit(
     let p = &mut w.projects[w.project];
     let original_len = p.requests.len();
     let revision = p.revision;
-    let previous = std::mem::replace(&mut p.folders, folders);
+    let previous = std::mem::replace(folders_mut(p, &module)?, folders);
+    let update_location = |r: &mut Request| {
+        if let Some(id) = next {
+            id.clone_into(&mut r.module_id);
+        } else {
+            r.quick = false;
+        }
+    };
     if copy {
-        p.requests.extend(duplicate(p, &changes));
+        p.requests.extend(duplicate(p, &module, &changes));
     } else {
-        for (index, to) in &mut changes {
+        for (index, to, _) in &mut changes {
             std::mem::swap(&mut p.requests[*index].folder, to);
+            update_location(&mut p.requests[*index]);
         }
     }
     if let Err(error) = save(w) {
         let p = &mut w.projects[w.project];
         p.revision = revision;
-        p.folders = previous;
+        *folders_mut(p, &module)? = previous;
         if copy {
             p.requests.truncate(original_len);
         } else {
-            for (i, old) in changes {
+            for (i, old, quick) in changes {
                 p.requests[i].folder = old;
+                p.requests[i].quick = quick;
+                p.requests[i].module_id.clone_from(&module);
             }
         }
         return Err(error);
     }
     for (i, to) in tabs {
         w.tabs[i].request.folder = to;
+        update_location(&mut w.tabs[i].request);
     }
     Ok((count, dest))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::workbench::Tab;
-    use apikit_core::Scenario;
-    use tokio_util::sync::CancellationToken;
-
-    fn example() -> Work {
-        let mut w = Work::new(tokio::runtime::Handle::current(), None, true).unwrap();
-        let mut p = Project {
-            revision: 7,
-            folders: ["订单/北/空", "订单/北区", "仓库/分部", "中央"]
-                .map(String::from)
-                .to_vec(),
-            scenarios: vec![Scenario {
-                steps: vec!["1".into(), "2".into()],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        for (key, name, path) in [
-            ("1", "列表", "订单/北"),
-            ("2", "列表", "订单/北/明细"),
-            ("3", "列表", "订单/北区"),
-            ("4", "列表 副本", "仓库"),
-            ("5", "列表 副本 3", "仓库"),
-        ] {
-            let mut r = Request::new();
-            r.id = key.into();
-            r.name = name.into();
-            r.folder = path.into();
-            r.body = "已保存".into();
-            p.requests.push(r);
-        }
-        let mut draft = Tab::new(p.requests[0].clone());
-        draft.pinned = true;
-        draft.dirty = true;
-        draft.request.body = "未保存".into();
-        let mut new = Tab::new(Request::new());
-        new.request.folder = "订单/北/明细".into();
-        new.dirty = true;
-        w.tabs = vec![draft, new];
-        w.projects = vec![p];
-        w
-    }
-
-    #[tokio::test]
-    async fn moving_an_implicit_branch_updates_only_paths_in_open_and_saved_data() {
-        let mut w = example();
-        let result = commit(&mut w, &[], Some("订单/北"), "仓库", false, |w| {
-            let p = &mut w.projects[w.project];
-            p.revision += 1;
-            assert_eq!(p.requests[0].body, "已保存");
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(result, (2, "仓库/北".into()));
-        assert_eq!(w.p().revision, 8);
-        assert_eq!(w.p().requests[0].folder, "仓库/北");
-        assert_eq!(w.p().requests[1].folder, "仓库/北/明细");
-        assert_eq!(w.p().requests[2].folder, "订单/北区");
-        assert_eq!(w.p().scenarios[0].steps, ["1", "2"]);
-        assert!(w.p().folders.contains(&"仓库/北/空".to_string()));
-        assert!(w.tabs[0].dirty && w.tabs[0].pinned);
-        assert_eq!(w.tabs[0].request.body, "未保存");
-        assert_eq!(w.tabs[0].request.folder, "仓库/北");
-        assert_eq!(w.tabs[1].request.folder, "仓库/北/明细");
-        assert_eq!(
-            commit(&mut w, &[], Some("仓库/北/空"), "", false, |_| Ok(())).unwrap(),
-            (0, "空".into())
-        );
-    }
-
-    #[tokio::test]
-    async fn copy_names_are_unique_even_for_duplicate_requests_and_existing_numbered_copies() {
-        let mut w = example();
-        let ids = ["1".into(), "2".into(), "1".into(), "3".into()];
-        let result = commit(&mut w, &ids, None, "仓库", true, |_| Ok(())).unwrap();
-        assert_eq!(result, (3, "仓库".into()));
-        let p = w.p();
-        assert_eq!(p.requests[5].name, "列表 副本 2");
-        assert_eq!(p.requests[6].name, "列表 副本 4");
-        assert_eq!(p.requests[7].name, "列表 副本 5");
-        assert_eq!(
-            p.requests
-                .iter()
-                .map(|r| &r.id)
-                .collect::<HashSet<_>>()
-                .len(),
-            8
-        );
-        assert_eq!(p.requests[5].body, "已保存");
-        assert_eq!(p.scenarios[0].steps, ["1", "2"]);
-        assert_eq!(w.tabs[0].request.folder, "订单/北");
-        assert_eq!(w.tabs[0].request.body, "未保存");
-        let branch = commit(&mut w, &[], Some("订单/北"), "订单", true, |_| Ok(())).unwrap();
-        assert_eq!(branch, (2, "订单/北 副本".into()));
-        assert_eq!(w.p().requests[9].folder, "订单/北 副本/明细");
-        let again = commit(&mut w, &[], Some("订单/北"), "订单", true, |_| Ok(())).unwrap();
-        assert_eq!(again, (2, "订单/北 副本 2".into()));
-    }
-
-    #[tokio::test]
-    async fn version_conflicts_roll_back_every_edit_including_empty_directories() {
-        let mut w = example();
-        let before = w.p().clone();
-        for copy in [true, false] {
-            for (ids, source) in [
-                (vec!["1".into(), "2".into()], None),
-                (vec![], Some("订单")),
-                (vec![], Some("订单/北/空")),
-            ] {
-                let error = commit(&mut w, &ids, source, "仓库", copy, |w| {
-                    w.projects[w.project].revision += 1;
-                    Err("冲突".into())
-                });
-                assert_eq!(error.unwrap_err(), "冲突");
-                assert_eq!(w.p(), &before);
-                assert_eq!(w.tabs[0].request.folder, "订单/北");
-                assert_eq!(w.tabs[1].request.folder, "订单/北/明细");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn moving_a_mixed_selection_does_not_overwrite_an_unrelated_draft_path() {
-        let mut w = example();
-        w.tabs[0].request.folder = "仓库/北/新页".into();
-        assert!(commit(&mut w, &[], Some("订单/北"), "仓库", false, |_| Ok(())).is_err());
-        let result = commit(
-            &mut w,
-            &["1".into(), "3".into()],
-            None,
-            "订单/北",
-            false,
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(result, (1, "订单/北".into()));
-        assert_eq!(w.p().requests[2].folder, "订单/北");
-        assert_eq!(w.tabs[0].request.folder, "仓库/北/新页");
-    }
-
-    #[tokio::test]
-    async fn moving_the_last_child_keeps_implicit_source_folders() {
-        let mut w = example();
-        commit(&mut w, &["2".into()], None, "中央", false, |_| Ok(())).unwrap();
-        assert!(w.p().folders.iter().any(|p| p == "订单/北/明细"));
-        commit(&mut w, &[], Some("订单/北"), "", false, |_| Ok(())).unwrap();
-        assert!(w.p().folders.iter().any(|p| p == "订单"));
-        assert!(w.p().folders.iter().any(|p| p == "北/明细"));
-    }
-
-    #[tokio::test]
-    async fn legacy_paths_accept_requests_without_merging_or_flattening_subtrees() {
-        let mut w = example();
-        let deep = ["层"; 32].join("/");
-        let leaf = format!("{deep}/旧接口");
-        w.projects[0]
-            .folders
-            .extend([deep.clone(), leaf.clone(), "订单//旧版".into()]);
-        let reject = |_: &mut Work| -> Result<(), String> { panic!("不可保存无效操作") };
-        assert!(commit(&mut w, &[], Some("订单"), &leaf, false, reject).is_err());
-        assert!(
-            commit(
-                &mut w,
-                &[],
-                Some("订单"),
-                &["层"; 31].join("/"),
-                true,
-                reject
-            )
-            .is_err()
-        );
-        assert!(commit(&mut w, &[], Some("订单//旧版"), "", false, reject).is_err());
-        commit(&mut w, &["1".into()], None, &leaf, false, |_| Ok(())).unwrap();
-        assert_eq!(w.p().requests[0].folder, leaf);
-        commit(&mut w, &[], Some(&deep), "仓库", false, |_| Ok(())).unwrap();
-        assert_eq!(w.p().requests[0].folder, leaf);
-        assert!(w.p().folders.contains(&leaf));
-    }
-
-    #[tokio::test]
-    async fn stale_selections_cycles_collisions_and_active_runs_are_rejected_before_save() {
-        let mut w = example();
-        w.projects[0].folders.push("仓库/北/空".into());
-        let before = w.p().clone();
-        let reject = |_: &mut Work| -> Result<(), String> { panic!("不可保存无效操作") };
-        for (source, target) in [
-            ("订单", "订单"),
-            ("订单", "订单/北/明细"),
-            ("订单/北", "仓库"),
-            ("订单/北", "订单"),
-            ("订单/北", "不存在"),
-            ("", "订单"),
-            ("不存在", "仓库"),
-        ] {
-            assert!(commit(&mut w, &[], Some(source), target, false, reject).is_err());
-        }
-        let ids = ["1".into(), "不存在".into()];
-        assert!(commit(&mut w, &ids, None, "仓库", false, reject).is_err());
-        w.running = Some(CancellationToken::new());
-        assert!(commit(&mut w, &ids[..1], None, "仓库", false, reject).is_err());
-        w.running = None;
-        w.tabs[0].running = Some(("发送中".into(), CancellationToken::new()));
-        assert!(commit(&mut w, &ids[..1], None, "仓库", false, reject).is_err());
-        assert_eq!(w.p(), &before);
-        w.tabs[0].running = None;
-        assert_eq!(
-            commit(&mut w, &ids[..1], None, "", false, |_| Ok(())).unwrap(),
-            (1, String::new())
-        );
-        assert!(w.tabs[0].request.folder.is_empty());
-        assert!(w.p().requests[0].folder.is_empty());
-    }
-}
+mod tests;
