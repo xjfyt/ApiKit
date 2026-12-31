@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "catalog": "docs/01-overview/02-public-api-catalog.md",
+  "surfaces": [
+    {
+      "id": "cli",
+      "title": "命令行入口",
+      "transport": "argv",
+      "stability": "preview",
+      "owner": "apikit",
+      "sources": ["src/main.rs"],
+      "docs": ["docs/01-overview/02-public-api-catalog.md"],
+      "options": ["--mcp", "--version", "--help", "-h"]
+    },
+    {
+      "id": "mcp",
+      "title": "MCP 服务",
+      "transport": "stdio",
+      "stability": "preview",
+      "owner": "apikit-core",
+      "sources": ["crates/apikit-core/src/mcp.rs", "crates/apikit-core/src/mcp/tools.rs"],
+      "docs": ["docs/04-modules/04-mcp.md"],
+      "protocolVersions": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
+      "tools": [
+        "list_projects", "list_requests", "list_scenarios", "list_reports", "get_report", "preview_curl",
+        "create_project", "import_curl", "save_request", "create_scenario", "run_request", "run_scenario"
+      ]
+    },
+    {
+      "id": "skill",
+      "title": "ApiKit Skill",
+      "transport": "MCP",
+      "stability": "preview",
+      "owner": "apikit",
+      "sources": ["skills/apikit/SKILL.md"],
+      "docs": ["docs/04-modules/04-mcp.md", "docs/01-overview/02-public-api-catalog.md"]
+    }
+  ]
+}

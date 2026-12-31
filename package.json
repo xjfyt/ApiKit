@@ -1,0 +1,18 @@
+{
+  "name": "apikit-repo-checks",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "docs:check": "node scripts/check-docs.mjs && node scripts/check-public-api-docs.mjs",
+    "docs:check:strict": "node scripts/check-docs.mjs --strict && node scripts/check-public-api-docs.mjs",
+    "check:public-api-docs": "node scripts/check-public-api-docs.mjs",
+    "test:docs": "node --test scripts/check-docs.test.mjs scripts/check-public-api-docs.test.mjs",
+    "test:public-api-docs": "node --test scripts/check-public-api-docs.test.mjs",
+    "commit:check": "node scripts/validate-commit-msg.mjs",
+    "git:hooks:install": "node scripts/install-git-hooks.mjs",
+    "test:commit-msg": "node --test scripts/validate-commit-msg.test.mjs",
+    "test": "npm run test:docs && npm run test:commit-msg"
+  }
+}

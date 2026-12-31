@@ -10,6 +10,28 @@ permissions:
   contents: read
 
 jobs:
+  standards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: npm test
+      - run: npm run docs:check:strict
+      - name: Check changed interfaces and commit messages
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then exit 0; fi
+          node scripts/check-public-api-docs.mjs --base "$BASE"
+          for revision in $(git rev-list --no-merges "$BASE..$HEAD_SHA"); do
+            git log -1 --format=%B "$revision" | node scripts/validate-commit-msg.mjs -
+          done
+
   test:
     strategy:
       fail-fast: false
