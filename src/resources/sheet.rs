@@ -197,6 +197,15 @@ pub(crate) fn draw(u: &mut Ui, w: &mut Work) {
         r(area.right() - 126., bar_y, 126., 32.),
         d.preview.is_some(),
     );
+    if d.kind == Kind::Model && d.preview.is_none() {
+        u.button(
+            r(area.right() - 247., bar_y, 108., 32.),
+            "字段设计",
+            "layers",
+            false,
+            A::Schema(crate::schema::Action::Open),
+        );
+    }
     let panel = r(area.x, bar_y + 39., area.w, area.bottom() - bar_y - 125.);
     surface(u, panel);
     if let Some(source) = &d.preview {

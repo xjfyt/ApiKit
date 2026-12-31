@@ -380,6 +380,10 @@ pub fn draw(ui: &mut Ui<'_, '_>, w: &mut Work) {
     let old = ui.clip;
     let (width, height, title, icon, confirm) = match modal {
         Modal::Create => return crate::library::create_menu(ui, w),
+        Modal::Schema => {
+            let bounds = ui.f.bounds();
+            return crate::schema::draw(ui, w, bounds);
+        }
         Modal::Resource => return crate::resources::draw(ui, w),
         Modal::Palette => return crate::palette::draw(ui, w),
         Modal::ReleaseResponses => (480., 252., "释放后台响应？", "trash", "释放响应"),

@@ -174,7 +174,18 @@ pub(super) fn settings(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
 pub(super) fn design(ui: &mut Ui<'_, '_>, area: Rect, req: &Request) {
     let x = area.x;
     let y = area.y + 12.;
-    let w = (area.w - 16.) * 0.5;
+    let schema = r(area.right() - 108., y, 108., 34.);
+    ui.button(
+        schema,
+        "字段设计",
+        "layers",
+        false,
+        A::Schema(crate::schema::Action::Open),
+    );
+    if ui.hover(schema) {
+        ui.io.hint = "编辑响应结构，或根据响应示例生成字段".into();
+    }
+    let w = (schema.x - area.x - 28.) * 0.5;
     for (idx, label, field, value, hint) in [
         (
             0,

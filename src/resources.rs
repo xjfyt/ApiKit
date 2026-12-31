@@ -114,6 +114,13 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn model_input(&self) -> Option<(&str, &str)> {
+        self.draft
+            .as_ref()
+            .filter(|d| d.kind == Kind::Model && d.prompt.is_none() && d.preview.is_none())
+            .map(|d| (d.input.name.as_str(), d.input.body.as_str()))
+    }
+
     pub fn dirty(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.initial != d.input)
     }
