@@ -12,13 +12,14 @@ fn local_suite_runs_in_order_and_keeps_ids_per_batch() {
     let p = &mut app.work.projects[0];
     p.environments[0].vars[0].value = crate::demo::start(rt.handle()).unwrap();
     let suite = &p.suites[0];
-    let run = rt.block_on(execute(p, suite, CancellationToken::new(), true));
+    let run = rt.block_on(execute(p, suite, CancellationToken::new(), Mode::Scheduled));
     assert_eq!(run.len(), 2);
     assert_eq!(run[0].suite_id, suite.id);
     assert_eq!(run[0].scene_id, suite.scene_ids[0]);
     assert_eq!(run[1].scene_id, suite.scene_ids[1]);
     assert!(!run[0].run_id.is_empty());
     assert_eq!(run[0].run_id, run[1].run_id);
+    assert!(run.iter().all(|report| report.suite_parallelism == Some(1)));
     assert!(run.iter().all(|r| r.passed), "{run:?}");
     assert_eq!(run[0].steps.len(), 3);
     let timing = &run[1];
@@ -52,17 +53,27 @@ fn cancellation_or_suite_failure_prevents_the_next_scene() {
     p.environments[0].vars[0].value = crate::demo::start(rt.handle()).unwrap();
     p.scenarios[0].data[0].insert("expectedTotal".into(), "0".into());
     let mut suite = p.suites[0].clone();
-    let failed = rt.block_on(execute(p, &suite, CancellationToken::new(), false));
+    let failed = rt.block_on(execute(
+        p,
+        &suite,
+        CancellationToken::new(),
+        Mode::Manual(1),
+    ));
     assert_eq!(failed.len(), 1);
     assert!(!failed[0].passed);
     suite.stop_on_fail = false;
-    let continued = rt.block_on(execute(p, &suite, CancellationToken::new(), false));
+    let continued = rt.block_on(execute(
+        p,
+        &suite,
+        CancellationToken::new(),
+        Mode::Manual(1),
+    ));
     assert!(continued[1].passed);
     assert_ne!(continued[0].run_id, failed[0].run_id);
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     assert!(
-        rt.block_on(execute(p, &suite, cancellation, false))
+        rt.block_on(execute(p, &suite, cancellation, Mode::Manual(1)))
             .is_empty()
     );
 }
@@ -141,6 +152,151 @@ fn reject_unsafe_or_over_budget_schedules_before_the_first_step() {
         100
     ];
     assert!(w.review_suite(0, None).unwrap_err().contains("10,000"));
+    suites::open(w);
+    suites::apply(w, suites::Action::Parallelism(2)).unwrap();
+    for scene in &mut w.projects[0].scenarios[..2] {
+        scene.data.clear();
+        scene.dataset_id.clear();
+        scene.steps = vec![scene.steps[0].clone(); 60];
+        scene.options = vec![
+            StepOptions {
+                repeat: 100,
+                ..Default::default()
+            };
+            60
+        ];
+    }
+    assert!(
+        w.review_suite(0, None)
+            .unwrap_err()
+            .contains("每次套件运行最多 10,000")
+    );
     assert!(w.pending_suite.is_none());
     assert!(w.running.is_none());
+}
+
+#[test]
+fn manual_concurrency_is_reviewed_once_and_round_trips_with_the_batch() {
+    let (rt, mut app) = fixture();
+    app.work.projects[0].environments[0].vars[0].value = crate::demo::start(rt.handle()).unwrap();
+    app.act(A::OpenSuites);
+    let pick = |n| A::Suites(suites::Action::Parallelism(n));
+    let suite = app.work.p().suites[0].clone();
+    assert_eq!(app.work.suites.parallelism(&suite), 1);
+    app.act(pick(2));
+    assert!(!app.work.scene_dirty);
+    assert_eq!(app.work.p().suites[0], suite);
+    assert_eq!(app.work.suites.parallelism(&suite), 2);
+    let mut g = Renderer::offscreen(1350., 822., 1., WHITE, None, None).unwrap();
+    snap(&mut g, &mut app, "suite-parallel");
+    assert!(app.io.hits.rect_of(&pick(2)).is_some());
+    assert!(app.io.hits.rect_of(&pick(3)).is_none());
+    app.act(A::RunSuite(0));
+    assert!(app.work.extra.contains("并发"));
+    assert!(app.work.extra.contains("写入"));
+    assert_eq!(
+        app.work.pending_suite.as_ref().unwrap().mode,
+        Mode::Manual(2)
+    );
+    snap(&mut g, &mut app, "suite-parallel-confirm");
+    app.act(A::Dismiss);
+    app.work.suites.started(&suite, 2);
+    let run = rt.block_on(execute(
+        app.work.p(),
+        &suite,
+        CancellationToken::new(),
+        Mode::Manual(2),
+    ));
+    assert_eq!(run.len(), 2);
+    assert!(run.iter().all(|r| r.passed), "{run:?}");
+    for (index, report) in run.iter().enumerate() {
+        assert_eq!(report.scene_id, suite.scene_ids[index]);
+        assert_eq!(report.suite_parallelism, Some(2));
+        assert_eq!(report.created, run[0].created);
+        assert_eq!(report.suite_duration_us, run[0].suite_duration_us);
+        assert!(report.suite_duration_us.unwrap() >= report.duration_us.unwrap());
+    }
+    app.work.suites.finished();
+    assert_eq!(app.work.suites.parallelism(&suite), 1);
+    let encoded = serde_json::to_string(&run).unwrap();
+    app.work.projects[0].reports = serde_json::from_str(&encoded).unwrap();
+    app.work.restore();
+    app.act(A::OpenSuites);
+    assert_eq!(app.work.p().reports, run);
+    snap(&mut g, &mut app, "suite-parallel-report");
+    app.act(A::Theme(crate::theme::Mode::Dark));
+    let mut compact = Renderer::offscreen(980., 660., 1., WHITE, None, None).unwrap();
+    app.act(pick(2));
+    snap(&mut compact, &mut app, "suite-parallel-dark");
+    app.act(A::ScheduleSuite(0, 1));
+    assert!(app.work.extra.contains("串行"));
+    assert_eq!(
+        app.work.pending_suite.as_ref().unwrap().mode,
+        Mode::Scheduled
+    );
+}
+
+// Isolate SQLite in a child process without changing other tests' APIKIT_HOME.
+#[test]
+fn saved_batches_preserve_legacy_reports_and_order_across_projects() {
+    const MARKER: &str = "APIKIT_TEST_BATCH_CHILD";
+    let Some(nonce) = std::env::var_os(MARKER) else {
+        let nonce = apikit_core::id();
+        let dir = std::env::temp_dir().join(format!("apikit-batch-{nonce}"));
+        std::fs::create_dir(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scheduler::tests::saved_batches_preserve_legacy_reports_and_order_across_projects",
+                "--nocapture",
+            ])
+            .env("APIKIT_HOME", &dir)
+            .env(MARKER, nonce)
+            .output();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let child = child.unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("apikit-batch-{}", nonce.to_string_lossy()));
+    assert_eq!(std::env::var_os("APIKIT_HOME").unwrap(), dir.as_os_str());
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    let old: Report = serde_json::from_str(r#"{"id":"old","created":10,"passed":true}"#).unwrap();
+    w.projects[0].reports.push(old.clone());
+    let suite = w.p().suites[0].clone();
+    let new = suite
+        .scene_ids
+        .iter()
+        .map(|key| Report {
+            id: apikit_core::id(),
+            suite_id: suite.id.clone(),
+            run_id: "run".into(),
+            scene_id: key.clone(),
+            created: 20,
+            suite_duration_us: Some(180),
+            suite_parallelism: Some(2),
+            duration_us: Some(110),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    w.finish_suite(w.p().id.clone(), new.clone(), false)
+        .unwrap();
+    w.projects = apikit_core::store::load().unwrap();
+    w.projects.push(Project {
+        id: apikit_core::id(),
+        ..Default::default()
+    });
+    w.project = 1;
+    w.restore();
+    assert!(w.p().reports.is_empty());
+    w.project = 0;
+    w.restore();
+    assert_eq!(&w.p().reports[..2], new);
+    assert_eq!(w.p().reports[2], old);
+    assert_eq!(w.suites.parallelism(&suite), 1);
 }

@@ -4,13 +4,16 @@ use crate::{
     suites,
     workbench::{Event, Modal, Work},
 };
-use apikit_core::{Project, Report, Suite, Vars, id, network, runner};
+use apikit_core::{Project, Report, Suite, network, runner};
+use batch::{Mode, execute};
 use std::{
     collections::{BTreeSet, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+mod batch;
 
 pub struct Schedule {
     pub suite_id: String,
@@ -22,6 +25,7 @@ pub struct Schedule {
 
 pub struct Plan {
     pub minutes: Option<u64>,
+    mode: Mode,
     suite: Suite,
     snapshot: Arc<Project>,
     network: network::Config,
@@ -122,7 +126,9 @@ impl Plan {
             s.name,
             s.scene_ids.len()
         );
-        let policy = if s.stop_on_fail {
+        let policy = if s.stop_on_fail && self.mode.limit() > 1 {
+            "场景失败后不再启动新场景，已启动的继续执行"
+        } else if s.stop_on_fail {
             "场景未通过时停止"
         } else {
             "场景未通过时继续"
@@ -132,49 +138,26 @@ impl Plan {
                 return Err("定时执行需先确定所有目标，请检查环境和数据行".into());
             }
             format!(
-                "每 {minutes} 分钟执行一轮，首次在 {minutes} 分钟后运行。仅在本项目打开时生效，正在运行或休眠时错过的轮次不补跑。"
+                "每 {minutes} 分钟串行执行一轮，首次在 {minutes} 分钟后运行。仅在本项目打开时生效，正在运行或休眠时错过的轮次不补跑。"
+            )
+        } else if self.mode.limit() > 1 {
+            format!(
+                "仅本次并发，最多同时运行 {} 个场景。请确认写入互不影响。",
+                self.mode.limit()
             )
         } else {
-            "本次运行一次。".to_owned()
+            "本次按顺序串行运行一次。".to_owned()
         };
+        let separator = if self.mode.limit() > 1 { "\n" } else { "" };
         let targets = hosts.into_iter().collect::<Vec<_>>().join("，");
         let methods = methods.into_iter().collect::<Vec<_>>().join(" · ");
         Ok((
             label,
-            format!("{targets}\n{methods}\n\n{message}\n{policy}，每轮预设等待最多 {wait} ms。"),
+            format!(
+                "{targets}\n{methods}\n\n{message}\n{policy}。{separator}预设等待合计最多 {wait} ms。"
+            ),
         ))
     }
-}
-
-async fn execute(
-    p: &Project,
-    suite: &Suite,
-    cancel: CancellationToken,
-    scheduled: bool,
-) -> Vec<Report> {
-    let run_id = id();
-    let mut results = Vec::with_capacity(suite.scene_ids.len());
-    for key in &suite.scene_ids {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Some(scene) = p.scenarios.iter().find(|s| &s.id == key) else {
-            break;
-        };
-        let mut report = if scheduled {
-            runner::run_scheduled(p, scene, cancel.clone()).await
-        } else {
-            runner::run(p, scene, &Vars::new(), cancel.clone()).await
-        };
-        report.suite_id = suite.id.clone();
-        report.run_id = run_id.clone();
-        let stop = !report.passed && suite.stop_on_fail;
-        results.push(report);
-        if stop {
-            break;
-        }
-    }
-    results
 }
 
 impl Work {
@@ -200,7 +183,13 @@ impl Work {
             .get(index)
             .ok_or("请先选择测试套件")?
             .clone();
+        let mode = if minutes.is_some() {
+            Mode::Scheduled
+        } else {
+            Mode::Manual(self.suites.parallelism(&suite))
+        };
         let plan = Plan {
+            mode,
             suite,
             minutes,
             snapshot: Arc::new(snapshot(self.p())),
@@ -242,7 +231,7 @@ impl Work {
             ));
             self.notice(format!("已安排本机定时任务，{minutes} 分钟后首次运行"));
         } else {
-            self.launch_suite(plan.snapshot.clone(), plan.suite.clone(), false)?;
+            self.launch_suite(plan.snapshot.clone(), plan.suite.clone(), plan.mode)?;
         }
         Ok(())
     }
@@ -251,7 +240,7 @@ impl Work {
         &mut self,
         project: Arc<Project>,
         suite: Suite,
-        scheduled: bool,
+        mode: Mode,
     ) -> Result<(), String> {
         if self.running.is_some() {
             return Err("已有任务在运行".into());
@@ -259,8 +248,9 @@ impl Work {
         let proxy = self.proxy.clone().ok_or("当前未连接桌面窗口")?;
         let token = CancellationToken::new();
         self.running = Some(token.clone());
+        self.suites.started(&suite, mode.limit());
         self.rt.spawn(async move {
-            let reports = execute(&project, &suite, token.clone(), scheduled).await;
+            let reports = execute(&project, &suite, token.clone(), mode).await;
             let _ = proxy.send_event(Event::SuiteDone(
                 project.id.clone(),
                 reports,
@@ -280,6 +270,7 @@ impl Work {
             return Ok(());
         }
         self.running = None;
+        self.suites.finished();
         let count = reports.len();
         let passed = reports.iter().filter(|r| r.passed).count();
         let history = &mut self.projects[self.project].reports;
@@ -329,9 +320,11 @@ impl Work {
         };
         if missed || self.running.is_some() || self.modal.is_some() || self.scene_dirty {
             self.notice("本轮定时任务已跳过");
-        } else if let Err(e) =
-            self.launch_suite(timer.plan.snapshot.clone(), timer.plan.suite.clone(), true)
-        {
+        } else if let Err(e) = self.launch_suite(
+            timer.plan.snapshot.clone(),
+            timer.plan.suite.clone(),
+            Mode::Scheduled,
+        ) {
             self.schedule = None;
             self.notice(e);
         } else {

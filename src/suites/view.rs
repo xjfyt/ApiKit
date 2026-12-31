@@ -223,6 +223,89 @@ fn picker(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) -> f32 {
     })
 }
 
+fn order_controls(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) {
+    let running = w.running.is_some();
+    if let Err(error) = validate_name(w.p(), suite) {
+        ui.text(b, &error, 13., RED, true);
+        return;
+    }
+    if running || suite.scene_ids.is_empty() {
+        let label = match &w.suites.active {
+            Some((id, limit)) if *id == suite.id && *limit > 1 => {
+                format!("并发运行中  ·  同时最多 {limit} 个场景")
+            }
+            Some((id, _)) if *id == suite.id => "正在按顺序串行执行".into(),
+            Some(_) => "其他套件正在执行".into(),
+            None if running => "测试运行中".into(),
+            None => "添加多个场景后可选择并发运行".into(),
+        };
+        ui.text(b, &label, 12.5, MUTED, false);
+        return;
+    }
+
+    let current = w.suites.parallelism(suite);
+    let width = (b.w - 6.).min(256.) / 4.;
+    let track = r(b.x, b.y, width * 4. + 6., b.h);
+    ui.fill(track, LINE.alpha(0.65), 11.);
+    let active = ui.slide(
+        "suite-concurrency",
+        r(3. + (current - 1) as f32 * width, 3., width, track.h - 6.),
+    );
+    ui.glass(
+        r(track.x + active.x, track.y + active.y, active.w, active.h),
+        9.,
+    );
+    for (i, label) in ["串行", "并发 2", "并发 3", "并发 4"].iter().enumerate() {
+        let n = i + 1;
+        let cell = r(
+            track.x + 3. + i as f32 * width,
+            track.y + 3.,
+            width,
+            track.h - 6.,
+        );
+        let available = n <= suite.scene_ids.len();
+        let hot = ui.hover(cell);
+        let color = if current == n {
+            ACCENT
+        } else if !available {
+            SOFT
+        } else if hot {
+            ui.fill(cell, WHITE.alpha(0.7), 9.);
+            INK
+        } else {
+            MUTED
+        };
+        ui.center(cell, label, 12.5, color, current == n);
+        if available {
+            ui.hit(cell, act(Action::Parallelism(n)));
+        }
+        if hot {
+            ui.io.hint = if n == 1 {
+                "按列表顺序逐个执行，场景内的步骤始终按顺序运行".into()
+            } else if available {
+                format!("仅本次手动运行，同时最多 {n} 个场景。变量和 Cookie 各自独立")
+            } else {
+                format!("至少需要 {n} 个场景")
+            };
+        }
+    }
+    let text = if current > 1 {
+        "仅本次并发，按列表顺序启动"
+    } else {
+        "场景间的变量与 Cookie 相互独立"
+    };
+    let space = b.right() - track.right() - 13.;
+    if space >= ui.width(text, 12.5) {
+        ui.text(
+            r(track.right() + 13., b.y, space, b.h),
+            text,
+            12.5,
+            MUTED,
+            false,
+        );
+    }
+}
+
 fn editor(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) -> f32 {
     let p = w.p();
     let reports = last_run(p, suite);
@@ -230,24 +313,8 @@ fn editor(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) -> f32 {
     let y = b.y;
     settings(ui, r(x, y + 7., b.w, 42.), w, suite);
     overview(ui, r(x, y + 56., b.w, 72.), suite, p, &reports);
-    ui.text(r(x, y + 143., 113., 32.), "执行顺序", 16., INK, true);
-    if let Err(error) = validate_name(p, suite) {
-        ui.text(
-            r(x + 98., y + 143., b.w - 230., 32.),
-            &error,
-            13.,
-            RED,
-            true,
-        );
-    } else {
-        ui.text(
-            r(x + 98., y + 143., b.w - 230., 32.),
-            "场景依次运行，变量与 Cookie 相互独立",
-            12.5,
-            MUTED,
-            false,
-        );
-    }
+    ui.text(r(x, y + 143., 84., 32.), "执行顺序", 16., INK, true);
+    order_controls(ui, r(x + 84., y + 143., b.w - 206., 32.), w, suite);
     let count = suite.scene_ids.len();
     let rows = r(x, y + 183., b.w, b.h - 192.);
     if count == 0 {
@@ -292,7 +359,7 @@ pub fn draw(ui: &mut Ui, area: Rect, w: &mut Work) {
             ui,
             inner,
             "测试套件",
-            "按顺序组合多个场景，手动执行或在本机定时运行。",
+            "组合多个场景，手动选择串行或并发，也可在本机定时串行运行。",
             w.running
                 .is_none()
                 .then_some(("新建套件", act(Action::New))),

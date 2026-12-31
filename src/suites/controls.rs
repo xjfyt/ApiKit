@@ -103,7 +103,11 @@ pub(super) fn header(ui: &mut Ui, bar: Rect, w: &Work, suite: &Suite) {
         ui.button(r(right - 195., y, 80., 34.), "保存", "save", false, A::Save);
         ui.button(
             r(right - 106., y, 106., 34.),
-            "运行套件",
+            if w.suites.parallelism(suite) > 1 {
+                "并发运行"
+            } else {
+                "运行套件"
+            },
             "play",
             true,
             A::RunSuite(selected),
@@ -117,7 +121,16 @@ pub(super) fn settings(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) {
     let selected = suite.stop_on_fail;
     ui.text(
         r(policy.x, policy.y, 142., policy.h),
-        "场景失败后停止套件",
+        if w.suites.parallelism(suite) > 1
+            || w.suites
+                .active
+                .as_ref()
+                .is_some_and(|(id, n)| *id == suite.id && *n > 1)
+        {
+            "失败后不启动新场景"
+        } else {
+            "场景失败后停止套件"
+        },
         13.,
         if selected { INK } else { MUTED },
         false,
@@ -140,20 +153,20 @@ pub(super) fn settings(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) {
     if w.running.is_none() {
         ui.hit(policy, act(Action::TogglePolicy));
         if ui.hover(policy) {
-            ui.io.hint = "关闭时，当前场景未通过也会继续执行后续场景".into();
+            ui.io.hint = "开启后，场景失败将阻止后续场景启动。已启动的场景会运行至结束".into();
         }
     }
     let (text, color, label, a) = if let Some(s) = &w.schedule {
         let current = w.p().suites.iter().position(|item| item.id == s.suite_id);
         let timing = if s.suite_id == suite.id {
             format!(
-                "每 {} 分钟  ·  下次运行还有 {} 秒",
+                "每 {} 分钟串行运行  ·  剩余 {} 秒",
                 s.minutes,
                 s.remaining()
             )
         } else {
             let name = current.map_or("其他套件", |i| w.p().suites[i].name.as_str());
-            format!("每 {} 分钟  ·  {name}", s.minutes)
+            format!("每 {} 分钟串行运行  ·  {name}", s.minutes)
         };
         (
             timing,
@@ -163,7 +176,7 @@ pub(super) fn settings(ui: &mut Ui, b: Rect, w: &Work, suite: &Suite) {
         )
     } else {
         (
-            "仅在本机打开当前项目时生效".into(),
+            "仅在本机打开当前项目时串行执行".into(),
             MUTED,
             "定时运行",
             act(Action::Schedule),
@@ -190,7 +203,7 @@ pub(super) fn schedule(ui: &mut Ui, b: Rect, w: &Work) {
     ui.icon(r(left, y + 6., 20., 20.), "clock", ACCENT);
     ui.text(
         r(left + 29., y, b.w - 164., 32.),
-        "定时运行当前套件",
+        "定时运行当前套件  ·  串行",
         16.,
         INK,
         true,
@@ -222,7 +235,7 @@ pub(super) fn schedule(ui: &mut Ui, b: Rect, w: &Work) {
     }
     ui.text(
         r(left, y + 84., b.w - 40., 25.),
-        "仅在本机运行。切换项目、退出应用或更改测试配置后，需重新确认定时任务。",
+        "仅本机串行执行。切换项目、退出应用或更改测试配置后，需重新确认。",
         13.,
         MUTED,
         false,
@@ -342,13 +355,11 @@ pub(super) fn overview(
                     .to_string()
             })
             .unwrap_or_default();
-        ui.text(
-            r(x, y, width, 20.),
-            &format!("最近运行    {time}"),
-            12.5,
-            MUTED,
-            false,
-        );
+        let mut caption = format!("最近运行    {time}");
+        if let Some(n) = report.suite_parallelism.filter(|&n| n > 1) {
+            caption.push_str(&format!("  ·  并发 {n}"));
+        }
+        ui.text(r(x, y, width, 20.), &caption, 12.5, MUTED, false);
         let passed = reports.iter().filter(|(_, r)| r.passed).count();
         let duration = reports
             .iter()
@@ -368,13 +379,29 @@ pub(super) fn overview(
             }
         };
         let color = if passed == reports.len() { GREEN } else { RED };
+        let wall = report.suite_duration_us.map(duration_label);
+        let status = format!("已通过 {passed} / {}", reports.len());
+        let detail = if let Some(ref time) = wall {
+            format!("{status}  ·  实际用时 {time}  ·  {timing}")
+        } else {
+            format!("{status}  ·  {timing}")
+        };
+        let line = r(x, y + 24., width, 26.);
+        let compact = if ui.width(&detail, 14.) + 12. > width {
+            wall.map(|time| format!("{status}  ·  实际用时 {time}"))
+        } else {
+            None
+        };
         ui.text(
-            r(x, y + 24., width, 26.),
-            &format!("已通过 {passed} / {}  ·  {timing}", reports.len()),
+            line,
+            compact.as_deref().unwrap_or(&detail),
             14.,
             color,
             true,
         );
+        if ui.hover(line) {
+            ui.io.hint = detail;
+        }
     } else {
         ui.text(r(x, y, width, 20.), "最近运行", 12.5, MUTED, false);
         ui.text(r(x, y + 24., width, 26.), "暂无套件报告", 14., MUTED, false);

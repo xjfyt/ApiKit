@@ -171,6 +171,8 @@ fn compact_workspace_routes_picker_and_requires_an_explicit_schedule() {
                 run_id: run_id.clone(),
                 created: apikit_core::now(),
                 duration_us: None,
+                suite_duration_us: None,
+                suite_parallelism: None,
                 passed: true,
                 steps: scene
                     .steps
@@ -213,4 +215,33 @@ fn compact_workspace_routes_picker_and_requires_an_explicit_schedule() {
     app.act(act(Action::Done));
     app.act(A::Report(0));
     assert!(!app.work.suites.open);
+}
+
+#[test]
+fn parallel_choice_stays_local_and_only_valid_slot_counts_can_be_armed() {
+    let (_rt, mut app) = fixture();
+    let w = &mut app.work;
+    open(w);
+    let suite = w.p().suites[0].clone();
+    for invalid in [0, 3, 4, 5] {
+        assert!(apply(w, Action::Parallelism(invalid)).is_err());
+    }
+    apply(w, Action::Parallelism(2)).unwrap();
+    assert_eq!(w.suites.parallelism(&suite), 2);
+    assert!(!w.scene_dirty);
+    apply(w, Action::Schedule).unwrap();
+    assert!(apply(w, Action::Parallelism(2)).is_err());
+    apply(w, Action::Done).unwrap();
+    assert_eq!(w.suites.parallelism(&suite), 1);
+    apply(w, Action::Parallelism(2)).unwrap();
+    w.restore();
+    open(w);
+    assert_eq!(w.suites.parallelism(&suite), 1);
+    assert_eq!(w.p().suites[0], suite);
+    apply(w, Action::Parallelism(2)).unwrap();
+    w.running = Some(tokio_util::sync::CancellationToken::new());
+    assert!(apply(w, Action::Parallelism(1)).is_err());
+    w.running = None;
+    apply(w, Action::Remove(1)).unwrap();
+    assert_eq!(w.suites.parallelism(&suite), 1);
 }

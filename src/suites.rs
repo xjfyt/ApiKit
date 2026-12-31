@@ -10,6 +10,7 @@ mod view;
 pub use view::draw;
 
 const MAX_SCENES: usize = 100;
+pub(crate) const MAX_PARALLELISM: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Panel {
@@ -28,9 +29,30 @@ pub struct Suites {
     panel: Panel,
     query: String,
     interval: String,
+    // The choice is local to the next manual run of this suite. Keep a
+    // separate in-flight label so switching tabs never arms another batch.
+    manual: Option<(String, usize)>,
+    active: Option<(String, usize)>,
 }
 
 impl Suites {
+    pub(crate) fn parallelism(&self, suite: &Suite) -> usize {
+        let limit = suite.scene_ids.len().clamp(1, MAX_PARALLELISM);
+        self.manual
+            .as_ref()
+            .filter(|(id, _)| self.can_run() && *id == suite.id)
+            .map_or(1, |(_, n)| (*n).clamp(1, limit))
+    }
+
+    pub(crate) fn started(&mut self, suite: &Suite, limit: usize) {
+        self.manual = None;
+        self.active = Some((suite.id.clone(), limit));
+    }
+
+    pub(crate) fn finished(&mut self) {
+        self.active = None;
+    }
+
     pub fn can_run(&self) -> bool {
         self.open && self.panel == Panel::Editor
     }
@@ -39,6 +61,7 @@ impl Suites {
         self.offset = 0.;
         self.panel = panel;
         self.query.clear();
+        self.manual = None;
     }
     fn interval(&self) -> Option<u64> {
         self.interval
@@ -65,6 +88,7 @@ pub enum Action {
     Append(String),
     Move(usize, usize),
     Remove(usize),
+    Parallelism(usize),
     TogglePolicy,
     Schedule,
     AskDelete,
@@ -209,6 +233,13 @@ pub fn apply(w: &mut Work, action: Action) -> Result<(), String> {
             let suite = p.suites.get_mut(selected).ok_or("请先选择套件")?;
             let ids = &mut suite.scene_ids;
             match op {
+                Action::Parallelism(n) if w.suites.can_run() => {
+                    if !(1..=MAX_PARALLELISM).contains(&n) || n > ids.len() {
+                        return Err("并发数不能超过场景数，最多并发 4 个场景".into());
+                    }
+                    w.suites.manual = (n > 1).then(|| (suite.id.clone(), n));
+                    return Ok(());
+                }
                 Action::Pick if ids.len() < MAX_SCENES => {
                     w.suites.panel(Panel::Picker);
                     return Ok(());
@@ -238,6 +269,7 @@ pub fn apply(w: &mut Work, action: Action) -> Result<(), String> {
                 }
                 Action::Remove(i) if i < ids.len() => {
                     ids.remove(i);
+                    w.suites.manual = None;
                 }
                 Action::TogglePolicy => suite.stop_on_fail = !suite.stop_on_fail,
                 _ => return Err("套件内容已变化，请重新选择".into()),
