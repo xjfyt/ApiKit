@@ -107,18 +107,28 @@ async fn paired_desktop_and_web_round_trip_without_local_values() {
         digest: hash,
     };
     assert!(matches!(
-        Job::Push(p.id.clone(), Some(link), Box::new(snapshot))
+        Job::Push(p.id.clone(), Some(link), Box::new(snapshot.clone()))
             .run(&origin, token)
             .await,
         Err(Error::Conflict)
     ));
-    let Update::Pulled(_, doc) = Job::Pull(p.id.clone(), item.id)
+    let Update::Pulled(_, doc, true) =
+        Job::Pull(p.id.clone(), item.id.clone(), Some((1, Box::new(snapshot))))
+            .run(&origin, token)
+            .await
+            .unwrap()
+    else {
+        panic!("pull failed")
+    };
+    let Update::Pulled(_, full, false) = Job::Pull(p.id.clone(), item.id, None)
         .run(&origin, token)
         .await
         .unwrap()
     else {
-        panic!("pull failed")
+        panic!("full copy failed");
     };
+    assert_eq!(doc.item.version, 2);
+    assert_eq!(doc.project, full.project);
     let merged = cloud::apply_update(&p, &doc.project).unwrap();
     assert_eq!(merged.documents[0].body, "## 团队指南");
     assert_eq!(merged.environments, p.environments);

@@ -1,6 +1,7 @@
 //! Manual, versioned cloud copies. The desktop never connects on startup.
 mod browser;
 mod client;
+mod diff;
 #[cfg(test)]
 mod integration;
 mod panel;
@@ -31,6 +32,7 @@ pub enum Action {
     Cancel,
     Upload,
     Pull(String),
+    Changes(usize),
     Copy,
     Replace,
 }
@@ -69,6 +71,12 @@ struct Item {
     name: String,
     version: u64,
     role: String,
+}
+
+impl Item {
+    fn can_write(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "maintainer" | "editor")
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,8 +159,8 @@ impl State {
         let Some(item) = self.items.iter().find(|p| p.id == link.remote) else {
             return Err("没有关联项目的访问权限，请刷新列表");
         };
-        if item.role == "viewer" {
-            return Err("当前账号只读，可拉取本地副本");
+        if !item.can_write() {
+            return Err("当前角色无法上传，可拉取本地副本");
         }
         if link.version != item.version {
             return Err("云端版本已变化，请拉取更新后核对");
@@ -195,7 +203,7 @@ enum Job {
     Pair(String),
     List,
     Push(String, Option<Binding>, Box<Project>),
-    Pull(String, String),
+    Pull(String, String, Option<(u64, Box<Project>)>),
     Logout,
 }
 
@@ -203,7 +211,7 @@ enum Update {
     Paired(Session, Result<Vec<Item>, Error>),
     Listed(Vec<Item>),
     Uploaded(String, Item, [u8; 32]),
-    Pulled(String, Box<Document>),
+    Pulled(String, Box<Document>, bool),
     Disconnected,
 }
 
@@ -228,10 +236,15 @@ impl Job {
                 let item = client.push(token, link, &project).await?;
                 Ok(Update::Uploaded(local, item, hash))
             }
-            Self::Pull(local, remote) => {
-                let mut doc = client.pull(token, &remote).await?;
+            Self::Pull(local, remote, baseline) => {
+                let (mut doc, incremental) = match baseline {
+                    Some((version, project)) => {
+                        client.pull_since(token, &remote, version, &project).await?
+                    }
+                    None => (client.pull(token, &remote).await?, false),
+                };
                 doc.project = cloud::snapshot(&doc.project).map_err(Error::Other)?;
-                Ok(Update::Pulled(local, Box::new(doc)))
+                Ok(Update::Pulled(local, Box::new(doc), incremental))
             }
             Self::Logout => {
                 client.logout(token).await?;
@@ -260,8 +273,8 @@ pub fn apply(w: &mut Work, a: Action) -> Result<(), String> {
     let (message, job) = match a {
         Action::Review | Action::Upload => {
             let binding = w.cloud.target(&local)?.cloned();
-            if w.scene_dirty || w.tabs.iter().any(|t| t.dirty) {
-                return Err("请先保存或关闭未保存的请求和场景".into());
+            if w.scene_dirty || w.resources.dirty() || w.tabs.iter().any(|t| t.dirty) {
+                return Err("请先保存或关闭未保存的请求和项目资源".into());
             }
             if a == Action::Review {
                 w.cloud.preview = None;
@@ -292,6 +305,16 @@ pub fn apply(w: &mut Work, a: Action) -> Result<(), String> {
             w.cloud.review = None;
             return Ok(());
         }
+        Action::Changes(page) => {
+            let preview = w
+                .cloud
+                .preview
+                .as_mut()
+                .filter(|p| p.local == local)
+                .ok_or("请重新拉取云端项目")?;
+            preview.page = page;
+            return Ok(());
+        }
         Action::Pair => {
             if w.cloud.code.trim().is_empty() {
                 return Err("请填写网页端生成的一次性配对码".into());
@@ -308,7 +331,8 @@ pub fn apply(w: &mut Work, a: Action) -> Result<(), String> {
             if !w.cloud.items.iter().any(|p| p.id == remote) {
                 return Err("未找到云端项目，请刷新列表".into());
             }
-            ("正在拉取", Job::Pull(local, remote))
+            let baseline = sync::baseline(w, &remote);
+            ("正在拉取", Job::Pull(local, remote, baseline))
         }
         Action::Browser => unreachable!(),
     };
@@ -355,7 +379,14 @@ pub fn receive(w: &mut Work, reply: Reply) -> Result<(), String> {
             w.cloud.record(local, item, hash);
             message
         }
-        Ok(Update::Pulled(local, doc)) => {
+        Ok(Update::Pulled(local, doc, incremental)) => {
+            // A role change can happen without creating a new project version.
+            // Keep upload controls aligned with the most recent server response.
+            if let Some(current) = w.cloud.items.iter_mut().find(|p| p.id == doc.item.id)
+                && current.version <= doc.item.version
+            {
+                *current = doc.item.clone();
+            }
             if let Some(link) = w.cloud.saved.links.get(&local)
                 && link.server == w.cloud.address
                 && link.remote == doc.item.id
@@ -363,7 +394,9 @@ pub fn receive(w: &mut Work, reply: Reply) -> Result<(), String> {
                 if w.p().id != local {
                     return Err("当前项目已切换，请回到原项目重新拉取".into());
                 }
-                w.cloud.preview = Some(Box::new(sync::Preview::new(w, *doc, link)));
+                let mut view = sync::Preview::new(w, *doc, link);
+                view.incremental = incremental;
+                w.cloud.preview = Some(Box::new(view));
                 w.settings_y = 0.;
                 return Ok(());
             }
@@ -380,7 +413,7 @@ pub fn receive(w: &mut Work, reply: Reply) -> Result<(), String> {
                     w.cloud.items.clear();
                     let _ = apply(w, Action::Refresh);
                 }
-                Error::Other(_) => {}
+                Error::Other(_) | Error::Invalid | Error::Unsupported => {}
             }
             return Err(error.into());
         }

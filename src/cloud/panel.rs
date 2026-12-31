@@ -1,6 +1,9 @@
 //! Cloud controls live in project settings; the account is shared by the window.
-use super::{Action, Field, State, Work};
+use super::{Action, Field, State, Work, diff::Kind, sync::Preview};
 use crate::ui::*;
+
+const PAGE_SIZE: usize = 4;
+const STEP: f32 = 32.;
 
 fn group(ui: &mut Ui<'_, '_>, area: Rect, title: &str, height: f32) -> Rect {
     ui.text(
@@ -39,6 +42,87 @@ fn row(ui: &mut Ui<'_, '_>, b: Rect, icon: &str, title: &str, note: &str, c: Col
 
 fn button(ui: &mut Ui<'_, '_>, b: Rect, label: &str, icon: &str, action: Action, primary: bool) {
     ui.button(b, label, icon, primary, A::Cloud(action));
+}
+
+fn changes(ui: &mut Ui<'_, '_>, b: Rect, view: &Preview) {
+    let x = b.x + 16.;
+    let right = b.right() - 16.;
+    let y = b.y + 72.;
+    let total = view.diffs.len();
+    let pages = total.div_ceil(PAGE_SIZE);
+    let page = view.page.min(pages.saturating_sub(1));
+    if total == 0 {
+        return;
+    }
+    let mut left = x;
+    for (title, n, color) in [
+        ("新增", view.counts.added, GREEN),
+        ("修改", view.counts.edited, BLUE),
+        ("删除", view.counts.removed, RED),
+    ] {
+        let text = format!("{title} {n}");
+        let width = ui.width(&text, 12.5) + 12.;
+        ui.text(
+            r(left, y, width, 30.),
+            &text,
+            12.5,
+            if n > 0 { color } else { SOFT },
+            true,
+        );
+        left += width + 6.;
+    }
+    if pages > 1 {
+        let prev = r(right - 144., y, 28., 28.);
+        let next = r(right - 28., y, 28., 28.);
+        let mut arrow = |b: Rect, name, target: Option<usize>, hint| {
+            if let Some(n) = target {
+                ui.tool(b, name, A::Cloud(Action::Changes(n)), hint);
+            } else {
+                ui.icon(b.inset(6., 6.), name, SOFT.alpha(0.42));
+            }
+        };
+        arrow(prev, "left", page.checked_sub(1), "上一页变更");
+        arrow(
+            next,
+            "right",
+            (page + 1 < pages).then_some(page + 1),
+            "下一页变更",
+        );
+        ui.center(
+            r(prev.right(), y, next.x - prev.right(), 28.),
+            &format!("{} / {pages}", page + 1),
+            12.,
+            MUTED,
+            false,
+        );
+    }
+
+    // The last page reserves the same height so the footer controls never move.
+    let table = r(x, y + 33., right - x, STEP * total.min(PAGE_SIZE) as f32);
+    ui.fill(table, WHITE.alpha(0.78), 10.);
+    ui.border(table, LINE.alpha(0.74), 10.);
+    for (i, item) in view
+        .diffs
+        .iter()
+        .skip(page * PAGE_SIZE)
+        .take(PAGE_SIZE)
+        .enumerate()
+    {
+        let y = table.y + STEP * i as f32;
+        if i > 0 {
+            ui.line(x + 12., y, table.w - 24.);
+        }
+        let (verb, color) = match item.kind {
+            Kind::Added => ("新增", GREEN),
+            Kind::Edited => ("修改", BLUE),
+            Kind::Removed => ("删除", RED),
+        };
+        let label = r(x + 10., y + 6., 42., 20.);
+        ui.fill(label, color.alpha(0.10), 7.);
+        ui.center(label, verb, 12., color, true);
+        ui.text(r(x + 67., y, 66., STEP), item.resource, 12.5, MUTED, false);
+        caption(ui, r(x + 143., y, table.w - 154., STEP), &item.name, INK);
+    }
 }
 
 fn login(ui: &mut Ui<'_, '_>, area: Rect, state: &State) {
@@ -131,32 +215,57 @@ fn project(ui: &mut Ui<'_, '_>, area: Rect, w: &Work, height: f32) -> Rect {
     let b = group(ui, area, "当前项目", height);
     let binding = state.saved.links.get(&p.id);
     let target = state.target(&p.id);
-    let name = match binding {
-        Some(link) => format!("{}   ·   v{}", p.name, link.version),
-        None => p.name.clone(),
-    };
-    let note = match target {
-        Ok(None) => "只在本机保存，首次上传后建立关联",
-        Ok(Some(_)) => "已关联，可手动上传或拉取最新版本",
-        Err(error) => error,
-    };
     let preview = state.preview.as_ref().filter(|p| p.local == w.p().id);
+    let name = match (binding, preview) {
+        (Some(link), Some(view)) => format!(
+            "{}   ·   v{} → v{}",
+            p.name, link.version, view.document.item.version
+        ),
+        (Some(link), None) => format!("{}   ·   v{}", p.name, link.version),
+        (None, _) => p.name.clone(),
+    };
+    let note = match (preview, target) {
+        (Some(view), _) => view.summary.as_str(),
+        (_, Ok(None)) => "只在本机保存，首次上传后建立关联",
+        (_, Ok(Some(_))) => "已关联，可手动上传或拉取最新版本",
+        (_, Err(error)) => error,
+    };
     let review = state.review.as_ref().filter(|review| review.local == p.id);
     let allow = target.is_ok() && review.is_none() && preview.is_none() && state.pending.is_none();
-    let width = if allow { b.w - 132. } else { b.w };
+    let width = if allow || preview.is_some() {
+        b.w - 132.
+    } else {
+        b.w
+    };
     row(
         ui,
         r(b.x, b.y, width, 66.),
         "box",
         &name,
         note,
-        if target.is_ok() {
+        if target.is_ok() || preview.is_some() {
             ACCENT
         } else {
             method_color("POST")
         },
     );
-    if allow {
+    if let Some(view) = preview {
+        let label = r(b.right() - 116., b.y + 19., 100., 28.);
+        ui.fill(label, ACCENT.alpha(0.08), 10.);
+        ui.icon(r(label.x + 10., label.y + 6., 16., 16.), "download", ACCENT);
+        let source = if view.incremental {
+            "增量拉取"
+        } else {
+            "完整拉取"
+        };
+        ui.text(
+            r(label.x + 33., label.y, 65., label.h),
+            source,
+            12.5,
+            ACCENT,
+            true,
+        );
+    } else if allow {
         let title = if binding.is_some() {
             "上传版本"
         } else {
@@ -178,23 +287,21 @@ fn project(ui: &mut Ui<'_, '_>, area: Rect, w: &Work, height: f32) -> Rect {
     let line = |i: f32| r(b.x + 17., b.y + 73. + i * 22., b.w - 34., 22.);
     let control = |x: f32, width: f32| r(b.right() - 16. - x - width, b.bottom() - 45., width, 32.);
     if let Some(view) = preview {
-        let note = format!(
-            "云端 v{}    ·    {}",
-            view.document.item.version, view.summary
-        );
-        caption(ui, line(0.), &note, INK);
+        changes(ui, b, view);
+        let warning = r(b.x + 17., b.bottom() - 77., b.w - 34., 22.);
         if let Some(reason) = &view.blocked {
-            caption(ui, line(1.), reason, method_color("POST"));
+            caption(ui, warning, reason, method_color("POST"));
             button(ui, control(0., 97.), "另存副本", "", Action::Copy, true);
             button(ui, control(105., 69.), "取消", "", Action::Cancel, false);
         } else {
             caption(
                 ui,
-                line(1.),
-                if view.reset_env {
-                    "应用后会清空 Cookie，请检查请求并重新选择本机环境。"
-                } else {
-                    "应用后会重新载入请求标签，清空当前项目的 Cookie。"
+                warning,
+                match (w.schedule.is_some(), view.reset_env) {
+                    (true, true) => "应用后停止定时任务、清空 Cookie，请重新选择本机环境。",
+                    (true, false) => "应用后停止定时任务、重新载入请求标签并清空 Cookie。",
+                    (false, true) => "应用后会清空 Cookie，请检查请求并重新选择本机环境。",
+                    (false, false) => "应用后会重新载入请求标签，清空当前项目的 Cookie。",
                 },
                 MUTED,
             );
@@ -205,11 +312,12 @@ fn project(ui: &mut Ui<'_, '_>, area: Rect, w: &Work, height: f32) -> Rect {
     } else if let Some(review) = review {
         let project = &review.project;
         let mut text = format!(
-            "上传 {} 个接口 · {} 篇文档 · {} 个模型 · {} 个场景 · {} 个数据集",
+            "上传 {} 个接口 · {} 篇文档 · {} 个模型 · {} 个场景 · {} 个套件 · {} 个数据集",
             project.requests.len(),
             project.documents.len(),
             project.models.len(),
             project.scenarios.len(),
+            project.suites.len(),
             project.datasets.len()
         );
         let skipped = p.requests.len().saturating_sub(project.requests.len());
@@ -232,15 +340,22 @@ fn project(ui: &mut Ui<'_, '_>, area: Rect, w: &Work, height: f32) -> Rect {
 pub fn draw(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
     let state = &w.cloud;
     let project_id = &w.p().id;
-    let confirm = state
-        .review
-        .as_ref()
-        .is_some_and(|review| &review.local == project_id)
-        || state
-            .preview
+    let project_height =
+        if let Some(view) = state.preview.as_ref().filter(|v| &v.local == project_id) {
+            if view.diffs.is_empty() {
+                154.
+            } else {
+                190. + STEP * view.diffs.len().min(PAGE_SIZE) as f32
+            }
+        } else if state
+            .review
             .as_ref()
-            .is_some_and(|p| &p.local == project_id);
-    let project_height = if confirm { 179. } else { 66. };
+            .is_some_and(|review| &review.local == project_id)
+        {
+            179.
+        } else {
+            66.
+        };
     let list_height = 59. * state.items.len().max(1) as f32;
     let total = if state.session.is_none() {
         443.
@@ -309,7 +424,9 @@ pub fn draw(ui: &mut Ui<'_, '_>, area: Rect, w: &mut Work) {
                 .is_some_and(|link| link.server == state.address && link.remote == item.id);
             let role = match item.role.as_str() {
                 "owner" => "所有者",
+                "maintainer" => "维护者",
                 "editor" => "可编辑",
+                "runner" => "执行者",
                 _ => "只读",
             };
             let label = format!(

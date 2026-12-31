@@ -56,6 +56,10 @@ fn credentials_and_discovery_are_memory_only_but_version_survives() {
     assert!(restored.target(&local).is_ok());
     restored.items[0].role = "viewer".into();
     assert!(restored.target(&local).is_err());
+    restored.items[0].role = "runner".into();
+    assert!(restored.target(&local).is_err());
+    restored.items[0].role = "maintainer".into();
+    assert!(restored.target(&local).is_ok());
     restored.items[0] = item(4);
     assert!(restored.target(&local).is_err());
     restored.items[0] = item(3);
@@ -125,6 +129,17 @@ fn bound_pull_checks_both_local_edit_and_preview_revision() {
     let snapshot = cloud::snapshot(w.p()).unwrap();
     w.cloud
         .record(local.clone(), item(1), sync::digest(&snapshot).unwrap());
+    let (version, base) = sync::baseline(w, "remote-1").unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(*base, snapshot);
+    assert!(base.environments.is_empty());
+    assert!(sync::baseline(w, "another").is_none());
+    w.tabs[0].dirty = true;
+    assert!(sync::baseline(w, "remote-1").is_none());
+    w.tabs[0].dirty = false;
+    w.scene_dirty = true;
+    assert!(sync::baseline(w, "remote-1").is_none());
+    w.scene_dirty = false;
     let same = Document {
         item: item(1),
         project: snapshot.clone(),
@@ -132,6 +147,26 @@ fn bound_pull_checks_both_local_edit_and_preview_revision() {
     let view = sync::Preview::new(w, same, &w.cloud.saved.links[&local]);
     assert_eq!(view.summary, "项目内容一致");
     assert!(view.apply(w).unwrap_err().contains("没有新版本"));
+    w.cloud.pending = Some(("pull".into(), "正在拉取"));
+    let mut readonly = item(1);
+    readonly.role = "runner".into();
+    receive(
+        w,
+        Reply {
+            ticket: "pull".into(),
+            outcome: Ok(Update::Pulled(
+                local.clone(),
+                Box::new(Document {
+                    item: readonly,
+                    project: snapshot.clone(),
+                }),
+                true,
+            )),
+        },
+    )
+    .unwrap();
+    assert!(w.cloud.preview.as_ref().unwrap().incremental);
+    assert!(w.cloud.target(&local).is_err());
     let doc = || Document {
         item: item(2),
         project: Project {
@@ -144,6 +179,7 @@ fn bound_pull_checks_both_local_edit_and_preview_revision() {
     w.projects[0].revision += 1;
     assert!(view.apply(w).is_err());
     w.projects[0].requests[0].name = "本地修改".into();
+    assert!(sync::baseline(w, "remote-1").is_none());
     let view = sync::Preview::new(w, doc(), &w.cloud.saved.links[&local]);
     assert!(view.blocked.is_some());
     assert!(view.apply(w).is_err());

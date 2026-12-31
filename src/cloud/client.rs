@@ -35,6 +35,8 @@ pub(super) fn origin(address: &str) -> Result<String, String> {
 pub(super) enum Error {
     Expired,
     Conflict,
+    Unsupported,
+    Invalid,
     Other(String),
 }
 
@@ -43,13 +45,11 @@ impl From<Error> for String {
         match error {
             Error::Expired => "登录已过期，请重新配对".into(),
             Error::Conflict => "云端版本已更新，未覆盖远端项目。请拉取副本核对".into(),
+            Error::Unsupported => "未找到云端项目或服务，请核对地址并刷新列表".into(),
+            Error::Invalid => "云端数据格式异常，请核对服务器地址和版本".into(),
             Error::Other(message) => message,
         }
     }
-}
-
-fn malformed() -> Error {
-    Error::Other("云端数据格式异常，请核对服务器地址和版本".into())
 }
 
 fn transport(error: reqwest::Error) -> Error {
@@ -75,7 +75,7 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, limit: usize) -> Res
             401 => Error::Expired,
             409 => Error::Conflict,
             403 => Error::Other("当前账号无权执行该操作，请检查项目权限".into()),
-            404 => Error::Other("未找到云端项目或服务，请核对地址并刷新列表".into()),
+            404 | 405 | 501 => Error::Unsupported,
             413 => Error::Other("项目超过服务器大小限制".into()),
             429 => Error::Other("请求过于频繁，请稍后重试".into()),
             300..=399 => Error::Other("不跟随重定向，请填写最终服务器地址".into()),
@@ -96,7 +96,7 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, limit: usize) -> Res
         }
         data.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&data).map_err(|_| malformed())
+    serde_json::from_slice(&data).map_err(|_| Error::Invalid)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -109,7 +109,7 @@ fn valid_id(id: &str) -> bool {
 
 fn valid(item: &Item) -> bool {
     valid_id(&item.id)
-        && matches!(item.role.as_str(), "owner" | "editor" | "viewer")
+        && (item.can_write() || matches!(item.role.as_str(), "runner" | "viewer"))
         && (1..=i64::MAX as u64).contains(&item.version)
         && !item.name.trim().is_empty()
         && item.name.chars().count() <= 256
@@ -161,7 +161,7 @@ impl Client {
             || name.chars().count() > 64
             || name.chars().any(char::is_control)
         {
-            return Err(malformed());
+            return Err(Error::Invalid);
         }
         Ok(session)
     }
@@ -181,7 +181,7 @@ impl Client {
             .iter()
             .any(|item| !valid(item) || !ids.insert(&item.id))
         {
-            return Err(malformed());
+            return Err(Error::Invalid);
         }
         Ok(projects)
     }
@@ -197,7 +197,7 @@ impl Client {
             .bearer_auth(token)
             .json(&serde_json::json!({}));
         let Logout { ok } = send(request, 4096).await?;
-        ok.then_some(()).ok_or_else(malformed)
+        ok.then_some(()).ok_or(Error::Invalid)
     }
 
     pub(super) async fn push(
@@ -218,7 +218,7 @@ impl Client {
                 Some(v),
             ),
             None => (self.http.post(format!("{}/projects", self.api)), None),
-            _ => return Err(malformed()),
+            _ => return Err(Error::Invalid),
         };
         let request = request
             .bearer_auth(token)
@@ -226,18 +226,18 @@ impl Client {
         let item: Item = send(request, DOC_SIZE).await?;
         if !valid(&item)
             || item.name != project.name
-            || !matches!(item.role.as_str(), "owner" | "editor")
+            || !item.can_write()
             || binding.is_some_and(|(id, _)| id != item.id)
             || Some(item.version) != version.unwrap_or(0).checked_add(1)
         {
-            return Err(malformed());
+            return Err(Error::Invalid);
         }
         Ok(item)
     }
 
     pub(super) async fn pull(&self, token: &str, id: &str) -> Result<Document, Error> {
         if !valid_id(id) {
-            return Err(malformed());
+            return Err(Error::Invalid);
         }
         let request = self
             .http
@@ -245,9 +245,66 @@ impl Client {
             .bearer_auth(token);
         let doc: Document = send(request, DOC_SIZE).await?;
         if !valid(&doc.item) || id != doc.item.id || doc.item.name != doc.project.name {
-            return Err(malformed());
+            return Err(Error::Invalid);
         }
         Ok(doc)
+    }
+
+    // Only the version number is sent. A local baseline stays inside this
+    // process. On incompatible data, discard it and fetch one complete copy.
+    pub(super) async fn pull_since(
+        &self,
+        token: &str,
+        id: &str,
+        version: u64,
+        baseline: &Project,
+    ) -> Result<(Document, bool), Error> {
+        if !valid_id(id) || !(1..=i64::MAX as u64).contains(&version) {
+            return Err(Error::Invalid);
+        }
+        let request = self
+            .http
+            .get(format!("{}/projects/{id}/delta?base={version}", self.api))
+            .bearer_auth(token);
+        match send::<Increment>(request, DOC_SIZE)
+            .await
+            .and_then(|v| v.decode(id, version, baseline))
+        {
+            Ok(result) => Ok(result),
+            Err(Error::Unsupported | Error::Invalid) => Ok((self.pull(token, id).await?, false)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Increment {
+    #[serde(flatten)]
+    item: Item,
+    base: Option<u64>,
+    project: Option<Project>,
+    delta: Option<serde_json::Value>,
+}
+
+impl Increment {
+    fn decode(self, id: &str, version: u64, baseline: &Project) -> Result<(Document, bool), Error> {
+        let item = self.item;
+        if !valid(&item) || id != item.id || item.version < version {
+            return Err(Error::Invalid);
+        }
+        let (project, incremental) = match (self.base, self.delta, self.project) {
+            (Some(v), Some(delta), None) if v == version => {
+                let project = apikit_core::cloud::delta::apply(baseline, delta)
+                    .map_err(|_| Error::Invalid)?;
+                (project, true)
+            }
+            (None, None, Some(project)) => (project, false),
+            _ => return Err(Error::Invalid),
+        };
+        if item.name != project.name || item.version == version && &project != baseline {
+            return Err(Error::Invalid);
+        }
+        Ok((Document { item, project }, incremental))
     }
 }
 
@@ -337,6 +394,32 @@ mod tests {
                             metadata["project"] = json!({"id":"local","name":"项目"});
                             metadata
                         }
+                        ("GET", path) if path == format!("/api/projects/{ID}/delta") => {
+                            assert!(raw.is_empty());
+                            match head.uri.query() {
+                                Some("base=1") => {
+                                    response = response.status(404);
+                                    json!({})
+                                }
+                                Some("base=2") => {
+                                    metadata["version"] = json!(3);
+                                    metadata["base"] = json!(2);
+                                    metadata["delta"] = json!({"schema":1,"source":"invalid"});
+                                    metadata
+                                }
+                                Some("base=3") => {
+                                    response = response.status(403);
+                                    json!({})
+                                }
+                                Some("base=4") => {
+                                    metadata["version"] = json!(5);
+                                    metadata["role"] = json!("runner");
+                                    metadata["project"] = json!({"name":"项目"});
+                                    metadata
+                                }
+                                _ => panic!("unexpected base"),
+                            }
+                        }
                         _ => panic!("unexpected method or path"),
                     }
                 }
@@ -363,6 +446,22 @@ mod tests {
         assert_eq!(items[0].id, ID);
         let doc = client.pull(&token, ID).await.unwrap();
         assert_eq!(doc.project.id, "local");
+        let base = Project {
+            name: "项目".into(),
+            ..Default::default()
+        };
+        for v in [1, 2] {
+            let (copy, incremental) = client.pull_since(&token, ID, v, &base).await.unwrap();
+            assert!(!incremental);
+            assert_eq!(copy.project, doc.project);
+        }
+        assert!(client.pull_since(&token, ID, 3, &base).await.is_err());
+        let (copy, incremental) = client.pull_since(&token, ID, 4, &base).await.unwrap();
+        assert!(!incremental);
+        assert_eq!(copy.item.version, 5);
+        assert_eq!(copy.item.role, "runner");
+        assert!(!copy.item.can_write());
+        assert_eq!(copy.project, base);
         let first = client.push(&token, None, &doc.project).await.unwrap();
         assert_eq!((first.version, first.role.as_str()), (1, "owner"));
         assert_eq!(
